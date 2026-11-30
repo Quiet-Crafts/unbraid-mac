@@ -590,10 +590,26 @@ private struct LiveStrip: View {
 private struct RouteGlow: View {
     let color: Color
     @Environment(\.colorScheme) private var scheme
+    /// How far in from the sidebar the light reaches its full strength.
+    private static let fadeIn: CGFloat = 200
 
     var body: some View {
         EllipticalGradient(colors: [color.opacity(scheme == .dark ? 0.24 : 0.14), color.opacity(0)],
                            center: UnitPoint(x: 0.18, y: 0), startRadiusFraction: 0, endRadiusFraction: 0.62)
+            // In dark mode, nothing at the sidebar's edge, rising smoothly: the sidebar there wears the page's colour
+            // (SidebarPaint), and light cut off at that edge shows as a hard line beside it (GitHub issue 2). In light
+            // mode the light runs to the edge as before: it is what brings the white page close to the glass sidebar.
+            .mask {
+                HStack(spacing: 0) {
+                    if scheme == .dark {
+                        LinearGradient(stops: [.init(color: .clear, location: 0), .init(color: .black.opacity(0.1), location: 0.25),
+                                           .init(color: .black.opacity(0.5), location: 0.5), .init(color: .black.opacity(0.9), location: 0.75),
+                                           .init(color: .black, location: 1)], startPoint: .leading, endPoint: .trailing)
+                        .frame(width: Self.fadeIn)
+                    }
+                    Color.black
+                }
+            }
             .frame(height: 320).ignoresSafeArea(edges: .top).allowsHitTesting(false).accessibilityHidden(true)
     }
 }
