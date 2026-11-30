@@ -46,6 +46,7 @@ enum TransparencyLook: CaseIterable {
 struct TransparencyTiles: View {
     @AppStorage(Transparency.pageKey) private var page = 0.0
     @AppStorage(Transparency.sidebarKey) private var sidebar = 0.0
+    @Environment(\.colorScheme) private var scheme
     let allowed: Bool
 
     var body: some View {
@@ -71,10 +72,12 @@ struct TransparencyTiles: View {
     }
 
     private func preview(_ look: TransparencyLook) -> some View {
-        ZStack {
+        let paint = SidebarPaint.layers(dark: scheme == .dark, solidity: look.sidebar, pageWash: Transparency.wash(look.page))
+        return ZStack {
             LinearGradient(colors: [Color(red: 0.33, green: 0.45, blue: 0.75), Color(red: 0.76, green: 0.47, blue: 0.53)], startPoint: .topLeading, endPoint: .bottomTrailing)
             HStack(spacing: 0) {
-                Ink.surface.opacity(look.sidebar == 1 ? 1 : 0.6).frame(width: 24)
+                // Glass, where the sidebar is glass, as a lighter wash.
+                ZStack { Ink.ground.opacity(paint.ground); Ink.surface.opacity(paint.ground > 0 || look.sidebar == 1 ? paint.surface : 0.6) }.frame(width: 24)
                 Ink.ground.opacity(Transparency.wash(look.page))
             }
         }

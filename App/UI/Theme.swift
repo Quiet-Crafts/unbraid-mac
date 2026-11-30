@@ -34,12 +34,23 @@ private struct PageGround: ViewModifier {
 
 private struct SidebarGround: ViewModifier {
     @AppStorage(Transparency.sidebarKey) private var solidity = 0.0
+    @AppStorage(Transparency.pageKey) private var clearness = 0.0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
 
     func body(content: Content) -> some View {
-        let value = Transparency.allowed(reduceTransparency: reduceTransparency, contrast: contrast) ? Transparency.bounded(solidity) : 0
-        content.background(Ink.surface.opacity(value), ignoresSafeAreaEdges: .all)
+        let allowed = Transparency.allowed(reduceTransparency: reduceTransparency, contrast: contrast)
+        // In dark mode the page's own colour, so wallpaper behind the glass never tints the sidebar beside it (SidebarPaint).
+        let paint = SidebarPaint.layers(dark: scheme == .dark, solidity: allowed ? Transparency.bounded(solidity) : 0,
+                                        pageWash: Transparency.wash(allowed ? Transparency.bounded(clearness) : 0))
+        content.background {
+            ZStack {
+                Ink.ground.opacity(paint.ground)
+                Ink.surface.opacity(paint.surface)
+            }
+            .ignoresSafeArea()
+        }
     }
 }
 

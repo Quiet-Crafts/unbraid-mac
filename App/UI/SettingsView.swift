@@ -199,6 +199,7 @@ private struct GeneralTab: View {
     @AppStorage(Transparency.sidebarKey) private var sidebarSolidity = 0.0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.colorScheme) private var scheme
     var body: some View {
         let ext = model.vpn.tunnel.ext
         let allowed = Transparency.allowed(reduceTransparency: reduceTransparency, contrast: contrast)
@@ -215,10 +216,10 @@ private struct GeneralTab: View {
                     Slider(value: $pageClearness, in: 0...1) { Text("Page background") } minimumValueLabel: { end("Solid") } maximumValueLabel: { end("See-through") } ticks: { SliderTick(0); SliderTick(0.5); SliderTick(1) }
                         .labelsHidden().accessibilityValue("\(pagePercent) percent").disabled(!allowed)
                 }
-                SettingsRow(title: "Sidebar", caption: sidebarPercent == 0 ? "System glass" : "Solid \(sidebarPercent)%", symbol: "sidebar.left") {
+                SettingsRow(title: "Sidebar", caption: sidebarPercent == 0 ? (scheme == .dark ? "Same as the page" : "System glass") : "Solid \(sidebarPercent)%", symbol: "sidebar.left") {
                     EmptyView()
                 } below: {
-                    Slider(value: $sidebarSolidity, in: 0...1) { Text("Sidebar") } minimumValueLabel: { end("Glass") } maximumValueLabel: { end("Solid") } ticks: { SliderTick(0); SliderTick(0.5); SliderTick(1) }
+                    Slider(value: $sidebarSolidity, in: 0...1) { Text("Sidebar") } minimumValueLabel: { end(scheme == .dark ? "Page" : "Glass") } maximumValueLabel: { end("Solid") } ticks: { SliderTick(0); SliderTick(0.5); SliderTick(1) }
                         .labelsHidden().accessibilityValue("\(sidebarPercent) percent").disabled(!allowed)
                 }
                 SettingsRow(title: "Liquid Glass", caption: "How clear the glass is: set in System Settings", symbol: "drop", tile: IconTile.Tile.teal) {
