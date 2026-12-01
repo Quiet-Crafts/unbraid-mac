@@ -21,6 +21,51 @@ its network extension.
 Problems in sing-box itself are best reported to the [sing-box project](https://github.com/SagerNet/sing-box). If
 you're not sure where a problem belongs, send it here.
 
+## Known limits
+
+### IVPN Disguise
+
+If a setup change fails and unbraid goes back to the previous setup, it blocks routes that now need Disguise and
+would otherwise run without it. The Mac can still use or keep the undisguised connection if a backup restore
+fails to switch tunnels, a connection check reloads the tunnel between retries, a new setup times out before it
+takes over, or unbraid reopens and takes over a running tunnel. This can also happen if you turn on Disguise
+while unbraid is already preparing to go back to an older setup. WireGuard still encrypts the connection, but
+the network can recognise it as VPN traffic. If you turn Disguise off again, a route blocked by the recovery
+check may stay blocked until the next setup change.
+
+### Starting with an out-of-date setup
+
+When macOS starts the VPN with unbraid closed and the extension knows the saved setup is out of date, it can
+run a fallback that holds known VPN and proxy apps, including apps that follow a VPN or proxy default. Apps
+installed since the saved copy, including apps installed while the VPN was off, can go Direct until unbraid
+opens and scans again. The fallback can also let programs outside the app list go Direct. An app you move onto a
+VPN while the VPN is running with Direct as the default can go Direct on an unattended start, before unbraid
+saves a fresh copy. If you change the setup during the first app scan, the extension can still treat the saved
+copy as current until the scan finishes.
+
+During fallback, held VPN apps can still reach the local network if your settings allow it. While the kill switch
+is on, held proxy apps lose local network access and the fallback blocks held apps from reaching addresses in
+remote subnets configured under *Home*, even where those addresses overlap the local network. With the kill switch
+off and local access enabled, macOS can send local traffic around the tunnel. A Direct app inside a held app's
+bundle can be held too. A more specific Direct website rule still applies under a held parent website when the
+app itself can connect.
+
+The system DNS resolver keeps Direct access. If macOS makes a DNS lookup for a held app, some requests, such as
+TXT and SRV lookups, can reach your local network's resolver. If the extension knows the saved copy is stale
+and has no usable fallback rules, it refuses to start the tunnel from that copy.
+
+### Pauses and Connect on demand
+
+The app runs the timer, so a start while unbraid is closed can bring up the full saved VPN during a timed pause.
+If macOS stops a paused VPN and can't save the change that turns off *Connect on demand*, it can restart the VPN
+while unbraid shows *Off*.
+
+### Saved settings and passwords
+
+If unbraid writes a new proxy password to the Keychain and then can't save the setup, the unused password stays
+in the Keychain. Pasted Shadowsocks links are limited to 8,192 UTF-16 code units, but a backup can hold
+longer plugin settings, such as an inline certificate.
+
 ## Supported versions
 
 Only the latest release gets security fixes.

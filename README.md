@@ -81,6 +81,9 @@ or join a Tailscale tailnet (a self-hosted Headscale works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
 
+With AirVPN set to *Automatic*, unbraid tries WireGuard first again after a relaunch, even on a network where it
+had switched to OpenVPN TCP.
+
 ## Getting started
 
 1. Download the DMG from the [releases page](https://github.com/quiet-crafts/unbraid-mac/releases/latest), open it
@@ -112,6 +115,12 @@ running them together can cause routing conflicts.
 Your provider's limits still apply. Providers with a connection limit count each route in use as a connection,
 while Mullvad counts unbraid as one device. The default route stays connected while unbraid is on. Other routes
 connect as soon as an app is assigned to them, even if that app is idle.
+
+The widget counts all routes it knows aren't answering. If they don't all fit in the widget, open unbraid to see
+the rest.
+
+If an automatic profile switch is refused or blocked, unbraid may wait until you change networks before trying
+again. You can still pick a profile yourself.
 
 The app needs macOS 26 or later, on a Mac with Apple silicon or an Intel processor. It doesn't update itself: to
 update, quit unbraid, drag the new version from the DMG over the old one and open it. Your setup stays. macOS may ask
@@ -152,6 +161,14 @@ All Tailscale routes share one exit node. For now unbraid only connects out: oth
 connections to apps on the Mac, and Taildrop and Tailscale SSH are off. Letting them in, as options you turn on, is
 being worked on.
 
+On the Mac, remove the old server's exit routes, including any used by saved profiles, or sign out of Tailscale
+before changing the Tailscale or Headscale server. Check your default route before removing exits or signing out.
+Apps that used those exits switch to the default route, which can be *Direct*. Android removes those routes for
+you if none is a default.
+If you join a different tailnet on the same server with a new auth key, remove the old exit routes first. Changing
+the key keeps them. Saving a different server while the VPN is running restarts it. Wait for the server change to
+finish before restoring a backup with an exit route, or that route can end up on the new server.
+
 ### Can I reach my home network while I use a VPN?
 
 Yes. With Tailscale (plus a subnet router for devices that aren't on your tailnet), or with your router's WireGuard
@@ -163,14 +180,42 @@ Yes. In Settings › Protection, *Block traffic outside the VPN* has three level
 Ethernet themselves can skip the VPN, and while a VPN reconnects any app may use your normal connection. *Internet*:
 apps only go out the way you chose for them, so while a VPN reconnects its apps wait instead of using your normal
 connection. *Internet and home network*: the same, and blocked apps can't reach devices on your home network either.
-Blocking an app turns it on. If a change can't be applied, unbraid blocks the apps that use a VPN and keeps trying
-until it can. *Disconnect* always takes you back online without the VPN. A proxy server is
-not a VPN: if one stops responding, the apps routed through it are blocked. *Connect on demand* lets macOS bring the tunnel back after sleep, network changes and
-restarts. A start without the app open runs only a saved copy of your latest setup; if you changed something since,
-it runs a stand-in that keeps blocked apps and websites blocked and sends everything else Direct, until unbraid opens
-and connects your current setup. At every level, apps you set to Direct use your normal connection, and nothing is covered while unbraid is
-disconnected. unbraid's own requests (signing in to your provider, server lists, and the update check while it is
-on) also use your normal connection, not the VPN, so your network can see which provider you use.
+Blocking an app turns it on. If unbraid can't apply a change, it may keep the previous setup running or hold VPN
+apps offline while it retries. If recovery leaves the VPN disconnected, app and website blocks stop applying.
+Apps can use your normal connection, including apps set to *Blocked*. If a proxy stops responding, connections
+assigned to the failed proxy stop. *Disconnect* takes you back online without the VPN. unbraid's own requests
+(provider sign-in, server lists and update checks) use your normal connection, so your network can see which
+provider you use.
+
+*Connect on demand* lets macOS bring the tunnel back after sleep, network changes and restarts. If unbraid is
+closed and the saved setup is known to be out of date, the tunnel can start with fallback rules. The fallback
+keeps explicit app and website blocks in place. Direct traffic no longer uses your configured DNS filter.
+The fallback holds known apps on VPN or proxy routes, including apps that follow a VPN or proxy default, and
+websites with active VPN or proxy rules. Apps installed since the saved copy was made and programs outside the
+app list can still use your normal connection. So can an app you moved onto a VPN while the VPN was running with
+Direct as the default, if macOS starts the VPN before unbraid saves a fresh copy. See the [security notes](SECURITY.md#starting-with-an-out-of-date-setup) for the local network and
+DNS limits.
+
+### Does IVPN Disguise stay on after a connection problem?
+
+If a setup change fails and unbraid goes back to the previous setup, it blocks routes that now need Disguise and
+would otherwise run without it. On the Mac, other restart or restore paths can still use or keep the undisguised
+connection. Android applies this protection across failed connection changes. After recovery blocks a route on
+the Mac, the window can keep showing the old IVPN server as live until the route status refreshes. Turning Disguise
+off may leave the route blocked until the next setup change. See [Known limits](SECURITY.md#ivpn-disguise) for
+when this can happen.
+
+### What happens if I quit during a pause?
+
+unbraid saves the deadline for a timed pause and tries to resume the VPN before it quits. If macOS starts the VPN
+while unbraid is closed, it can start the full saved setup. After a reboot, if unbraid first reads the pause while
+the Mac's clock is slow, it can count out the full time you asked for again, even if the clock is corrected later.
+The new countdown never runs longer than the original pause. If you force quit in the first 30 seconds of a pause,
+the pause can be missing from the Journal.
+
+If macOS stops a paused VPN, unbraid tries to turn off *Connect on demand*. If macOS can't save that change, it
+can restart the full VPN while unbraid shows *Off*. If you start the VPN yourself in System Settings after that
+failed save, unbraid may only take it over after the next setup change.
 
 ### Can I use a SOCKS5 proxy?
 
@@ -182,10 +227,12 @@ passwords*.
 
 A proxy is not a VPN. SOCKS5 doesn't encrypt anything between your Mac and the proxy, so for a proxy on another
 machine the network in between can see where your apps connect and read the proxy login; unbraid asks you to confirm
-with *Add Anyway*. If a proxy stops answering, its apps are blocked at once and don't fall back to your normal
-connection; after about three minutes the route says *Not answering*. A proxy on this Mac can be your default route once you choose the app
-that runs it: that app, and everything inside its bundle, then uses your normal connection. Removing a proxy leaves
-its password in the keychain until *Sign Out of Everything*, and a proxy route can't be used with *Via*. A proxy
+with *Add Anyway*. If a proxy stops answering, connections assigned to it stop. A website set to *Direct* can
+still open from an app on that proxy route. After about three minutes the route says *Not answering*. A proxy
+on this Mac can be your default route once you choose the app that runs it. That app, and everything inside its
+bundle, then uses your normal connection. Removing a proxy leaves its password in the keychain until *Sign Out
+of Everything*. The same happens if unbraid saves the password for a new proxy but
+can't save the setup. A proxy route can't be used with *Via*. A proxy
 that needs a login, restored from a backup without its password onto a Mac that doesn't have that proxy already, keeps
 its apps blocked and can't be given the password afterwards: remove it in My Servers, add it again and put its apps
 back on it.
@@ -193,6 +240,23 @@ back on it.
 ### Does it get around my provider's device limit?
 
 No. Providers with a connection limit count each route in use against it. Mullvad counts unbraid as one device.
+
+If you close Mullvad's sign-in sheet and cleanup then fails, a device slot can stay taken without a message. Check
+[Mullvad's devices page](https://mullvad.net/account/devices) and remove the device if it's still there. After an
+unusable sign-in reply, unbraid can try removing the same device twice. If the second try times out, it can warn
+about a device that's already gone.
+
+unbraid normally retries AirVPN device removals. If a sign-out can't clear an earlier cleanup record and the
+next removal also fails, unbraid can lose track of that device. Remove it in the AirVPN Client Area.
+
+### Why won't my backup restore?
+
+unbraid checks the file size before it counts the routes, so a backup over 4 MiB gets a file-size error. A backup
+can hold up to 200 routes and 100 own servers. If yours goes over either limit, remove routes or servers from the
+original setup and make a new backup.
+
+Some internationalized Shadowsocks server names that worked in 1.4.2 may be refused during restore. A backup with
+Shadowsocks settings whose link would be too long because of an inline certificate needs 1.4.3 or later.
 
 ## How it works
 
@@ -253,6 +317,9 @@ Running the app takes an Apple Developer Program membership, because the network
 that capability. Put your own team ID and bundle-ID prefix in `Config/Local.xcconfig` (git ignores it), as
 `Config/Signing.xcconfig` describes. `tools/release.sh` builds a release: the tests, the source archive, Developer ID
 signing, notarization and the DMG.
+
+Avoid running builds with different signing prefixes under the same Mac user account. A development build with a
+different prefix can fail to open the installed app's setup and set a copy aside as `setup.bin.bad`.
 
 ## Privacy
 
