@@ -98,7 +98,9 @@ struct HomeRow: View {
                     .font(.system(size: 12)).foregroundStyle(Ink.dim)
             }
             Spacer()
-            if let url = v.tsLoginUrl, h.tailscale {
+            if h.tailscale, v.phase == .on, TailscaleStatus(v.tsState) == .awaitingApproval {
+                Text(TsLogin.approvalText(h)).font(.system(size: 12)).foregroundStyle(Ink.dim)
+            } else if let url = v.tsLoginUrl, h.tailscale {
                 TailscaleSignIn(url: url)
             } else if offered != nil {
                 Button("Tailnet Domain…") { asking = true }.controlSize(.small)
@@ -125,7 +127,7 @@ struct HomeRow: View {
         switch TailscaleStatus(v.tsState) {
         case .connected: return ("Connected", true)
         case .signInNeeded: return ("Sign-in needed", false)
-        case .awaitingApproval: return ("Awaiting approval", false)
+        case .awaitingApproval: return (TsLogin.approvalText(model.setup.home), false)
         case .starting, nil: return ("Starting", false)
         case .stopped: return ("Stopped", false)
         case .unknown: return ("Status unavailable", false)

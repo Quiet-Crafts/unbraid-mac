@@ -166,7 +166,9 @@ struct AppsView: View {
                 if s.home.tailscale || s.home.wg != nil {
                     HomeCard()
                     // Keep the sign-in and domain consent actions available where they were raised.
-                    if s.home.tailscale && (model.vpn.state.tsLoginUrl != nil || model.store.tsSuffixOffered != nil) {
+                    let v = model.vpn.state
+                    if s.home.tailscale && (v.tsLoginUrl != nil || model.store.tsSuffixOffered != nil
+                        || (v.phase == .on && TailscaleStatus(v.tsState) == .awaitingApproval)) {
                         HomeRow().contentButton()
                     }
                 }
@@ -487,11 +489,17 @@ private struct RouteHealthCards: View {
     }
 
     var body: some View {
-        let silent = model.vpn.state.health(route.id) == .silent
+        let v = model.vpn.state
+        let silent = v.health(route.id) == .silent
+        let awaitingApproval = route.tsExit != nil && v.phase == .on && TailscaleStatus(v.tsState) == .awaitingApproval
         let check = RouteHealth.offersInternetCheck(route)
         let offline = offlineDevice
-        if silent || check || offline != nil {
+        if silent || check || offline != nil || awaitingApproval {
             VStack(spacing: 12) {
+                if awaitingApproval {
+                    Text(TsLogin.approvalText(model.setup.home)).font(.system(size: 13))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(Layout.inset).card()
+                }
                 if let offline {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
                         Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.failedText).frame(width: Measure.slashColumn)

@@ -23,6 +23,27 @@ final class SetupSignOutTests: XCTestCase {
         XCTAssertFalse(Setup(routes: [], defaultRoute: DIRECT).hasExit(signedIn: false))
     }
 
+    func testTailscaleMethodRoundTripsAndClearsOnSignOut() throws {
+        for method in ["key", "browser"] {
+            let data = Data(#"{"tailscale":true,"tsEnrolled":"node","tsMethod":"\#(method)"}"#.utf8)
+            var setup = Setup()
+            setup.home = try JSONDecoder().decode(Home.self, from: data)
+            let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(setup.home)) as? [String: Any]
+            XCTAssertEqual(saved?["tsMethod"] as? String, method)
+            setup.dropTailscale()
+            let signedOut = try JSONSerialization.jsonObject(with: JSONEncoder().encode(setup.home)) as? [String: Any]
+            XCTAssertNil(signedOut?["tsMethod"])
+        }
+        for field in ["", #","tsMethod":"future""#, #","tsMethod":17"#] {
+            let data = Data(#"{"tailscale":true,"tsEnrolled":"old"\#(field)}"#.utf8)
+            let decoded = try JSONDecoder().decode(Home.self, from: data)
+            XCTAssertTrue(decoded.tailscale)
+            XCTAssertEqual(decoded.tsEnrolled, "old")
+            let saved = try JSONSerialization.jsonObject(with: JSONEncoder().encode(decoded)) as? [String: Any]
+            XCTAssertNil(saved?["tsMethod"])
+        }
+    }
+
     func testTailscaleSignOutDropsOnlyItsRoutesAndKey() {
         var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9", tsName: "exit")], defaultRoute: "t",
                       apps: ["com.a": "t", "com.b": "main", "com.c": DIRECT])
@@ -69,6 +90,24 @@ final class SetupSignOutTests: XCTestCase {
         s.home.tsControlUrl = "https://hs.example"
         s.profiles = [Profile(name: "Away", defaultRoute: "t", apps: ["com.a": "t"])]
         XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://other.example"))
+    }
+
+    func testTailscaleServerChangeRefusesAnExitAddedWhileLoggingOut() {
+        let next = "https://other.example"
+        var s = Setup(routes: [provider("main")], defaultRoute: "main")
+        s.home.tsControlUrl = "https://hs.example"
+        s.home.tsAuthKey = "old-key"
+        s.home.tsEnrolled = "old-node"
+        s.home.tsMethod = .key
+        s.home.tsSuffix = "tail.example"
+        s.home.tsSuffixConfirmed = true
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: next))
+
+        s.routes.append(Route(id: "t", tsExit: "100.64.0.9"))
+        s.profiles = [Profile(name: "Away", defaultRoute: "t", apps: ["com.a": "t"])]
+        let beforeCommit = s
+        XCTAssertFalse(s.applyTailscaleCredentials(url: next, key: nil, pastedKey: false))
+        XCTAssertEqual(s, beforeCommit)
     }
 
     /// Re-saving the same server is never refused, however it is spelled: one trailing "/" and the case are no change.

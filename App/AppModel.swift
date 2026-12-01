@@ -980,10 +980,20 @@ final class AppModel {
 
     // MARK: Tailscale
 
+    func startTailscaleSignIn() {
+        guard !signingOutAll, vpn.state.phase != .connecting else { return }
+        if !setup.tailscale { setHome { $0.tailscale = true } }
+        if vpn.state.phase != .on { connect() }
+    }
+
     /// A new control server or auth key means a new node: the old one logs out of its tailnet if it can (the engine must
     /// be running for that), then the engine stops before its Tailscale state goes. `url` is normalised (`TsLogin.controlUrl`).
     func setTailscaleServer(_ url: String?, authKey: String?) async {
-        guard !signingOutAll, let (url, key) = TsLogin.change(url: setup.home.tsControlUrl, key: setup.home.tsAuthKey, to: url, authKey: authKey)
+        guard !signingOutAll, vpn.state.phase != .paused else { return }
+        // A key is for the server the sheet showed, even if another edit landed before its task ran.
+        if authKey != nil, !TsLogin.sameServer(setup.home.tsControlUrl, url) { return }
+        if setup.refusesTailscaleServerChange(to: url) { warn(Setup.refusedServerChange); return }
+        guard let (url, key) = TsLogin.change(url: setup.home.tsControlUrl, key: setup.home.tsAuthKey, to: url, authKey: authKey)
         else { return }
         await changeTailscale(to: (url, key), pastedKey: authKey)
     }
@@ -1007,11 +1017,14 @@ final class AppModel {
         // Overtaken (Sign Out of Everything, another change) while stopping: its values win.
         guard epoch == identityEpoch else { return }
         if let credentials {
+            var applied = false
+            store.update { s in
+                applied = s.applyTailscaleCredentials(url: credentials.url, key: credentials.key, pastedKey: pastedKey != nil)
+            }
+            guard applied else { warn(Setup.refusedServerChange); return }
             tailscaleLeft(loggedOut)
             store.tsSuffix = nil
             store.tsTestNode = false
-            // A new server or key: a new node, enrolled again.
-            store.update { s in s.home.tsAuthKey = credentials.key; s.home.tsControlUrl = credentials.url; s.home.tsEnrolled = nil }
             if let pastedKey { clearClipboardAfterSave([pastedKey]) }
         } else {
             // The app's own copy goes whatever the extension does.

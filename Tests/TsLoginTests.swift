@@ -1,6 +1,56 @@
 import XCTest
 
 final class TsLoginTests: XCTestCase {
+    func testPastedAuthKeyNeverChangesTheSelectedServer() {
+        for server in [nil, "https://headscale.example:8443"] {
+            let change = TsLogin.change(url: server, key: "old-key", to: server, authKey: "  new-key\n")
+            XCTAssertEqual(change?.url, server)
+            XCTAssertEqual(change?.key, "new-key")
+            XCTAssertNil(TsLogin.change(url: server, key: "old-key", to: server, authKey: " \n"))
+        }
+    }
+
+    func testAuthKeySheetRefusesAServerChangedAfterOpening() {
+        let openedFor = "https://headscale.example:8443"
+        let message = "The server changed; open this again."
+        XCTAssertEqual(TsLogin.authKeyServerError(openedFor: openedFor, current: nil), message)
+        XCTAssertEqual(TsLogin.authKeyServerError(openedFor: nil, current: openedFor), message)
+        XCTAssertNil(TsLogin.authKeyServerError(openedFor: openedFor, current: "HTTPS://Headscale.Example:8443/"))
+    }
+
+    func testBrowserSignInWaitsForAnExplicitOpenAfterStartOrResume() {
+        let link = TsLogin.check("https://login.tailscale.com/a", controlUrl: nil)
+        XCTAssertEqual(TsLogin.browserAction(phase: .off, enabled: false, status: nil, link: link), .turnOn)
+        XCTAssertEqual(TsLogin.browserAction(phase: .paused, enabled: true, status: nil, link: link), .resume)
+        XCTAssertEqual(TsLogin.browserAction(phase: .connecting, enabled: true, status: nil, link: link), .wait)
+        XCTAssertEqual(TsLogin.browserAction(phase: .on, enabled: false, status: nil, link: link), .enable)
+        XCTAssertEqual(TsLogin.browserAction(phase: .on, enabled: true, status: .signInNeeded, link: nil), .wait)
+        XCTAssertEqual(TsLogin.browserAction(phase: .on, enabled: true, status: .signInNeeded, link: link), .open)
+        XCTAssertNil(TsLogin.browserAction(phase: .on, enabled: true, status: .connected, link: link))
+        let refused = TsLogin.check("http://headscale.example/a", controlUrl: nil)
+        XCTAssertEqual(TsLogin.browserAction(phase: .on, enabled: true, status: .signInNeeded, link: refused), .invalidLink)
+    }
+
+    func testApprovalNamesTheAdministratorForAnOwnServer() {
+        XCTAssertEqual(TsLogin.approvalText(Home(tsControlUrl: "https://headscale.example:8443")),
+                       "Waiting for your administrator to approve this Mac")
+        XCTAssertEqual(TsLogin.approvalText(Home()), "Waiting for approval in the Tailscale admin console")
+    }
+
+    func testServerLabelExistsWhenTailscaleIsOff() {
+        XCTAssertEqual(TsLogin.serverLabel(Home()), "Tailscale (default)")
+        XCTAssertEqual(TsLogin.serverLabel(Home(tsControlUrl: "https://headscale.example:8443/path")), "headscale.example:8443")
+        XCTAssertEqual(TsLogin.serverLabel(Home(tsControlUrl: "http://headscale.example")), "Invalid server address")
+    }
+
+    func testSignInMethodNeedsEvidenceFromNewEnrolment() {
+        XCTAssertEqual(TsLogin.enrolmentMethod(restored: false, browserOffered: false, usedKey: true), .key)
+        XCTAssertEqual(TsLogin.enrolmentMethod(restored: false, browserOffered: true, usedKey: true), .browser)
+        XCTAssertEqual(TsLogin.enrolmentMethod(restored: false, browserOffered: true, usedKey: false), .browser)
+        XCTAssertNil(TsLogin.enrolmentMethod(restored: false, browserOffered: false, usedKey: false))
+        XCTAssertNil(TsLogin.enrolmentMethod(restored: true, browserOffered: true, usedKey: true))
+    }
+
     func testPendingPersistsUntilRunning() {
         XCTAssertTrue(TsLogin.pending(authURL: "https://login.tailscale.com/a", backend: "NeedsLogin", was: false))
         XCTAssertTrue(TsLogin.pending(authURL: nil, backend: "Starting", was: true))

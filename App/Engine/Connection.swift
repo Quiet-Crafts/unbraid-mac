@@ -3044,7 +3044,12 @@ final class Connection {
             case .enrol(let id):
                 // A configuration without the key follows (a reload, sealed again), and the identity is read back with it.
                 Log.info("tailscale: node enrolled, the auth key leaves the configuration")
-                store.update { $0.home.tsEnrolled = id }
+                let usedKey = running?.home.tsAuthKey != nil && running?.home.tsEnrolled == nil
+                let method = TsLogin.enrolmentMethod(restored: u.sealed?.restored != false, browserOffered: tsLoginPending, usedKey: usedKey)
+                store.update { s in
+                    s.home.tsEnrolled = id
+                    s.home.tsMethod = method
+                }
             case .checkKey: enrolmentChecks.append(Task { await dropKeyLater(g, op) })
             case .checkLogin: enrolmentChecks.append(Task { await loginLater(g, op) })
             }
@@ -3107,6 +3112,8 @@ final class Connection {
     private var tsLoginPending = false
 
     private func tailscale(_ u: TailscaleUpdate) {
+        // Enrolment reads the browser challenge from this login episode before Running clears it.
+        enrol(u)
         let pending = TsLogin.pending(authURL: u.authURL, backend: u.backendState, was: tsLoginPending)
         if pending != tsLoginPending {
             tsLoginPending = pending
@@ -3114,7 +3121,6 @@ final class Connection {
         }
         tsLost = 0
         tsStatus = (u.backendState, u.exitNode, .now)
-        enrol(u)
         // Status arrives often with only peer counters changed: write the state, and so redraw, only when it differs.
         var t = state
         t.tsLoginUrl = u.backendState == "Running" ? nil : u.authURL

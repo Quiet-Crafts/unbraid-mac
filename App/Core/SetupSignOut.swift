@@ -22,6 +22,19 @@ nonisolated extension Setup {
         return routes.contains { $0.tsExit != nil }
     }
 
+    /// Applies credentials to the setup after logout, unless an exit route now prevents the server change.
+    mutating func applyTailscaleCredentials(url: String?, key: String?, pastedKey: Bool) -> Bool {
+        guard !refusesTailscaleServerChange(to: url) else { return false }
+        if home.tsSuffix != nil { home.tsSuffixConfirmed = false }
+        home.tsSuffix = nil
+        home.tsAuthKey = key
+        home.tsControlUrl = url
+        home.tsEnrolled = nil
+        home.tsMethod = nil
+        if pastedKey, !tailscale { home.tailscale = true }
+        return true
+    }
+
     /// What the Control Server sheet says while a change is refused.
     static let refusedServerChange = "Remove this server’s exit routes first, or sign out of Tailscale."
 
@@ -32,6 +45,7 @@ nonisolated extension Setup {
         home.tailscale = false
         home.tsAuthKey = nil
         home.tsEnrolled = nil
+        home.tsMethod = nil
         if gone.contains(defaultRoute) { defaultRoute = nextDefault }
         apps = apps.filter { !gone.contains($0.value) }
     }

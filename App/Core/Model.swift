@@ -256,6 +256,7 @@ nonisolated struct Home: Codable, Hashable, Sendable {
     /// The node identity the extension has sealed for this user and control server (`TsEnrolment`): while set, the auth
     /// key stays out of the configuration.
     var tsEnrolled: String?
+    var tsMethod: TsLogin.Method?
     /// Self-hosted coordination server (Headscale); nil = Tailscale's.
     var tsControlUrl: String?
     /// The tailnet's MagicDNS domain in use: Tailscale's own as reported, another only once the user accepted it.
@@ -811,6 +812,7 @@ nonisolated extension Home {
         let c = try d.container(keyedBy: CodingKeys.self)
         tailscale = try c.saved(.tailscale, false); tsAuthKey = try c.saved(.tsAuthKey, nil); tsControlUrl = try c.saved(.tsControlUrl, nil)
         tsSuffix = try c.saved(.tsSuffix, nil); tsSuffixConfirmed = try c.saved(.tsSuffixConfirmed, false); tsEnrolled = try c.saved(.tsEnrolled, nil)
+        tsMethod = try? c.decodeIfPresent(TsLogin.Method.self, forKey: .tsMethod)
         subnets = try c.saved(.subnets, []); wg = try c.saved(.wg, nil)
     }
 }

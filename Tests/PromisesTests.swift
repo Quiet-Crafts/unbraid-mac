@@ -54,6 +54,7 @@ final class PromisesTests: XCTestCase {
             s.prefs.killLevel = KillLevel.allCases[next(3)]
             s.home.tailscale = coin()
             if next(3) == 0 { s.home.tsControlUrl = "https://hs.example" }
+            s.home.tsMethod = [.key, .browser, nil][n % 3]
             s.home.subnets = coin() ? ["192.168.178.0/24"] : []
             s.home.tsSuffix = [nil, "tail123.ts.net", "corp.example"][next(3)]
             s.home.tsSuffixConfirmed = next(4) != 0
@@ -161,7 +162,8 @@ final class PromisesTests: XCTestCase {
         "Home": [
             "tailscale": "gen", "tsControlUrl": "gen (sign-in hosts walk: batch 2)", "tsSuffix": "gen", "tsSuffixConfirmed": "gen",
             "subnets": "gen (home walk: batch 2)",
-            "tsAuthKey": "sign-in only", "tsEnrolled": "sign-in only", "wg": "home WireGuard tunnel: batch 2",
+            "tsAuthKey": "sign-in only", "tsEnrolled": "sign-in only", "tsMethod": "gen (display only)",
+            "wg": "home WireGuard tunnel: batch 2",
         ],
         "Route": [
             "id": "gen", "loc": "gen", "tsExit": "gen", "tsName": "gen", "hue": "window only",

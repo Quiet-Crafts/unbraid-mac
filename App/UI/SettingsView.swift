@@ -62,7 +62,7 @@ struct SettingsView: View {
                 Group {
                     switch selected {
                     case .general: GeneralTab()
-                    case .providers: ConnectionsTab(path: $providerPath)
+                    case .providers: ConnectionsTab(path: $providerPath) { pane = .tailscale }
                     case .home: HomeTab()
                     case .tailscale: TailscaleTab()
                     case .protection: ProtectionTab()
@@ -300,6 +300,7 @@ private struct ConnectionsTab: View {
     @State private var adding = false
     @State private var addingProxy = false
     @Binding var path: [String]
+    let showTailscale: () -> Void
     @State private var importer = Importer()
     @State private var erasing = false
     @State private var now = Date.now
@@ -322,6 +323,13 @@ private struct ConnectionsTab: View {
                 if signed.isEmpty {
                     SettingsRow(title: "No provider yet", caption: "Add one with Add Provider…", symbol: "person") { EmptyView() }
                 }
+            }
+            Section {
+                Button(action: showTailscale) {
+                    SettingsRow(title: "Tailscale", caption: "Use Tailscale or your own Headscale server", symbol: "circle.grid.3x3") {
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                }.buttonStyle(.plain)
             }
             Section("My Servers") {
                 ForEach(s.servers) { ServerRow(server: $0) { importer.refill($0) } }
@@ -830,44 +838,88 @@ private struct ProviderDetail: View {
 // MARK: - Tailscale
 
 private struct TailscaleTab: View {
+    private struct AuthKeyTarget: Identifiable {
+        let id = UUID()
+        let server: String?
+    }
+
     private let model = AppModel.shared
     @State private var server = false
+    @State private var authKey: AuthKeyTarget?
     @State private var leaving = false
     @State private var removing: String?
 
     var body: some View {
         let s = model.setup
         let v = model.vpn.state
+        let backend = v.phase == .on && s.tailscale ? TailscaleStatus(v.tsState) : nil
+        let link = v.tsLoginUrl.map { TsLogin.check($0, controlUrl: s.home.tsControlUrl) }
+        let browser = TsLogin.browserAction(phase: v.phase, enabled: s.tailscale, status: backend, link: link)
+        let method = s.home.tsEnrolled == nil ? nil : s.home.tsMethod
+        let access = Binding(get: { s.home.tailscale }, set: { on in model.setHome { $0.tailscale = on } })
+        let summary = tailnetStatus(s, phase: v.phase, backend: backend)
         let nodes = v.tsExitNodes.sorted { ($0.online ? 0 : 1, $0.name) < ($1.online ? 0 : 1, $1.name) }
         SettingsPage(title: "Tailscale", subtitle: "\(nodes.count) exit node\(nodes.count == 1 ? "" : "s") · \(Sites.tailnet(of: s) ?? "no tailnet domain")", tile: IconTile.Tile.indigo) {
             if let n = model.notice { Section { NoticeRow(text: n) } }
             Section {
-                SubToggle("Reach your tailnet", s.home.tailscale ? status(v, enabled: true)
-                          : s.tailscale ? "Off · Tailscale still runs for your exit-node route" : "From every app, as with the Tailscale app", symbol: "circle.grid.3x3",
-                          isOn: Binding(get: { s.home.tailscale }, set: { on in model.setHome { $0.tailscale = on } }))
-                if let url = v.tsLoginUrl, s.tailscale {
-                    SettingsRow(title: "Sign-in needed", caption: "Opens your browser", symbol: "person") { TailscaleSignIn(url: url).contentButton() }
-                }
-                if s.tailscale, let offered = model.store.tsSuffixOffered {
-                    SettingsRow(title: "Tailnet domain “\(offered)”", caption: "Your control server names your tailnet’s devices under this domain.", symbol: "network") {
-                        Button("Use") { model.store.acceptTsSuffix(offered) }.contentButton()
+                SubToggle("Reach your tailnet", summary, symbol: "circle.grid.3x3", isOn: access)
+                    .accessibilityRepresentation {
+                        Toggle("Reach your tailnet", isOn: access).accessibilityLabel("Reach your tailnet. \(summary)")
                     }
+            }
+            Section {
+                SettingsRow(title: "Server", caption: TsLogin.serverLabel(s.home), symbol: "server.rack") {
+                    Button("Change…") { server = true }.contentButton().accessibilityLabel("Change Tailscale server")
                 }
-                // The domain as kept, whether Tailscale runs or not: websites under it can't take a rule either way.
-                if let domain = Sites.tailnet(of: s) {
-                    let own = Compiler.officialTs(s.home) && Compiler.tsSuffixIsTailscales(domain)
-                    let dns = s.home.tailscale ? "lookups of names under it go to your tailnet" : s.tailscale ? "while Reach your tailnet is off, names under it get no answer by default" : "while Tailscale is off, names under it are looked up as any other"
-                    SettingsRow(title: "Tailnet domain “\(domain)”", caption: (own ? "Tailscale’s own: " : "You accepted it: ") + dns + ". Names under it can’t be given a new website rule.", symbol: "network") {
-                        if !Compiler.officialTs(s.home) || !Compiler.tsSuffixIsTailscales(domain) { Button("Remove…") { removing = domain }.contentButton() }
+            } footer: {
+                Text("Using your own server? Set it here first. Both ways to sign in work with Tailscale and with your own server.")
+            }
+            if browser != nil || method != nil {
+                Section {
+                    if let browser {
+                        browserRow(browser, s: s, v: v, backend: backend, link: link)
+                        if s.home.tsEnrolled == nil || backend == .signInNeeded {
+                            Button { authKey = AuthKeyTarget(server: model.setup.home.tsControlUrl) } label: {
+                                SettingsRow(title: "Use an auth key…",
+                                            caption: v.phase == .paused ? "Resume unbraid before saving a key."
+                                                : v.phase == .off && s.home.tsAuthKey != nil ? "Key saved for the next connection." : nil,
+                                            symbol: "key") {
+                                    Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                                }
+                            }.buttonStyle(.plain).disabled(v.phase == .paused)
+                        }
                     }
-                }
-            } header: { Text("Tailnet") } footer: {
-                if s.tailscale, model.store.tsSuffixOffered != nil {
-                    Text("Once used, every app’s lookups of names under it go to your tailnet while you reach it. Use it only if the domain is your tailnet’s.")
+                    if let method {
+                        SettingsRow(title: backend == .connected ? "Signed in" : "Last sign-in", caption: method.caption, symbol: "person") { EmptyView() }
+                    }
                 }
             }
-            if s.tailscale && !nodes.isEmpty {
+            if (s.tailscale && model.store.tsSuffixOffered != nil) || Sites.tailnet(of: s) != nil {
                 Section {
+                    if s.tailscale, let offered = model.store.tsSuffixOffered {
+                        SettingsRow(title: "Tailnet domain “\(offered)”", caption: "Your control server names your tailnet’s devices under this domain.", symbol: "network") {
+                            Button("Use") { model.store.acceptTsSuffix(offered) }.contentButton()
+                        }
+                    }
+                    // The domain as kept, whether Tailscale runs or not: websites under it can't take a rule either way.
+                    if let domain = Sites.tailnet(of: s) {
+                        let own = Compiler.officialTs(s.home) && Compiler.tsSuffixIsTailscales(domain)
+                        let dns = s.home.tailscale ? "lookups of names under it go to your tailnet" : s.tailscale ? "while Reach your tailnet is off, names under it get no answer by default" : "while Tailscale is off, names under it are looked up as any other"
+                        SettingsRow(title: "Tailnet domain “\(domain)”", caption: (own ? "Tailscale’s own: " : "You accepted it: ") + dns + ". Names under it can’t be given a new website rule.", symbol: "network") {
+                            if !Compiler.officialTs(s.home) || !Compiler.tsSuffixIsTailscales(domain) { Button("Remove…") { removing = domain }.contentButton() }
+                        }
+                    }
+                } header: { Text("Tailnet") } footer: {
+                    if s.tailscale, model.store.tsSuffixOffered != nil {
+                        Text("Once used, every app’s lookups of names under it go to your tailnet while you reach it. Use it only if the domain is your tailnet’s.")
+                    }
+                }
+            }
+            if s.tailscale && (backend == .connected || !nodes.isEmpty) {
+                Section {
+                    if nodes.isEmpty {
+                        SettingsRow(title: "No exit nodes available", symbol: "server.rack") { EmptyView() }
+                    }
                     ForEach(nodes, id: \.ip) { n in
                         let used = s.routes.filter { $0.tsExit == n.ip }.count
                         SettingsRow(title: n.name, caption: n.online ? "Online" : "Offline", symbol: "server.rack", captionDot: n.online ? Ink.successText : Ink.off) {
@@ -878,12 +930,7 @@ private struct TailscaleTab: View {
                     Text("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Home access.")
                 }
             }
-            if s.tailscale {
-                Section("Control server") {
-                    SettingsRow(title: "Control server", caption: s.home.tsControlUrl ?? "Tailscale (default)", symbol: "clock") { EmptyView() }
-                }
-            }
-            if s.tailscaleConfigured || s.home.tsEnrolled != nil {
+            if s.tailscaleConfigured || s.home.tsEnrolled != nil || s.home.tsAuthKey != nil {
                 Section {
                     Button(role: .destructive) { leaving = true } label: {
                         SettingsRow(title: "Sign Out of Tailscale…", symbol: "rectangle.portrait.and.arrow.right", tile: IconTile.Tile.red) { EmptyView() }
@@ -891,35 +938,64 @@ private struct TailscaleTab: View {
                 } header: { Text("Sign out") } footer: { Text("Its exit routes are removed; their apps follow the default route.") }
             }
         }
-        actions: { if s.tailscale { Button("Change Control Server…") { server = true }.contentButton() } }
         .confirmationDialog("Stop using “\(removing ?? "")”?", isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } }), titleVisibility: .visible, presenting: removing) { domain in
             Button("Remove", role: .destructive) { model.store.removeTsSuffix(domain) }
         } message: { _ in Text("Names of your tailnet’s devices under this domain may stop working until you use it again.") }
         .sheet(isPresented: $server) { ControlServerSheet() }
+        .sheet(item: $authKey) { TailscaleAuthKeySheet(server: $0.server) }
         .confirmationDialog("Sign out of Tailscale?", isPresented: $leaving, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { Task { await model.signOutTailscale() } }
         } message: { Text("Tailscale exit routes are removed. Their apps follow the default route.") }
     }
 
-    private func status(_ v: VpnState, enabled: Bool) -> String {
-        guard v.phase == .on else { return "Connects with unbraid" }
-        switch TailscaleStatus(v.tsState) {
-        case .signInNeeded: return "Sign-in needed"
-        case .awaitingApproval: return "Waiting for approval in the Tailscale admin console"
-        case .starting: return "Starting"
-        case .connected: return "Connected"
-        case .stopped: return "Stopped"
-        case .unknown, nil: return "Reach your tailnet from every app"
+    private func tailnetStatus(_ s: Setup, phase: VpnState.Phase, backend: TailscaleStatus?) -> String {
+        let status: String
+        switch backend {
+        case .awaitingApproval: status = TsLogin.approvalText(s.home)
+        case .connected: status = "Connected"
+        case .signInNeeded: status = "Sign-in needed"
+        case .stopped: status = "Stopped"
+        case .starting, .unknown, nil:
+            status = phase == .on || phase == .connecting ? "Connecting" : "Connects with unbraid"
+        }
+        if s.home.tailscale { return status }
+        if s.tailscale { return "Off · Your exit-node route uses Tailscale · \(status)" }
+        return "Off · From every app when turned on"
+    }
+
+    @ViewBuilder private func browserRow(_ action: TsLogin.BrowserAction, s: Setup, v: VpnState, backend: TailscaleStatus?, link: TsLogin.Result?) -> some View {
+        switch action {
+        case .turnOn, .resume, .enable:
+            let title = action == .turnOn ? "Turn On unbraid" : action == .resume ? "Resume unbraid" : "Turn On Tailnet Access"
+            SettingsRow(title: "Sign in with your browser",
+                        caption: s.tailscale ? "The sign-in page will be offered here." : "This turns on Reach your tailnet.",
+                        symbol: "person") {
+                Button(title) { model.startTailscaleSignIn() }.contentButton()
+            }
+        case .open:
+            if let url = v.tsLoginUrl {
+                let caption = [link?.host, backend == .signInNeeded && s.home.tsAuthKey != nil ? "The auth key hasn’t signed this Mac in." : nil]
+                    .compactMap { $0 }.joined(separator: "\n")
+                SettingsRow(title: "Sign in with your browser", caption: caption, symbol: "person") {
+                    TailscaleSignIn(url: url).contentButton()
+                }
+            }
+        case .invalidLink:
+            SettingsRow(title: "Sign in with your browser", caption: "The server sent an invalid sign-in link.", symbol: "person") { EmptyView() }
+        case .wait:
+            let caption = backend == .signInNeeded && s.home.tsAuthKey != nil
+                ? "Still needs sign-in. Check your auth key or wait for the browser link."
+                : "Waiting for a sign-in link."
+            SettingsRow(title: "Sign in with your browser", caption: caption, symbol: "person") { EmptyView() }
         }
     }
 }
 
-/// A self-hosted Headscale: https only, with an optional auth key so no browser sign-in is needed.
+/// A self-hosted Headscale: HTTPS only. Blank uses Tailscale.
 private struct ControlServerSheet: View {
     private let model = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var url = ""
-    @State private var key = ""
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// Saved as the engine gets it ("HTTPS://Example.com" becomes "https://example.com"): the compiler checks the same way.
@@ -928,29 +1004,75 @@ private struct ControlServerSheet: View {
     }
     /// Another server would leave this one's exit routes pointing at nodes it hasn't got: refused until they are gone.
     private var refused: Bool { model.setup.refusesTailscaleServerChange(to: TsLogin.controlUrl(trimmed)) }
+    private var paused: Bool { model.vpn.state.phase == .paused }
 
     var body: some View {
-        FormSheet(title: "Control Server", width: 460) {
+        FormSheet(title: "Server", width: 460) {
             Section {
                 TextField("Server URL", text: $url, prompt: Text("https://headscale.example.com"))
-                SecretField("Auth key (optional)", text: $key, prompt: Text("Signs in without a browser"))
                 if !valid { ErrorLine(text: "Use a full https:// address") }
                 else if refused { ErrorLine(text: Setup.refusedServerChange) }
+                else if paused { Text("Resume unbraid before changing the server.").foregroundStyle(.secondary) }
             } footer: {
-                Text("For a self-hosted Headscale. Changing it gives this Mac a new Tailscale identity; with the VPN on, it also logs out of the current tailnet.")
+                Text("Leave this blank to use Tailscale. Changing the server gives this Mac a new identity and signs it out of the current tailnet when unbraid is on.")
             }
         } actions: {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
             Button("Save") {
-                let (u, k) = (TsLogin.controlUrl(trimmed), key.trimmingCharacters(in: .whitespacesAndNewlines))
-                Task { await model.setTailscaleServer(u, authKey: k.isEmpty ? nil : k) }
+                let u = TsLogin.controlUrl(trimmed)
+                Task { await model.setTailscaleServer(u, authKey: nil) }
                 dismiss()
             }
-            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid || refused)
+            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid || refused || paused)
         }
         .background(CaptureExclusion())
         .onAppear { url = model.setup.home.tsControlUrl ?? "" }
-        // The key is a secret: never left in state once the sheet is gone.
+    }
+}
+
+private struct TailscaleAuthKeySheet: View {
+    let server: String?
+    private let model = AppModel.shared
+    @Environment(\.dismiss) private var dismiss
+    @State private var key = ""
+    @State private var error: String?
+
+    var body: some View {
+        let s = model.setup
+        let home = Home(tsControlUrl: server)
+        let paused = model.vpn.state.phase == .paused
+        let queued = model.vpn.state.phase == .off
+        let invalidServer = server.map { TsLogin.controlUrl($0) == nil } ?? false
+        FormSheet(title: "Sign in with an auth key", width: 460) {
+            Section {
+                Text(TsLogin.serverLabel(home))
+                SecretField("Auth key", text: $key)
+                if let error { ErrorLine(text: error) }
+                if invalidServer { ErrorLine(text: "Enter a full https:// address in Server first.") }
+                else if paused { Text("Resume unbraid before saving a key.").foregroundStyle(.secondary) }
+            } footer: {
+                VStack(alignment: .leading, spacing: 6) {
+                    if queued { Text("The key will be used the next time unbraid connects.") }
+                    if !s.tailscale { Text("Saving a key turns on Reach your tailnet.") }
+                    Text(Compiler.officialTs(home) ? "Get a key in the Tailscale admin console under Settings, Keys."
+                        : "Ask your server administrator for an auth key.")
+                    Text("For a personal Mac, use a key without tags and leave Ephemeral off. If sign-in stalls, try your browser.")
+                }
+            }
+        } actions: {
+            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Save Key") {
+                if let refusal = TsLogin.authKeyServerError(openedFor: server, current: model.setup.home.tsControlUrl) {
+                    error = refusal
+                    return
+                }
+                let pasted = key
+                Task { await model.setTailscaleServer(server, authKey: pasted) }
+                dismiss()
+            }.keyboardShortcut(.defaultAction).contentButton(prominent: true)
+                .disabled(invalidServer || paused || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        .background(CaptureExclusion())
         .onDisappear { key = "" }
     }
 }

@@ -7,7 +7,7 @@ struct TailscaleSignIn: View {
     @State private var ask: TsLogin.Result?
 
     var body: some View {
-        Button("Sign In to Tailscale") {
+        Button("Open Sign-In Page") {
             let r = TsLogin.check(url, controlUrl: model.setup.home.tsControlUrl)
             switch r.verdict {
             case .open: if let u = r.url.flatMap(URL.init(string:)) { NSWorkspace.shared.open(u) }

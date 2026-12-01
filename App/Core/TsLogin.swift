@@ -5,6 +5,20 @@ import Foundation
 /// servers when none is set) opens straight away; another web address is shown first; anything else never opens.
 nonisolated enum TsLogin {
     enum Verdict: Sendable { case open, ask, refuse }
+    enum Method: String, Codable, Sendable {
+        case browser, key
+
+        var caption: String {
+            switch self {
+            case .browser: "With your browser"
+            case .key: "With an auth key"
+            }
+        }
+    }
+
+    enum BrowserAction: Equatable {
+        case turnOn, resume, enable, wait, open, invalidLink
+    }
 
     /// `url` is the cleaned link to launch (lowercase scheme, no surrounding space); nil when refused.
     struct Result: Equatable, Sendable {
@@ -14,6 +28,39 @@ nonisolated enum TsLogin {
     }
 
     private static let tailscaleControl: Set = ["controlplane.tailscale.com", "login.tailscale.com"]
+
+    static func browserAction(phase: Snapshot.Phase, enabled: Bool, status: TailscaleStatus?, link: Result?) -> BrowserAction? {
+        switch phase {
+        case .off: return .turnOn
+        case .paused: return .resume
+        case .connecting: return .wait
+        case .on:
+            guard enabled else { return .enable }
+            guard status != .connected, status != .awaitingApproval else { return nil }
+            guard let link else { return .wait }
+            return link.verdict == .refuse ? .invalidLink : .open
+        }
+    }
+
+    static func serverLabel(_ home: Home) -> String {
+        guard let raw = home.tsControlUrl else { return "Tailscale (default)" }
+        guard let address = controlUrl(raw), let parts = URLComponents(string: address),
+              let host = parts.encodedHost else { return "Invalid server address" }
+        return parts.port.map { "\(host):\($0)" } ?? host
+    }
+
+    static func approvalText(_ home: Home) -> String {
+        Compiler.officialTs(home) ? "Waiting for approval in the Tailscale admin console"
+            : "Waiting for your administrator to approve this Mac"
+    }
+
+    /// A restored node can predate method tracking. For a new node, a browser challenge takes precedence
+    /// over a key still on file (for example, when the key was rejected and the user's browser completed sign-in).
+    static func enrolmentMethod(restored: Bool, browserOffered: Bool, usedKey: Bool) -> Method? {
+        guard !restored else { return nil }
+        if browserOffered { return .browser }
+        return usedKey ? .key : nil
+    }
 
     static func pending(authURL: String?, backend: String?, was: Bool) -> Bool {
         if backend == "Running" { return false }
@@ -74,11 +121,17 @@ nonisolated enum TsLogin {
         return TsEnrolment.sameControl(saved(a), saved(b))
     }
 
+    static func authKeyServerError(openedFor: String?, current: String?) -> String? {
+        sameServer(openedFor, current) ? nil : "The server changed; open this again."
+    }
+
     /// What a control-server change saves, or nil when nothing changes. The same server (however it is spelled) keeps
     /// its auth key unless a new one is given; another server never inherits it.
     static func change(url old: String?, key oldKey: String?, to url: String?, authKey: String?) -> (url: String?, key: String?)? {
+        let pasted = authKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pasted != "" else { return nil }
         let same = sameServer(old, url)
-        let key = authKey ?? (same ? oldKey : nil)
+        let key = pasted ?? (same ? oldKey : nil)
         guard !same || key != oldKey else { return nil }
         return (url, key)
     }
