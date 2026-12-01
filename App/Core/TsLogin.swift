@@ -29,10 +29,15 @@ nonisolated enum TsLogin {
 
     private static let tailscaleControl: Set = ["controlplane.tailscale.com", "login.tailscale.com"]
 
-    static func browserAction(phase: Snapshot.Phase, enabled: Bool, status: TailscaleStatus?, link: Result?) -> BrowserAction? {
+    static func signInRequired(_ status: TailscaleStatus?, hasLoginURL: Bool) -> Bool {
+        status == .signInNeeded || hasLoginURL
+    }
+
+    static func browserAction(phase: Snapshot.Phase, enabled: Bool, status: TailscaleStatus?, link: Result?, enrolled: Bool = false,
+                              signInNeededAtPause: Bool = false) -> BrowserAction? {
         switch phase {
         case .off: return .turnOn
-        case .paused: return .resume
+        case .paused: return enrolled && !signInNeededAtPause ? nil : .resume
         case .connecting: return .wait
         case .on:
             guard enabled else { return .enable }

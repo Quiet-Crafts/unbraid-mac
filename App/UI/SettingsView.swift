@@ -869,12 +869,16 @@ private struct TailscaleTab: View {
         let v = model.vpn.state
         let backend = v.phase == .on && s.tailscale ? TailscaleStatus(v.tsState) : nil
         let link = v.tsLoginUrl.map { TsLogin.check($0, controlUrl: s.home.tsControlUrl) }
-        let browser = TsLogin.browserAction(phase: v.phase, enabled: s.tailscale, status: backend, link: link)
-        let method = s.home.tsEnrolled == nil ? nil : s.home.tsMethod
+        let enrolled = s.home.tsEnrolled != nil
+        let browser = TsLogin.browserAction(phase: v.phase, enabled: s.tailscale, status: backend, link: link,
+                                            enrolled: enrolled, signInNeededAtPause: model.tsSignInNeededAtPause)
+        let method = enrolled ? s.home.tsMethod : nil
         let access = Binding(get: { s.home.tailscale }, set: { on in model.setHome { $0.tailscale = on } })
-        let summary = tailnetStatus(s, phase: v.phase, backend: backend)
+        let summary = tailnetStatus(s, v: v, backend: backend)
         let nodes = v.tsExitNodes.sorted { ($0.online ? 0 : 1, $0.name) < ($1.online ? 0 : 1, $1.name) }
-        SettingsPage(title: "Tailscale", subtitle: "\(nodes.count) exit node\(nodes.count == 1 ? "" : "s") · \(Sites.tailnet(of: s) ?? "no tailnet domain")", tile: IconTile.Tile.indigo) {
+        let domain = Sites.tailnet(of: s) ?? "no tailnet domain"
+        let subtitle = v.phase == .paused ? domain : "\(nodes.count) exit node\(nodes.count == 1 ? "" : "s") · \(domain)"
+        SettingsPage(title: "Tailscale", subtitle: subtitle, tile: IconTile.Tile.indigo) {
             if let n = model.notice { Section { NoticeRow(text: n) } }
             Section {
                 SubToggle("Reach your tailnet", summary, symbol: "circle.grid.3x3", isOn: access)
@@ -963,7 +967,7 @@ private struct TailscaleTab: View {
         } message: { Text("Tailscale exit routes are removed. Their apps follow the default route.") }
     }
 
-    private func tailnetStatus(_ s: Setup, phase: VpnState.Phase, backend: TailscaleStatus?) -> String {
+    private func tailnetStatus(_ s: Setup, v: VpnState, backend: TailscaleStatus?) -> String {
         let status: String
         switch backend {
         case .awaitingApproval: status = TsLogin.approvalText(s.home)
@@ -971,7 +975,11 @@ private struct TailscaleTab: View {
         case .signInNeeded: status = "Sign-in needed"
         case .stopped: status = "Stopped"
         case .starting, .unknown, nil:
-            status = phase == .on || phase == .connecting ? "Connecting" : "Connects with unbraid"
+            if v.phase == .paused {
+                status = v.pausedUntil.map { "Paused · resumes at \($0.formatted(date: .omitted, time: .shortened))" } ?? "Paused"
+            } else {
+                status = v.phase == .on || v.phase == .connecting ? "Connecting" : "Connects with unbraid"
+            }
         }
         if s.home.tailscale { return status }
         if s.tailscale { return "Off · Your exit-node route uses Tailscale · \(status)" }

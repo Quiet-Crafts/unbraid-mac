@@ -2683,7 +2683,7 @@ final class Connection {
                     // (macOS's last disconnect error) arrives just after the status, so it is waited for, briefly.
                     let error = await tunnel.disconnectError()
                     guard g == generation else { return }
-                    return await teardown(error: error ?? "The VPN was turned off by macOS", endedPause: state.phase == .paused, g)
+                    return await teardown(error: error ?? RunState.macOSTurnOffBanner, endedPause: state.phase == .paused, g)
                 case .superseded: return
                 case .none: break
                 }
@@ -2700,7 +2700,7 @@ final class Connection {
                     let error = await tunnel.disconnectError()
                     guard g == generation else { return }
                     // Not while an operation is under way (one queued, or a Disconnect stopping): it owns the outcome.
-                    await teardown(error: error ?? "The VPN was turned off by macOS", g)
+                    await teardown(error: error ?? RunState.macOSTurnOffBanner, g)
                 }
                 if tunnel.status == .disconnected || tunnel.status == .invalid {
                     adoptionObserved = false
@@ -3570,7 +3570,7 @@ final class Connection {
             let error = await tunnel.disconnectError()
             guard g == generation else { return }
             stopAdopting()
-            await teardown(error: error ?? "The VPN was turned off by macOS", g)
+            await teardown(error: error ?? RunState.macOSTurnOffBanner, g)
         } catch {
             guard g == generation else { return }
             let failure = message(error, "Could not take over the running VPN")

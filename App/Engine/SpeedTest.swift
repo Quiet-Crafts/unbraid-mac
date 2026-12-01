@@ -25,6 +25,7 @@ final class SpeedTest {
     /// nearest one).
     struct Run: Sendable {
         var exit: String
+        var nodeName: String?
         var phase = Phase.preparing
         var down: Int64?
         var up: Int64?
@@ -129,7 +130,7 @@ final class SpeedTest {
         all = nil
         guard consented, !settling else { return false }
         if store.testsToday >= Self.perDay {
-            run = Run(exit: exit, phase: .failed, error: "M-Lab allows \(Self.perDay) tests a day. Try again tomorrow.")
+            run = Run(exit: exit, nodeName: node?.name, phase: .failed, error: "M-Lab allows \(Self.perDay) tests a day. Try again tomorrow.")
             return false
         }
         let setup = conn.running ?? store.setup
@@ -144,7 +145,7 @@ final class SpeedTest {
                       via: node != nil ? "Tailscale" : route?.source ?? "", name: node?.name ?? vpnServer?.name ?? route?.name ?? "",
                       ip: node?.ip ?? vpnServer?.ip ?? "", epoch: Stats.shared.epoch, mine: attempt, recordAs: StatsMath.idOf(exit, setup: setup))
         job.strict = !anywhere
-        run = Run(exit: exit)
+        run = Run(exit: exit, nodeName: node?.name)
         nodeEngine = nil
         trace.reset()
         task = Task { [self] in
@@ -498,7 +499,7 @@ final class SpeedTest {
             return
         } catch {
             Log.error("speed test", error: error)
-            update(j.mine) { $0.phase = .failed; $0.error = error is Ndt7.Refused && $0.down == nil ? Ndt7.unreachableText : "The test couldn't finish. Check the connection and try again." }
+            update(j.mine) { $0.phase = .failed; $0.error = Ndt7.failureReason(error, downloaded: $0.down != nil) }
         }
     }
 

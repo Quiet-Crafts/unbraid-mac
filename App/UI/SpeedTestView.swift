@@ -28,11 +28,28 @@ struct SpeedTestView: View {
 
     var body: some View {
         let options = choices()
-        // A test whose exit went away while it runs keeps that exit's name, never another's (it is cleared as it ends).
-        let gone = test.testing ? test.run.map(\.exit).flatMap { e in options.contains { $0.id == e } ? nil : e } : nil
-        let picked = if let gone { ran(gone) } else { options.first { $0.id == (test.run?.exit ?? chosen) } ?? options.first }
+        let run = test.run
+        // While a test runs, keep its own exit in view even if that exit disappears.
+        let gone = test.testing ? run.flatMap { r in options.contains { $0.id == r.exit } ? nil : r } : nil
+        let picked = if let gone { ran(gone) } else { options.first { $0.id == (run?.exit ?? chosen) } ?? options.first }
         VStack(spacing: 0) {
             PageHeader(title: "Speed Test", subtitle: "Measure a route's speed with M-Lab")
+            if let reason = Ndt7.failureNotice(failed: run?.phase == .failed, error: run?.error,
+                                              missingCountry: run?.missing, allError: test.all?.error) {
+                let name = run.flatMap { r in
+                    picked?.id == r.exit && !r.exit.hasPrefix(SpeedTest.node) ? nil : ran(r).name
+                }
+                HStack {
+                    Label(name.map { "\($0) · \(reason)" } ?? reason,
+                          systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    if run?.missing != nil, let picked, picked.id == run?.exit, model.vpn.state.phase == .on {
+                        Button("Test With the Nearest Server") { begin(picked, anywhere: true) }.disabled(startBlock != nil)
+                    }
+                }
+                .padding(.horizontal, Layout.gutter).padding(.bottom, Layout.inset)
+            }
             Group {
                 if let notRunning, !test.testing {
                     ContentUnavailableView {
@@ -65,16 +82,15 @@ struct SpeedTestView: View {
         .onAppear { takeRequest() }
         .onChange(of: model.speedTestRequest) { _, _ in takeRequest() }
         .onChange(of: options.map(\.id)) { _, _ in if let r = notRunning { take(r) } }
-        // A finished test whose exit went away (its last app moved, a node offline) is cleared, never shown under another.
+        // Keep a failure notice when its exit goes away, but clear an old measurement.
         .onChange(of: options.map(\.id)) { _, ids in
-            if let e = test.run?.exit, !ids.contains(e), !test.testing { test.clear() }
+            if let run = test.run, run.phase != .failed, !ids.contains(run.exit), !test.testing { test.clear() }
         }
         // A ticked exit whose route went away leaves the selection as it goes, so the count stays true. Watched here, not
         // read in the body, which redraws with every reading.
         .task { for await _ in Observations({ (Connection.shared.running ?? model.setup).routes.map(\.id) }) { pruneSelected() } }
-        // ...and one that went away while it ran is cleared as it ends.
         .onChange(of: test.testing) { _, running in
-            if !running, let e = test.run?.exit, !options.contains(where: { $0.id == e }) { test.clear() }
+            if !running, let run = test.run, run.phase != .failed, !options.contains(where: { $0.id == run.exit }) { test.clear() }
         }
         .sheet(isPresented: Binding(get: { test.all?.phase == .deciding }, set: { if !$0 && test.all?.phase == .deciding { test.cancel() } })) {
             SheetFrame(title: "Before the test", width: SheetWidth.form) {
@@ -164,12 +180,11 @@ struct SpeedTestView: View {
         Choice(id: SpeedTest.node + n.ip, name: n.name, via: "Tailscale", node: true, mark: Ink.route(3), text: Ink.route(3))
     }
 
-    /// The exit of a running test that is no longer offered: its route in the setup or its Tailscale node; one neither
-    /// knows is named by its id, as `choices()` does.
-    private func ran(_ id: String) -> Choice {
-        if id.hasPrefix(SpeedTest.node) {
-            let ip = String(id.dropFirst(SpeedTest.node.count))
-            return choice(Connection.shared.state.tsExitNodes.first { $0.ip == ip } ?? TsNode(name: ip, ip: ip, online: false))
+    /// The tested exit, including when it no longer appears in the picker.
+    private func ran(_ run: SpeedTest.Run) -> Choice {
+        let id = run.exit
+        if let name = Ndt7.nodeTestLabel(exit: id, capturedName: run.nodeName) {
+            return Choice(id: id, name: name, via: "Tailscale", node: true, mark: Ink.route(3), text: Ink.route(3))
         }
         return choice(id, Connection.shared.running?.route(id) ?? model.setup.route(id))
     }
@@ -186,6 +201,7 @@ struct SpeedTestView: View {
     }
 
     private func beginAll() {
+        guard startBlock == nil else { return }
         if !test.consented { consent = true; return }
         nearest = []
         pruneSelected()
@@ -199,7 +215,10 @@ struct SpeedTestView: View {
         if !selected.isSubset(of: ids) { selected.formIntersection(ids) }
     }
 
+    private var startBlock: String? { Ndt7.startBlock(hasProbe: Connection.shared.probe != nil) }
+
     private func begin(_ c: Choice, anywhere: Bool = false) {
+        guard model.vpn.state.phase == .on, startBlock == nil else { return }
         test.start(exit: c.id, anywhere: anywhere)
     }
 
@@ -243,7 +262,7 @@ struct SpeedTestView: View {
     }
 
     private func content(_ options: [Choice], _ c: Choice) -> some View {
-        let run = test.run, testing = test.testing
+        let run = test.run.flatMap { $0.exit == c.id ? $0 : nil }, testing = test.testing
         // "All" unless a single exit's test is under way: that one keeps its own exit even when no other is left.
         let all = (chosen == "all" || options.isEmpty) && !(testing && run != nil)
         let setup = Connection.shared.running ?? model.setup
@@ -267,12 +286,16 @@ struct SpeedTestView: View {
                         Button("Cancel") { test.cancel() }.contentButton().controlSize(.large).keyboardShortcut(.cancelAction)
                     } else {
                         Button(run?.phase == .done || test.all?.phase == .done ? "Test Again" : "Start Test") { if all { beginAll() } else { start(c) } }
-                            .disabled(all && !selection.canStart)
+                            .disabled(startBlock != nil || (all && !selection.canStart))
                             .contentButton(prominent: true).controlSize(.large).keyboardShortcut(.defaultAction)
                             .accessibilityLabel(all ? "Start speed test through the selected exits" : "Start speed test through \(c.name)")
                     }
                 }
 
+                if !testing, let startBlock {
+                    Label(startBlock, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if all {
                     allContent(options, setup: setup, count: count, message: selection.message)
                 } else {
@@ -296,16 +319,6 @@ struct SpeedTestView: View {
                 }
                 .fixedSize(horizontal: false, vertical: true)
 
-                if let e = run?.error {
-                    Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText).frame(maxWidth: .infinity, alignment: .leading)
-                }
-                if let country = run?.missing {
-                    HStack(spacing: 12) {
-                        Text("M-Lab couldn't find an available test server in \(country), so this exit can't be tested in its own country.").foregroundStyle(Ink.dim)
-                        Spacer()
-                        Button("Test With the Nearest Server") { begin(c, anywhere: true) }
-                    }
-                }
                 Text(caption(c, run)).font(.system(size: 12)).foregroundStyle(Ink.dim).frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -346,7 +359,6 @@ struct SpeedTestView: View {
                         Figure(value: reading > 0 ? Units.speed(Double(reading)).0 : "–", unit: reading > 0 ? Units.speed(Double(reading)).1 : "Mbps")
                     }.frame(maxWidth: .infinity)
                     if let up = all.up { Text("Upload \(Units.speed(Double(up)).0) \(Units.speed(Double(up)).1)") }
-                    if let error = all.error { Text(error).foregroundStyle(Ink.failedText) }
                     if let notice = all.notice { Text(notice).foregroundStyle(Ink.failedText) }
                     ForEach(all.legs, id: \.exit) { leg in
                         let name = options.first(where: { $0.id == leg.exit })?.name ?? leg.exit
@@ -429,7 +441,7 @@ private struct Reading: View {
         case .download: "Download · measuring"
         case .upload: "Upload · measuring"
         case .done: "Download"
-        case .failed: "Stopped"
+        case .failed: "Failed"
         }
     }
 

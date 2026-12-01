@@ -1,6 +1,43 @@
 import XCTest
 
 final class Ndt7Tests: XCTestCase {
+    func testCombinedFailureShowsWithoutASingleRun() {
+        let error = "The connection changed during the test. Try again."
+        XCTAssertEqual(Ndt7.failureNotice(failed: false, error: nil, missingCountry: nil, allError: error), error)
+        XCTAssertNil(Ndt7.failureNotice(failed: false, error: nil, missingCountry: nil, allError: nil))
+    }
+
+    func testNodeFailureLabelUsesCapturedNameOrGenericFallback() {
+        let exit = "ts:100.64.0.1"
+        XCTAssertEqual(Ndt7.nodeTestLabel(exit: exit, capturedName: "Office"), "Office")
+        XCTAssertEqual(Ndt7.nodeTestLabel(exit: exit, capturedName: nil), "Tailscale exit node")
+        XCTAssertEqual(Ndt7.nodeTestLabel(exit: exit, capturedName: ""), "Tailscale exit node")
+        XCTAssertNil(Ndt7.nodeTestLabel(exit: "ordinary-route", capturedName: nil))
+    }
+
+    func testSpeedTestRequiresProbeButAllowsAnAvailableExit() {
+        XCTAssertEqual(Ndt7.startBlock(hasProbe: false), "Speed testing isn't available on this connection. Reconnect and try again.")
+        XCTAssertNil(Ndt7.startBlock(hasProbe: true))
+    }
+
+    func testOnlyFailedRunShowsItsReasonOrFallback() {
+        XCTAssertNil(Ndt7.failureNotice(failed: false, error: "Connection changed", missingCountry: nil))
+        XCTAssertEqual(Ndt7.failureNotice(failed: true, error: "Connection changed", missingCountry: nil), "Connection changed")
+        XCTAssertEqual(Ndt7.failureNotice(failed: true, error: nil, missingCountry: "Italy"),
+                       "M-Lab couldn't find an available test server in Italy, so this exit can't be tested in its own country.")
+        XCTAssertEqual(Ndt7.failureNotice(failed: true, error: nil, missingCountry: nil),
+                       "The test couldn't finish. Check the connection and try again.")
+    }
+
+    func testSpeedTestShowsSafeReasonsAndKeepsUnknownDetailsPrivate() {
+        let fallback = "The test couldn't finish. Check the connection and try again."
+        XCTAssertEqual(Ndt7.failureReason(Fail("Connect first"), downloaded: false), "Connect first")
+        XCTAssertEqual(Ndt7.failureReason(Http.Status(code: 503), downloaded: false), "The test server lookup returned HTTP 503.")
+        XCTAssertEqual(Ndt7.failureReason(Ndt7.Refused(), downloaded: false), Ndt7.unreachableText)
+        XCTAssertEqual(Ndt7.failureReason(Ndt7.Refused(), downloaded: true), fallback)
+        XCTAssertEqual(Ndt7.failureReason(URLError(.cannotConnectToHost), downloaded: false), fallback)
+    }
+
     func testTransportErrorBeforeDurationFailsUnlessServerClosedNormally() {
         XCTAssertTrue(Ndt7.transportFailed(elapsedMs: 3000, normalClose: false))
         XCTAssertFalse(Ndt7.transportFailed(elapsedMs: 3000, normalClose: true))

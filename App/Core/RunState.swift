@@ -7,6 +7,28 @@ nonisolated struct RunState: Equatable, Sendable {
     typealias Revision = String
     enum StandIn: Equatable, Sendable { case none, denyAll, pause, fallback, foreign }
 
+    static let macOSTurnOffBanner = "The VPN was turned off by macOS"
+
+    enum OffStatus: Equatable {
+        case off, turnedOffByMacOS, failed
+
+        init(error: String?) {
+            switch error {
+            case nil: self = .off
+            case RunState.macOSTurnOffBanner: self = .turnedOffByMacOS
+            default: self = .failed
+            }
+        }
+
+        var title: String {
+            switch self {
+            case .off: "VPN off"
+            case .turnedOffByMacOS: "Turned off by macOS"
+            case .failed: "Connection failed"
+            }
+        }
+    }
+
     private(set) var engineStarts = 0
     private(set) var applied: Revision?
     private(set) var appliedSetup: Setup?

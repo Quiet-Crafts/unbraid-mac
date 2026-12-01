@@ -65,8 +65,9 @@ struct MenuBarPanel: View {
     }
 
     private func header(_ v: VpnState) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            StatusDot(color: v.phase == .on ? Ink.connected : v.phase == .paused ? Ink.paused : v.error != nil ? Ink.failed : Ink.off)
+        let failed = v.phase == .off ? RunState.OffStatus(error: v.error) == .failed : v.error != nil
+        return HStack(alignment: .top, spacing: 10) {
+            StatusDot(color: v.phase == .on ? Ink.connected : v.phase == .paused ? Ink.paused : failed ? Ink.failed : Ink.off)
                 .padding(.top, 5)
             VStack(alignment: .leading, spacing: 2) {
                 Text(title(v)).font(.system(size: 13, weight: .semibold))
@@ -135,7 +136,7 @@ struct MenuBarPanel: View {
         case .on: v.runState.protection(blocked: Set(v.blocked.keys)).map { $0 ? "Protected" : "Connected" } ?? "Connected"
         case .connecting: "Connecting"
         case .paused: "Paused"
-        case .off: v.error == nil ? "VPN off" : "Connection failed"
+        case .off: RunState.OffStatus(error: v.error).title
         }
     }
 

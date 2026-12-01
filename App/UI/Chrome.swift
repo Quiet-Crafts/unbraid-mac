@@ -26,12 +26,12 @@ struct ConnectionDock: View {
                 ProgressView().controlSize(.mini)
                 Text("Switching to \(name) · apps reconnect for a moment").foregroundStyle(.secondary).help("Switching to \(name) · apps reconnect for a moment")
             } else { switch v.phase {
-            case .off where v.error != nil:
-                Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Ink.failed)
-                Text("Connection failed").foregroundStyle(.secondary).help("Connection failed")
             case .off:
-                StatusDot(color: Ink.off)
-                Text("VPN off").foregroundStyle(.secondary).help("VPN off")
+                let status = RunState.OffStatus(error: v.error)
+                if status == .failed {
+                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Ink.failed)
+                } else { StatusDot(color: Ink.off) }
+                Text(status.title).foregroundStyle(.secondary).help(status.title)
             case .connecting:
                 ProgressView().controlSize(.mini)
                 Text("Connecting routes…").foregroundStyle(.secondary).help("Connecting routes…")
@@ -54,7 +54,8 @@ struct ConnectionDock: View {
     @ViewBuilder private func button(_ v: VpnState) -> some View {
         switch v.phase {
         case .off:
-            Button { model.connect() } label: { wide(v.error == nil ? "Connect" : "Try Again", v.error == nil ? "power" : "arrow.clockwise") }
+            let failed = RunState.OffStatus(error: v.error) == .failed
+            Button { model.connect() } label: { wide(failed ? "Try Again" : "Connect", failed ? "arrow.clockwise" : "power") }
                 .modifier(DockButtonStyle(compact: compact, prominent: true)).keyboardShortcut("k")
         case .connecting:
             Button { model.disconnect() } label: { wide("Cancel", "xmark") }

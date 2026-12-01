@@ -19,6 +19,33 @@ nonisolated enum Ndt7 {
     /// What a test shows when the locate worked through the exit but no test server accepted a connection.
     static let unreachableText = "M-Lab's test servers couldn't be reached through this exit. Its DNS may block measurement-lab.org (some free VPN servers do)."
 
+    private static let testFailed = "The test couldn't finish. Check the connection and try again."
+
+    static func startBlock(hasProbe: Bool) -> String? {
+        hasProbe ? nil : "Speed testing isn't available on this connection. Reconnect and try again."
+    }
+
+    static func nodeTestLabel(exit: String, capturedName: String?) -> String? {
+        guard exit.hasPrefix(StatsMath.tsNode) else { return nil }
+        if let capturedName, !capturedName.isEmpty { return capturedName }
+        return "Tailscale exit node"
+    }
+
+    static func failureNotice(failed: Bool, error: String?, missingCountry: String?, allError: String? = nil) -> String? {
+        guard failed else { return allError }
+        if let error { return error }
+        if let missingCountry {
+            return "M-Lab couldn't find an available test server in \(missingCountry), so this exit can't be tested in its own country."
+        }
+        return testFailed
+    }
+
+    static func failureReason(_ error: Error, downloaded: Bool) -> String {
+        if let failure = error as? Fail, let message = failure.errorDescription { return message }
+        if let status = error as? Http.Status { return "The test server lookup returned HTTP \(status.code)." }
+        return error is Refused && !downloaded ? unreachableText : testFailed
+    }
+
     /// Try the remaining candidates only when a server refuses the test.
     static func anyOf<T>(_ server: Server, run: (Server) async throws -> T) async throws -> (Server, T) {
         for candidate in [server] + server.others {

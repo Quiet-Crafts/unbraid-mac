@@ -383,7 +383,17 @@ final class AppModel {
     func cancelDisclosure() { disclosure = false; connectAfterDisclosure = false }
 
     func disconnect() { Task { await vpn.disconnect() } }
-    func pause(_ minutes: Int) { Task { await vpn.pause(minutes: minutes) } }
+    private(set) var tsSignInNeededAtPause = false
+
+    func pause(_ minutes: Int) {
+        Task {
+            let state = vpn.state
+            guard state.phase == .on else { return }
+            // Pausing closes the Tailscale watch and clears its live status and login URL.
+            tsSignInNeededAtPause = TsLogin.signInRequired(TailscaleStatus(state.tsState), hasLoginURL: state.tsLoginUrl != nil)
+            await vpn.pause(minutes: minutes)
+        }
+    }
 
     @ObservationIgnored private var routeEdits = RouteEdits()
     @ObservationIgnored private var limitQueue: [LimitAsk] = []

@@ -1,6 +1,15 @@
 import XCTest
 
 final class RunStateTests: XCTestCase {
+    func testMacOSTurnOffHasItsOwnStatus() {
+        XCTAssertEqual(RunState.OffStatus(error: RunState.macOSTurnOffBanner).title, "Turned off by macOS")
+    }
+
+    func testOffStatusKeepsOrdinaryOffAndGenuineFailuresDistinct() {
+        XCTAssertEqual(RunState.OffStatus(error: nil).title, "VPN off")
+        XCTAssertEqual(RunState.OffStatus(error: "Could not connect").title, "Connection failed")
+    }
+
     func testInterimAndItsRecoveryDoNotApplyOrClearRefusal() {
         var state = RunState()
         var before = Setup()

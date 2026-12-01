@@ -1,6 +1,16 @@
 import XCTest
 
 final class TsLoginTests: XCTestCase {
+    func testPausedEnrollmentStillOffersResumeWhenSignInWasObserved() {
+        let signals: [(TailscaleStatus?, Bool)] = [(.signInNeeded, false), (nil, true)]
+        for (status, hasLoginURL) in signals {
+            let needed = TsLogin.signInRequired(status, hasLoginURL: hasLoginURL)
+            XCTAssertEqual(TsLogin.browserAction(phase: .paused, enabled: true, status: nil, link: nil,
+                                                enrolled: true, signInNeededAtPause: needed), .resume)
+        }
+        XCTAssertFalse(TsLogin.signInRequired(.connected, hasLoginURL: false))
+    }
+
     func testPastedAuthKeyNeverChangesTheSelectedServer() {
         for server in [nil, "https://headscale.example:8443"] {
             let change = TsLogin.change(url: server, key: "old-key", to: server, authKey: "  new-key\n")
@@ -29,6 +39,11 @@ final class TsLoginTests: XCTestCase {
         XCTAssertNil(TsLogin.browserAction(phase: .on, enabled: true, status: .connected, link: link))
         let refused = TsLogin.check("http://headscale.example/a", controlUrl: nil)
         XCTAssertEqual(TsLogin.browserAction(phase: .on, enabled: true, status: .signInNeeded, link: refused), .invalidLink)
+    }
+
+    func testPausedEnrollmentHidesSignInButSignedOutCanResume() {
+        XCTAssertNil(TsLogin.browserAction(phase: .paused, enabled: true, status: nil, link: nil, enrolled: true))
+        XCTAssertEqual(TsLogin.browserAction(phase: .paused, enabled: true, status: nil, link: nil, enrolled: false), .resume)
     }
 
     func testApprovalNamesTheAdministratorForAnOwnServer() {
