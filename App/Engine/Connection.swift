@@ -358,24 +358,39 @@ final class Connection {
 
     /// The latest setup stamp the extension took (`noteSetup`); nil until it has, since launch.
     private var notedStamp: String?
+    /// The apps that note named (`AppCatalog.fallbackKeys`), as they were when the extension took it: a scan that finds an
+    /// app it doesn't name makes the fallback stale under the same stamp, so it is published again.
+    private var notedApps: [String: [String]]?
     private var noting: Task<Void, Never>?
 
     /// Tells the extension the setup's latest stamp and its credential-free fallback (`Compiler.staleFallback`), one call
     /// at a time, until it has the current one: from then on, a sealed copy made from an older setup gives way to that
     /// fallback when macOS starts the tunnel on its own (`SetupStamp`). Not while the setup is a stand-in (the keychain
     /// wouldn't open, or a newer unbraid saved it): its fallback would let out what the real one blocks; reading the real
-    /// one renews the stamp, which comes back here.
+    /// one renews the stamp, which comes back here. Nor before the apps are listed: the fallback holds every app that
+    /// isn't on Direct, and only the scan knows them.
     private func noteSetup() {
         guard noting == nil else { return }
         noting = Task { @MainActor in
             defer { noting = nil }
             var failures = 0
-            while store.setupStamp != notedStamp, !store.setupStandIn {
+            while !store.setupStandIn {
+                // The fallback names every app that isn't on Direct, from the scan's list: noted before the first scan
+                // has listed them, it would hold only the routed apps.
+                guard AppCatalog.shared.loaded else {
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
+                    continue
+                }
                 let stamp = store.setupStamp, setup = store.setup
+                let apps = AppCatalog.shared.fallbackPatterns(for: AppCatalog.shared.fallbackKeys(setup))
+                // A scan that found an app the note doesn't name makes it stale although the setup hasn't changed: an
+                // unattended start would let that app out from the Mac's own address. Published again under the same
+                // stamp, which is the setup's (a new one would stop every sealed copy from starting).
+                guard stamp != notedStamp || apps != notedApps else { return }
                 let fallback: String
                 do {
                     fallback = try Compiler.staleFallback(setup, selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath),
-                                                          apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(setup)))
+                                                          apps: apps)
                 } catch {
                     Log.error("setup stamp: no fallback built", error: error)
                     fallback = ""
@@ -383,6 +398,7 @@ final class Connection {
                 if await tunnel.noteSetup(stamp, fallback: fallback) {
                     Log.info("setup stamp: the extension has the latest")
                     notedStamp = stamp
+                    notedApps = apps
                     failures = 0
                 } else {
                     failures += 1
@@ -2607,6 +2623,9 @@ final class Connection {
     /// `reload` and `reconcilePause` retain their generation checks, share the engine's exclusive queue, and decide again
     /// there whether a change is still due.
     private func reconcile() async {
+        // A scan that found an app changes no setup and no stamp, and the note (`noteSetup`) names every app: without this
+        // the extension would keep a fallback that lets the new one out Direct on an unattended start.
+        noteSetup()
         removedPins.update(store.setup, accounts: store.accounts)
         let endedTesting = testingOwner.token != nil && Lifecycle.endTesting(base: testingBase, accounts: testingAccounts, setup: store.setup, currentAccounts: store.accounts)
         if endedTesting { testingOwner.clear(); testingBase = nil; testingAccounts = nil }

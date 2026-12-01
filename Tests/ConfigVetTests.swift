@@ -1000,7 +1000,9 @@ final class FallbackConfigTests: XCTestCase {
             // Only the stale fallback refuses: the sign-out fallback never does.
             XCTAssertFalse(ConfigVet.isFallback(checked), "\(p)")
             XCTAssertTrue(checked.contains("Blocked"), "\(p)")
-            XCTAssertFalse(checked.contains("Routed") || checked.contains("routed.example"), "\(p)")
+            // The app on the default route is held as a Block is: with a VPN default it must not go out from the Mac's own
+            // address. What it holds is a refusal, not a route: no endpoint, no server, no login (checked below).
+            XCTAssertTrue(checked.contains("Routed") && checked.contains("routed.example"), "\(p)")
             let c = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any])
             XCTAssertEqual((c["endpoints"] as? [Any])?.count ?? 0, 0)
             XCTAssertEqual((c["route"] as? [String: Any])?["final"] as? String, "direct")
@@ -1062,9 +1064,48 @@ final class FallbackConfigTests: XCTestCase {
         }
     }
 
-    /// Without a proxy server the stale fallback is what it was: VPN apps and websites go Direct (a known leak of the
-    /// seal round), blocks stay; a VPN route adds nothing to what the blocks alone give.
-    func testAStaleCopysFallbackWithoutAProxyIsUnchanged() throws {
+    /// A stale copy's fallback holds every app and website whose route isn't Direct offline: one the user put on a VPN
+    /// route of its own, and — with a VPN default — every app that merely follows it and was never assigned anything.
+    /// Unbraid itself, the system resolver and the apps set to Direct keep going out, and nothing reaches a server.
+    func testAStaleCopysFallbackHoldsEveryAppWhoseRouteIsNotDirect() throws {
+        var s = Setup()
+        s.routes = [Route(id: "nl", loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands"))]
+        s.defaultRoute = "nl"
+        s.apps = ["com.example.vpn": "nl", "com.example.direct": DIRECT, "com.example.blocked": BLOCK]
+        s.sites = ["routed.example": "nl", "direct.example": DIRECT]
+        // Every installed app's patterns, as `Compiler.fallbackKeys` chooses them: the followed default is not in `apps`.
+        let apps = ["com.example.vpn": ["^/Applications/Vpn\\.app/"],
+                    "com.example.direct": ["^/Applications/Direct\\.app/"],
+                    "com.example.blocked": ["^/Applications/Blocked\\.app/"],
+                    "com.example.follower": ["^/Applications/Follower\\.app/"]]
+        let checked = try ConfigVet.check(Compiler.staleFallback(s, selfPattern: me, apps: apps))
+        XCTAssertTrue(ConfigVet.isFallback(checked, blocks: true), checked)
+        XCTAssertFalse(checked.contains("203.0.113") || checked.contains("socks") || checked.contains("username"), checked)
+        let walk = try EngineWalk(checked)
+        // On a route of its own, following the VPN default, or on a VPN website: all refused.
+        XCTAssertEqual(walk.connect("/Applications/Vpn.app/Contents/MacOS/Vpn", name: nil, ip: EngineWalk.publicAddress), "reject")
+        XCTAssertEqual(walk.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: nil, ip: EngineWalk.publicAddress), "reject")
+        XCTAssertEqual(walk.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: "routed.example", ip: EngineWalk.fake), "reject")
+        // A Direct app, unbraid itself and the system resolver go out: refusing them would cut off the app that fixes this.
+        XCTAssertTrue(walk.connect("/Applications/Direct.app/Contents/MacOS/Direct", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"))
+        XCTAssertTrue(walk.connect("/Applications/Direct.app/Contents/MacOS/Direct", name: "direct.example", ip: EngineWalk.fake).hasPrefix("exit:direct"))
+        XCTAssertTrue(walk.connect("/Applications/unbraid.app/Contents/MacOS/unbraid", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"))
+        XCTAssertTrue(walk.connect("/usr/sbin/mDNSResponder", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"))
+        // With Direct as the default only an app on a route of its own is held; a follower is not, and nothing is refused
+        // wholesale (no `route.final` of its own): the fallback is never a deny-all.
+        var d = s
+        d.defaultRoute = DIRECT
+        let direct = try ConfigVet.check(Compiler.staleFallback(d, selfPattern: me, apps: apps))
+        XCTAssertEqual((try XCTUnwrap(JSONSerialization.jsonObject(with: Data(direct.utf8)) as? [String: Any])["route"] as? [String: Any])?["final"] as? String, "direct")
+        let plain = try EngineWalk(direct)
+        XCTAssertEqual(plain.connect("/Applications/Vpn.app/Contents/MacOS/Vpn", name: nil, ip: EngineWalk.publicAddress), "reject")
+        XCTAssertTrue(plain.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"))
+    }
+
+    /// Without a proxy server too, a stale copy's fallback holds the apps and websites on a VPN route offline: what the
+    /// user ruled out with the route never leaves from the Mac's own address. With Direct as the default only what the
+    /// setup puts on a route of its own is held, so an app that merely follows a Direct default still goes out.
+    func testAStaleCopysFallbackHoldsVpnAppsWithoutAProxyToo() throws {
         // A VPN route, a proxy server route and a block, each with an app and a website.
         func stale(_ p: Prefs, proxy: Bool) -> Setup {
             var s = Setup()
@@ -1079,18 +1120,125 @@ final class FallbackConfigTests: XCTestCase {
         let staleApps = ["com.example.blocked": ["^/Applications/Blocked\\.app/"], "com.example.routed": ["^/Applications/Routed\\.app/"],
                          "com.example.proxied": ["^/Applications/Proxied\\.app/"]]
         for p in prefs {
-            let s = stale(p, proxy: false)
-            var blocksOnly = Setup(); blocksOnly.prefs = p
-            blocksOnly.apps = s.apps.filter { $0.value == BLOCK }; blocksOnly.sites = s.sites.filter { $0.value == BLOCK }
-            let json = try Compiler.staleFallback(s, selfPattern: me, apps: staleApps)
-            XCTAssertEqual(json, try Compiler.staleFallback(blocksOnly, selfPattern: me, apps: staleApps), "\(p)")
-            let walk = try EngineWalk(try ConfigVet.check(json))
-            XCTAssertTrue(walk.connect("/Applications/Routed.app/Contents/MacOS/Routed", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"), "\(p)")
-            XCTAssertTrue(walk.connect("/Applications/Other.app/Contents/MacOS/Other", name: "routed.example", ip: EngineWalk.fake).hasPrefix("exit:direct"), "\(p)")
-            // With a proxy too, the VPN app still goes Direct: only the proxy's apps are added to the refusals.
+            let walk = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(stale(p, proxy: false), selfPattern: me, apps: staleApps)))
+            XCTAssertEqual(walk.connect("/Applications/Routed.app/Contents/MacOS/Routed", name: nil, ip: EngineWalk.publicAddress), "reject", "\(p)")
+            XCTAssertEqual(walk.connect("/Applications/Other.app/Contents/MacOS/Other", name: "routed.example", ip: EngineWalk.fake), "reject", "\(p)")
+            // With a proxy too, the VPN app is refused the same way: the proxy's apps are no longer the only ones added.
             let proxied = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(stale(p, proxy: true), selfPattern: me, apps: staleApps)))
-            XCTAssertTrue(proxied.connect("/Applications/Routed.app/Contents/MacOS/Routed", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"), "\(p)")
+            XCTAssertEqual(proxied.connect("/Applications/Routed.app/Contents/MacOS/Routed", name: nil, ip: EngineWalk.publicAddress), "reject", "\(p)")
+            // A Direct default holds only what the setup puts on a route of its own: an app that follows it still goes out.
+            var d = stale(p, proxy: false)
+            d.defaultRoute = DIRECT
+            let plain = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(d, selfPattern: me, apps: staleApps)))
+            XCTAssertTrue(plain.connect("/Applications/Other.app/Contents/MacOS/Other", name: nil, ip: EngineWalk.publicAddress).hasPrefix("exit:direct"), "\(p)")
+            XCTAssertEqual(plain.connect("/Applications/Routed.app/Contents/MacOS/Routed", name: nil, ip: EngineWalk.publicAddress), "reject", "\(p)")
         }
+    }
+
+    /// A held app keeps the local network. A stale copy's fallback holds every app whose route isn't Direct, and with
+    /// local access on such an app reached the printer had its route run: a hold is not a Block the user set. A Block the
+    /// user set stays blocked on the local network at the kill switch's Home level, and a held app's own lookups are
+    /// refused whatever it may reach.
+    func testAFallbacksHeldAppsKeepTheLocalNetworkWhileItsBlocksDont() throws {
+        var p = Prefs()
+        p.killLevel = .home
+        func stale(lan: Bool) -> Setup {
+            var s = Setup()
+            s.prefs = p
+            s.prefs.lan = lan
+            s.routes = [Route(id: "nl", loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands"))]
+            s.defaultRoute = "nl"
+            s.apps = ["com.example.vpn": "nl", "com.example.blocked": BLOCK]
+            return s
+        }
+        let apps = ["com.example.vpn": ["^/Applications/Vpn\\.app/"], "com.example.blocked": ["^/Applications/Blocked\\.app/"],
+                    "com.example.follower": ["^/Applications/Follower\\.app/"]]
+        let checked = try ConfigVet.check(Compiler.staleFallback(stale(lan: true), selfPattern: me, apps: apps))
+        let walk = try EngineWalk(checked)
+        // The printer on the local network: what an app on a route that runs reaches, a held app reaches too.
+        XCTAssertTrue(walk.connect("/Applications/Vpn.app/Contents/MacOS/Vpn", name: nil, ip: "192.168.1.10").hasPrefix("exit:direct"), checked)
+        XCTAssertTrue(walk.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: nil, ip: "192.168.1.10").hasPrefix("exit:direct"), checked)
+        // The internet, and a Block the user set on the local network: refused, as before.
+        XCTAssertEqual(walk.connect("/Applications/Vpn.app/Contents/MacOS/Vpn", name: nil, ip: EngineWalk.publicAddress), "reject", checked)
+        XCTAssertEqual(walk.connect("/Applications/Blocked.app/Contents/MacOS/Blocked", name: nil, ip: "192.168.1.10"), "reject", checked)
+        var nested = stale(lan: true)
+        nested.apps["com.example.child"] = BLOCK
+        var overlapping = apps
+        overlapping["com.example.child"] = ["^/Applications/Vpn\\.app/Contents/Helpers/Child$"]
+        let nestedWalk = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(nested, selfPattern: me, apps: overlapping)))
+        XCTAssertEqual(nestedWalk.connect("/Applications/Vpn.app/Contents/Helpers/Child", name: nil, ip: "192.168.1.10"), "reject")
+        // Never DNS, though: a resolver on the local network would answer, a channel to the internet.
+        let rules = ((try JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any])?["route"] as? [String: Any])?["rules"] as? [[String: Any]] ?? []
+        XCTAssertTrue(rules.contains { ($0["port"] as? [Int]) == [53, 853] && ($0["process_path_regex"] as? [String])?.contains { $0.contains("Vpn") } == true }, checked)
+        XCTAssertTrue(ConfigVet.isFallback(checked, blocks: true), checked)
+        // A remote Home subnet must win over the overlapping local-network rule at both kill levels.
+        for level in [KillLevel.internet, .home] {
+            var remote = stale(lan: true)
+            remote.prefs.killLevel = level
+            remote.home.wg = WgPeer(name: "Home", privateKey: "", address: ["10.0.0.2/32"], publicKey: "", endpoint: "example.com:51820", allowedIps: ["192.168.10.0/24"])
+            let guarded = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(remote, selfPattern: me, apps: apps)))
+            XCTAssertEqual(guarded.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: nil, ip: "192.168.10.5"), "reject")
+            XCTAssertTrue(guarded.connect("/Applications/Follower.app/Contents/MacOS/Follower", name: nil, ip: "192.168.1.10").hasPrefix("exit:direct"))
+        }
+        // With local access off, nothing is let out there either.
+        let off = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(stale(lan: false), selfPattern: me, apps: apps)))
+        XCTAssertEqual(off.connect("/Applications/Vpn.app/Contents/MacOS/Vpn", name: nil, ip: "192.168.1.10"), "reject")
+    }
+
+    /// A held website is one whose rule applies: the fallback blocks the websites whose rules normal compilation uses, so
+    /// a saved rule it ignores (a name on the own network, `printer.lan`) must not become an active Block there.
+    func testAFallbacksHeldSitesAreOnlyTheRulesNormalCompilationApplies() throws {
+        var s = Setup()
+        s.routes = [Route(id: "nl", loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands"))]
+        s.defaultRoute = "nl"
+        s.sites = ["printer.lan": "nl", "blocked.example": BLOCK, "routed.example": "nl"]
+        // Normal compilation ignores the rule for a name on the own network, judged from the saved setup (L6).
+        XCTAssertNil(Sites.applied(s)["printer.lan"])
+        let walk = try EngineWalk(try ConfigVet.check(Compiler.staleFallback(s, selfPattern: me, apps: [:])))
+        XCTAssertTrue(walk.connect(nil, name: "printer.lan", ip: EngineWalk.publicAddress).hasPrefix("exit:direct"), "a name no rule claims")
+        // The websites the rules do apply are held, a Block the user set included.
+        XCTAssertEqual(walk.connect(nil, name: "blocked.example", ip: EngineWalk.publicAddress), "reject")
+        XCTAssertEqual(walk.connect(nil, name: "routed.example", ip: EngineWalk.publicAddress), "reject")
+    }
+
+    /// The note an unattended start's fallback travels in is bigger now: every installed app's patterns, not only the
+    /// routed ones. On a Mac with 300 apps it must stay well inside what the same XPC call and the extension's vault
+    /// already carry — the deny-all a pause seals from the same 300 apps — and still be the fallback the extension takes.
+    func testTheNoteWithEveryAppsPatternsStaysInsideWhatTheExtensionAlreadyCarries() throws {
+        var s = Setup()
+        s.prefs.lan = true
+        s.prefs.killLevel = .home
+        var apps: [String: [String]] = [:]
+        for i in 0..<300 { apps["com.example.app\(i)"] = [Compiler.pattern(forPath: "/Applications/App\(i).app/Contents/MacOS/App\(i)", ignoringCase: true)] + AppPaths.blockedTranslocations(["/Applications/App\(i).app"]) }
+        let fallback = try ConfigVet.check(Compiler.staleFallback(s, selfPattern: me, apps: apps))
+        // Every one of them is held: naming each is what makes the note bigger.
+        XCTAssertEqual(try EngineWalk(fallback).connect("/Applications/App299.app/Contents/MacOS/App299", name: nil, ip: EngineWalk.publicAddress), "reject")
+        XCTAssertTrue(ConfigVet.isFallback(fallback, blocks: true))
+        XCTAssertEqual(try EngineWalk(fallback).connect("/private/var/folders/a/T/AppTranslocation/new/d/App299.app/Contents/MacOS/App299", name: nil, ip: EngineWalk.publicAddress), "reject")
+        let note = try XCTUnwrap(SetupStamp.encode(stamp: "12345678-1234-1234-1234-123456789012", fallback: fallback))
+        // A pause seals a deny-all made from the same 300 apps through the same call, into the same vault.
+        var blocked = s
+        for key in apps.keys { blocked.apps[key] = BLOCK }
+        let denyAll = try ConfigVet.check(Compiler.denyAll(Compiler.Input(setup: blocked, links: [:], apps: apps, selfPattern: me, tsSuffix: nil, probe: nil)))
+        XCTAssertGreaterThan(denyAll.utf8.count, 10_000)
+        XCTAssertLessThanOrEqual(note.count, denyAll.utf8.count * 4, "the note weighs \(note.count) bytes against a deny-all's \(denyAll.utf8.count)")
+        // And under a megabyte in any case: the vault file and the XPC message carry far more than that.
+        XCTAssertLessThan(note.count, 1_000_000)
+        XCTAssertEqual(SetupStamp.decode(note)?.fallback, fallback)
+    }
+
+    /// The keys an unattended start's fallback is given: every app installed here, and the setup's own, so an app that
+    /// merely follows a VPN default is held too. unbraid itself is never one of them, routed or not: it goes Direct.
+    func testAnUnattendedStartsKeysAreEveryInstalledAppAndNeverUnbraidItself() {
+        var s = Setup()
+        s.apps = ["com.example.routed": "nl", "com.example.remembered": "nl"]
+        s.routes.append(Route(id: "p1", socks5: Socks5Profile(name: "Office proxy", host: "203.0.113.20", port: 1080, username: nil, item: "0F6C7A44-5B1E-4B7C-9D0A-3E2B1C4D5E6F", proxyApp: "/opt/homebrew/bin/ssh")))
+        let keys = Compiler.fallbackKeys(s, installed: ["com.example.installed", "app.unbraid", "com.example.routed"], own: "app.unbraid")
+        XCTAssertEqual(Set(keys), ["com.example.installed", "com.example.routed", "com.example.remembered", "/opt/homebrew/bin/ssh"])
+        // Routed by the user, unbraid is still left out: refusing it would cut the app off from what fixes the fallback.
+        var routed = s
+        routed.apps["app.unbraid"] = "nl"
+        XCTAssertFalse(Compiler.fallbackKeys(routed, installed: ["app.unbraid"], own: "app.unbraid").contains("app.unbraid"))
     }
 
     func testOnlyADirectConfigurationWithoutAccountsOrServersIsAFallback() throws {

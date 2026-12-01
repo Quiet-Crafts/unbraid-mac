@@ -213,6 +213,15 @@ final class AppCatalog {
         return index[id] ?? (id.hasPrefix("/") || id.hasPrefix("~/") ? Self.tool(id) : nil)
     }
 
+    /// The keys an unattended start's fallback names (`Compiler.fallbackKeys`), as the scan lists the apps now: what the
+    /// connection compares with the keys the extension was last told, so a scan that finds an app the note doesn't name
+    /// has it published again (the app would go Direct on a stale start otherwise). Every app listed here, not only the
+    /// routed ones, because with a VPN default an app that merely follows it is held offline too; unbraid itself is one of
+    /// the keys left out there, as it goes Direct (`patterns(for:)` turns these into what the fallback holds).
+    func fallbackKeys(_ setup: Setup) -> [String] {
+        Compiler.fallbackKeys(setup, installed: apps.map(\.id), own: Bundle.main.bundleIdentifier).sorted()
+    }
+
     /// The apps whose patterns the compiler needs for [setup]: those it routes, and those listed here on the default route
     /// inside the bundle of one routed elsewhere, which get a rule of their own (`Compiler.nestedDefaults`).
     func routingKeys(_ setup: Setup) -> [String] {
@@ -278,6 +287,15 @@ final class AppCatalog {
             if !patterns.isEmpty { out[key] = patterns }
         }
         return out
+    }
+
+    /// A fallback holds these apps before a fresh translocated copy can be observed starting.
+    func fallbackPatterns(for keys: [String]) -> [String: [String]] {
+        var result = patterns(for: keys)
+        for key in keys where result[key] != nil {
+            result[key] = Array(Set((result[key] ?? []) + (patternCache[key]?.blocked ?? []))).sorted()
+        }
+        return result
     }
 
     /// The other routed tools that lead to the same program as tool `key` on another route (see `AppPaths.sharing`).
