@@ -697,13 +697,23 @@ nonisolated enum Socks5Secrets {
     static func held(_ setup: Setup) -> Set<String> { Set(passwords(setup).keys) }
 
     /// Stores [password] as [item]'s, or removes it (nil); false when the keychain didn't take the change.
+    ///
+    /// The value is changed in place first and the item added only when it isn't there: nothing is removed before the new
+    /// password is stored, so a refused write, a locked keychain or a crash between the two leaves the old password rather
+    /// than none, and the route with it.
     @discardableResult
     static func set(_ item: String, _ password: String?) -> Bool {
         guard let password else { return remove(item) }
-        _ = remove(item)
-        let add = query(item).merging([kSecValueData as String: Data(password.utf8),
-                                       kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly]) { $1 }
-        return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        let data = Data(password.utf8)
+        switch SecItemUpdate(query(item) as CFDictionary, [kSecValueData as String: data] as CFDictionary) {
+        case errSecSuccess: return true
+        case errSecItemNotFound:
+            var add = query(item)
+            add[kSecValueData as String] = data
+            add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+            return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+        default: return false
+        }
     }
 
     /// Removes [item]'s password, or with nil every one (Sign Out of Everything). Without the app group's entitlement (a

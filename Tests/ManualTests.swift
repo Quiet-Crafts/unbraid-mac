@@ -473,10 +473,42 @@ final class ManualTests: XCTestCase {
         bad("too long", "ss://\(ok)@h.example:1/?plugin=" + String(repeating: "a", count: 9000))
         bad("credentials are too long", "ss://\(b64("aes-256-gcm:" + String(repeating: "p", count: 2000)))@h.example:1")
         bad("credentials are too long", "ss://aes-256-gcm:" + String(repeating: "p", count: 2000) + "@h.example:1")
-        bad("name is too long", "ss://\(ok)@h.example:1#" + String(repeating: "n", count: 200))
         bad("name is too long", "ss://\(ok)@h.example:1", name: String(repeating: "n", count: 200))
         bad("host is too long", "ss://\(ok)@" + String(repeating: "h", count: 300) + ":1")
-        XCTAssertEqual(try Manual.parseSs("ss://\(ok)@h.example:1#" + String(repeating: "n", count: 128)).name.count, 128)
+        // A fragment longer than a name may be is the provider's label: cut to the 40 an import gives a name, not
+        // refused. A fragment that fits is kept whole.
+        XCTAssertEqual(try Manual.parseSs("ss://\(ok)@h.example:1#" + String(repeating: "n", count: 200)).name.count, 40)
+        XCTAssertEqual(try Manual.parseSs("ss://\(ok)@h.example:1#" + String(repeating: "n", count: 40)).name.count, 40)
+    }
+
+    /// A fragment longer than a name may be is the provider's label, not the user's: it is cut to the length the
+    /// importer gives a name, so the link imports. A name the user typed over `maxSsName` is still refused.
+    /// A fragment longer than a name may be is the provider's label, not the user's: it is cut to the length an import
+    /// gives a name, so the link imports. A name the user typed over `maxSsName` is still refused.
+    func testALongFragmentIsShortenedInsteadOfRefused() throws {
+        let ok = b64("aes-256-gcm:pw")
+        let p = try Manual.parseSs("ss://\(ok)@h.example:1#" + String(repeating: "n", count: 200))
+        XCTAssertEqual(p.name, String(repeating: "n", count: 40))
+        XCTAssertEqual(p.server, "h.example"); XCTAssertEqual(p.port, 1)
+        XCTAssertEqual(p.method, "aes-256-gcm"); XCTAssertEqual(p.password, "pw")
+        rejects("name is too long") { _ = try Manual.parseSs("ss://\(ok)@h.example:1", name: String(repeating: "n", count: 200)) }
+        // The name the user typed is taken when it fits, however long the fragment was.
+        XCTAssertEqual(try Manual.parseSs("ss://\(ok)@h.example:1#" + String(repeating: "n", count: 200), name: "Home").name, "Home")
+    }
+
+    /// The 40 characters a fragment is cut to are not 40 of a name's units: a country flag is one character and four
+    /// units, so 40 of them are 160. The cut is made inside both limits, at a character boundary, so the link imports.
+    func testAFragmentOfFlagsIsCutToWhatANameMayBe() throws {
+        let ok = b64("aes-256-gcm:pw")
+        let flags = String(repeating: "🇳🇱", count: 40)
+        XCTAssertEqual(flags.count, 40); XCTAssertEqual(flags.utf16.count, 160)
+        let p = try Manual.parseSs("ss://\(ok)@h.example:1#" + flags)
+        XCTAssertEqual(p.name, String(repeating: "🇳🇱", count: 32))
+        XCTAssertLessThanOrEqual(p.name.utf16.count, 128)
+        XCTAssertEqual(p.server, "h.example"); XCTAssertEqual(p.port, 1)
+        // The name the user typed replaces it, as before; one over `maxSsName` is still refused.
+        XCTAssertEqual(try Manual.parseSs("ss://\(ok)@h.example:1#" + flags, name: "Home").name, "Home")
+        rejects("name is too long") { _ = try Manual.parseSs("ss://\(ok)@h.example:1#" + flags, name: String(repeating: "🇳🇱", count: 40)) }
     }
 
     func testJsonValueSerializesDeterministically() {

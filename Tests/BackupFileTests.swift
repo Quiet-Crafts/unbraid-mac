@@ -196,6 +196,24 @@ final class BackupFileTests: XCTestCase {
         XCTAssertEqual(failure(Data(count: BackupFile.maxSize + 1)), .tooLarge)
     }
 
+    /// A backup written to the user's folder lands as their file and nothing else: the bytes that were sealed, their
+    /// permissions, and no temporary file left beside it.
+    func testTheWrittenFileIsTheFilesAndNothingElse() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unbraid-write-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "backup.unbraidbackup")
+        let file = try fast(Data(#"{"setup":{}}"#.utf8))
+        try BackupFile.write(file, to: url)
+        XCTAssertEqual(try Data(contentsOf: url), file)
+        XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int, 0o600)
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["backup.unbraidbackup"])
+        // Written again, it is replaced in one step, not added to.
+        try BackupFile.write(file + [0], to: url)
+        XCTAssertEqual(try Data(contentsOf: url), file + [0])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["backup.unbraidbackup"])
+    }
+
     func testLooksLikeBackup() throws {
         XCTAssertTrue(BackupFile.looksLikeBackup(try fast(Data())))
         XCTAssertTrue(BackupFile.looksLikeBackup(Data("UNBRAID-BACKUP\n".utf8)))

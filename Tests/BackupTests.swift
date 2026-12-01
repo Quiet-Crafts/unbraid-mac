@@ -306,7 +306,8 @@ final class BackupTests: XCTestCase {
         _ = refused(f.with { $0.profiles.append(Profile(name: "Bad", defaultRoute: "nl", apps: ["org.example.a": "gone"])) })
         _ = refused(f.with { $0.prefs.filter = Filter(id: "no-such-filter") })
         _ = refused(f.with { $0.opts["nord"] = ["protect": String(repeating: "x", count: 300)] })
-        _ = refused(f.with { s in s.routes += (1...Backup.maxRoutes).map { Route(id: "r\($0)") } })
+        // Over what a backup may hold is its own case, so the save sheet can say what to remove: the same setup, refused.
+        XCTAssertEqual(failure { try Backup.valid(f.with { s in s.routes += (1...Backup.maxRoutes).map { Route(id: "r\($0)") } }) }, .tooBig)
         // A route still naming an own server that is gone keeps its config, no longer tied to it.
         XCTAssertNil(try Backup.valid(f.with { $0.servers.removeAll { $0.id == "s1" } }).route("w1")?.own)
     }
@@ -951,6 +952,75 @@ final class BackupTests: XCTestCase {
         }
     }
 
+    /// A profile with an inline certificate writes as a link past the 8 KiB a link may be, so a round trip would refuse
+    /// a backup that restores perfectly well: its fields are compared instead, and it saves and restores as it is.
+    func testAShadowsocksProfileTooLongAsALinkStillRestores() throws {
+        var cert = ss
+        cert.plugin = "v2ray-plugin"
+        cert.pluginOpts = "tls;host=cdn.example;certRaw=" + String(repeating: "A+/", count: 1400)
+        XCTAssertGreaterThan(Manual.ssLink(cert).utf16.count, 8192, "the link a round trip would write is over the cap")
+        var s = full()
+        s.servers.append(OwnServer(id: "s4", ss: cert))
+        XCTAssertEqual(try Backup.valid(s).servers.last, OwnServer(id: "s4", ss: cert))
+        XCTAssertEqual(try read(s).setup.servers.last, OwnServer(id: "s4", ss: cert))
+    }
+
+    /// The import's rule for a host is a length in characters (253), not bytes: a host of three 43-character labels and
+    /// `.example` is 139 characters and 268 bytes, and a backup holding it still saves and restores. Only the characters
+    /// are held to what an import takes, so a direction mark in a host is still refused.
+    func testAShadowsocksHostInItsOwnCharactersStillRestores() throws {
+        var p = ss
+        p.server = Array(repeating: String(repeating: "é", count: 43), count: 3).joined(separator: ".") + ".example"
+        XCTAssertEqual(p.server.utf16.count, 139)
+        XCTAssertEqual(p.server.utf8.count, 268)
+        var s = full()
+        s.servers[2].ss = p
+        s.routes[3].ss = p
+        XCTAssertEqual(try Backup.valid(s).servers[2].ss, p)
+        XCTAssertEqual(try read(s).setup.servers[2].ss, p)
+        var odd = p
+        odd.server = "h\u{200E}.example"
+        s.servers[2].ss = odd
+        s.routes[3].ss = odd
+        XCTAssertFalse(refused(s).isEmpty)
+    }
+
+    /// Judged by their fields, a saved Shadowsocks server is still held to every rule the import makes: what an import
+    /// never writes is refused from a file too, the `cert=` option (it reads a file on this Mac) included.
+    func testAShadowsocksProfileFromAFileIsChecked() throws {
+        let cases: [(String, (inout SsProfile) -> Void)] = [
+            ("method", { $0.method = "none" }), ("cert", { $0.pluginOpts = "cert=/etc/passwd" }), ("password", { $0.password = "" }),
+            ("port", { $0.port = 70000 }), ("plugin", { $0.plugin = nil }), ("host", { $0.server = "a b" }),
+            ("empty opts", { $0.pluginOpts = "" }), ("method again", { $0.method = "aes-256-gcm " }),
+        ]
+        for (why, change) in cases {
+            var s = full()
+            change(&s.servers[2].ss!)
+            XCTAssertFalse(refused(s).isEmpty, why)
+        }
+        XCTAssertNoThrow(try Backup.valid(full()))
+    }
+
+    /// A setup too large for a backup says what to remove, in the save sheet's own voice; the restore's says it about
+    /// the backup it was handed, never as "your setup is damaged".
+    func testATooLargeSetupSaysWhatToRemove() throws {
+        var big = full()
+        big.routes += (1...Backup.maxRoutes).map { Route(id: "r\($0)") }
+        let url = FileManager.default.temporaryDirectory.appending(path: "unbraid-\(UUID().uuidString).unbraidbackup")
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertThrowsError(try BackupFile.save(big, app: "1.2.0", keys: true, passphrase: "correct horse battery staple", to: url)) { error in
+            let why = BackupTexts.saveFailure(error)
+            XCTAssertTrue(why.hasPrefix("This setup is too large for a backup"), why)
+            XCTAssertTrue(why.contains("\(Backup.maxRoutes) routes") && why.contains("\(Backup.maxServers) own servers"), why)
+            XCTAssertFalse(why.contains("couldn't be restored later"), why)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+        // The restore's voice, for the same setup handed over as a backup.
+        let why = try XCTUnwrap(failure { try Backup.read(Backup.export(big, app: "1.2.0", created: .now, keys: true)) }).message
+        XCTAssertTrue(why.contains("more than unbraid keeps"), why)
+        XCTAssertFalse(why.contains("can't be restored"), why)
+    }
+
     // MARK: Words
 
     func testTheSheetsSentences() {
@@ -1100,6 +1170,14 @@ final class BackupTests: XCTestCase {
         XCTAssertTrue(BackupTexts.saveFacts(full(), keys: true).hasSuffix("3 own servers and the Home WireGuard tunnel."))
         XCTAssertTrue(BackupTexts.saveFacts(full(), keys: false).hasSuffix("and 3 own servers."))
         XCTAssertTrue(BackupTexts.saveFacts(full(), keys: false).hasPrefix("One file, locked with a passphrase you choose. It holds 6 routes"))
+    }
+
+    /// A file written where the folder around it couldn't be synced is not a plain "Backup saved.": the sheet has a
+    /// sentence of its own for it, and it doesn't count as a plain success.
+    func testABackupWrittenButNotConfirmedIsNotSaidPlainlySaved() {
+        XCTAssertNotEqual(BackupTexts.savedUnconfirmed, BackupTexts.saved)
+        XCTAssertFalse(BackupTexts.savedUnconfirmed.hasPrefix("Backup saved."))
+        XCTAssertFalse(BackupTexts.isGood(BackupTexts.savedUnconfirmed))
     }
 
     func testTheRestoreNotesSayOnlyWhatIsTrue() throws {

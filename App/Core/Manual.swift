@@ -94,6 +94,18 @@ nonisolated enum Manual {
 
     private static func req(_ ok: Bool, _ message: @autoclosure () -> String) throws { if !ok { throw Fail(message()) } }
     private static func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// `s` cut to what a name may be: at most the 40 characters an import gives a name (`Importer`, `AppModel`), and
+    /// never past `maxSsName` of the units that guard counts — a country flag is one character and four of them. Both
+    /// limits are met at a character boundary, so the cut name is one the label check below takes.
+    private static func fitName(_ s: String) -> String {
+        var out = ""
+        for c in s.prefix(40) {
+            let next = out + String(c)
+            if next.utf16.count > maxSsName { break }
+            out = next
+        }
+        return out
+    }
     /// Kotlin's `lines()`: keeps empty lines, splits on \n, \r\n and \r.
     private static func lines(_ s: String) -> [String] { s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) }
 
@@ -529,7 +541,10 @@ nonisolated enum Manual {
         try req(!s.lowercased().hasPrefix("ssconf://"), "Dynamic ssconf:// keys aren't supported; use the ss:// key")
         try req(s.lowercased().hasPrefix("ss://"), "Not a Shadowsocks link (expected ss://…)")
         let rest = String(s.dropFirst(5))
-        let tag = trim(try unpercent(rest.after("#")))
+        // A fragment longer than a name may be is the provider's label, not a name someone chose: it is cut to what a
+        // name may be (`fitName`, as `Importer` and `AppModel` cut one) instead of refusing the link, and the name the
+        // import is given replaces it after this.
+        let tag = fitName(trim(try unpercent(rest.after("#"))))
         let noFrag = rest.before("#")
         let query = noFrag.after("?")
         var body = noFrag.before("?")
@@ -572,16 +587,34 @@ nonisolated enum Manual {
         try req(label.utf16.count <= maxSsName || label == host, "The server name is too long (at most \(maxSsName) characters)")
         let opts = spec.map { $0.after(";") }.flatMap { $0.isEmpty ? nil : $0 }
         // v2ray-plugin's cert= names a file on the device, which the engine would read: only an inline certificate is taken.
-        // SIP003 escapes with backslashes; they're dropped first so "c\ert=" can't slip past.
-        if let opts {
-            try req(!opts.replacingOccurrences(of: "\\", with: "").split(separator: ";", omittingEmptySubsequences: false).contains { trim($0.before("=")).lowercased() == "cert" },
-                    "The plugin's cert= option reads a file on this Mac; paste the certificate as certRaw= instead")
-        }
+        if let opts { try req(!ssReadsAFile(opts), "The plugin's cert= option reads a file on this Mac; paste the certificate as certRaw= instead") }
         return SsProfile(name: label, server: host, port: port, method: method, password: password, plugin: pluginName, pluginOpts: opts)
     }
 
-    /// `p` as a SIP002 link that `parseSs(_:name:)` reads as `p` again (given its name): a saved server is checked that
-    /// way, as an import would check it. Everything outside the unreserved characters is %-escaped, credentials in
+    /// Whether `opts` names a file for the plugin to read (`cert=`), which the engine would open on this Mac: only an
+    /// inline certificate (`certRaw=`) is taken. SIP003 escapes with backslashes; they're dropped first so "c\ert="
+    /// can't slip past.
+    private static func ssReadsAFile(_ opts: String) -> Bool {
+        opts.replacingOccurrences(of: "\\", with: "").split(separator: ";", omittingEmptySubsequences: false).contains { trim($0.before("=")).lowercased() == "cert" }
+    }
+
+    /// Whether `p` is a Shadowsocks server `parseSs` would read back as itself, judged field by field instead of by
+    /// writing it out as a link and reading it again: a profile with an inline certificate writes as a link past
+    /// `maxSsLink`, and a round trip would refuse a backup that restores as it saved. Every check here is one `parseSs`
+    /// makes, so a file can't hold what an import never makes.
+    static func ssIsSane(_ p: SsProfile) -> Bool {
+        (1...65535).contains(p.port) && ssMethods.contains(p.method) && !p.password.isEmpty
+            && ("\(p.method):\(p.password)").utf16.count <= maxSsUserinfo
+            && !p.server.isEmpty && p.server.utf16.count <= maxHost && !p.server.contains { $0.isWhitespace || $0 == "/" }
+            && (p.name.utf16.count <= maxSsName || p.name == p.server)
+            && (p.plugin.map { ssPlugins.values.contains($0) } ?? true)
+            && (p.plugin != nil || p.pluginOpts == nil)
+            && (p.pluginOpts.map { !$0.isEmpty && !ssReadsAFile($0) } ?? true)
+    }
+
+    /// `p` as a SIP002 link that `parseSs(_:name:)` reads as `p` again (given its name). Exports and imports use this;
+    /// a saved server is checked by its fields (`ssIsSane`), because a long inline certificate passes the 8 KiB a link
+    /// may be. Everything outside the unreserved characters is %-escaped, credentials in
     /// Base64url, so no value can reach another part of the link.
     static func ssLink(_ p: SsProfile) -> String {
         let plain = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")

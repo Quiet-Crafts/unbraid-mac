@@ -249,12 +249,13 @@ private struct SaveSheet: View {
         error = nil
         let (setup, keys, pass, app, generation) = (model.setup, keys, passphrase, BackupFlow.appVersion, flow.generation)
         Task {
-            let failure = await Task.detached(priority: .userInitiated) { () -> String? in
-                do { try BackupFile.save(setup, app: app, keys: keys, passphrase: pass, to: url); return nil } catch { return BackupTexts.saveFailure(error) }
+            let (notice, failure) = await Task.detached(priority: .userInitiated) { () -> (notice: String?, failure: String?) in
+                do { return (try BackupFile.save(setup, app: app, keys: keys, passphrase: pass, to: url) ? BackupTexts.saved : BackupTexts.savedUnconfirmed, nil) }
+                catch { return (nil, BackupTexts.saveFailure(error)) }
             }.value
             busy = false
             guard flow.generation == generation else { return }
-            if let failure { error = failure } else { flow.close(); BackupFlow.notice(BackupTexts.saved) }
+            if let failure { error = failure } else if let notice { flow.close(); BackupFlow.notice(notice) }
         }
     }
 }

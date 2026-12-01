@@ -23,6 +23,8 @@ nonisolated enum Backup {
     /// Why a plaintext can't be restored. `invalid` says what, never a key or a password.
     enum Failure: Error, Equatable {
         case otherPlatform, newer, damaged
+        /// More routes or own servers than a backup may hold: something to remove, not damage.
+        case tooBig
         case invalid(String)
 
         var message: String {
@@ -30,6 +32,7 @@ nonisolated enum Backup {
             case .otherPlatform: "This backup was made by unbraid for Android. Moving a setup from Android isn't supported yet."
             case .newer: "This backup was made by a newer unbraid. Update unbraid to restore it."
             case .damaged: "This backup is damaged or incomplete. Use another copy of it."
+            case .tooBig: "This backup holds more than unbraid keeps: at most \(Backup.maxRoutes) routes and \(Backup.maxServers) own servers."
             case .invalid(let why): "This backup can't be restored: \(why)."
             }
         }
@@ -238,14 +241,20 @@ nonisolated enum Backup {
         s.utf8.count <= 1024 && s.unicodeScalars.allSatisfy { $0 == "\u{200C}" || $0 == "\u{200D}" || !strange.contains($0) }
             && (s.isEmpty || s.unicodeScalars.contains { $0 != "\u{200C}" && $0 != "\u{200D}" && !CharacterSet.whitespaces.contains($0) })
     }
-    private static func plain(_ s: String, max: Int) -> Bool { s.utf8.count <= max && s.unicodeScalars.allSatisfy { !strange.contains($0) } }
+    private static func plain(_ s: String, max: Int) -> Bool { s.utf8.count <= max && noStrangers(s) }
+    /// `plain`'s character rule alone, for a value whose length is the import's to say: a host's 253 is counted in
+    /// characters (`Manual.maxHost`), so a host of `é` labels is not refused for its bytes.
+    private static func noStrangers(_ s: String) -> Bool { s.unicodeScalars.allSatisfy { !strange.contains($0) } }
     private static func plainName(_ n: String) -> Bool { !n.trimmingCharacters(in: .whitespaces).isEmpty && plain(n, max: 256) }
 
     /// `s` if every part of it is as unbraid itself would save it: own servers pass the same checks as an import, every
     /// reference names something that exists, profiles follow their rules, and the engine can build the setup and each
-    /// saved profile. Throws `Failure.invalid`.
+    /// saved profile. Throws `Failure.invalid`, or `Failure.tooBig` for a setup over what a backup may hold.
     static func valid(_ s: Setup) throws -> Setup {
-        try need(s.routes.count <= maxRoutes && s.servers.count <= maxServers && s.profiles.count <= Setup.maxProfiles && s.favorites.count <= 2000
+        // More routes or own servers than a backup may hold is said apart from damage, because it has a remedy: the save
+        // sheet says what to remove. The other counts only a hand-made file breaks stay damage, with the restore's voice.
+        guard s.routes.count <= maxRoutes && s.servers.count <= maxServers else { throw Failure.tooBig }
+        try need(s.profiles.count <= Setup.maxProfiles && s.favorites.count <= 2000
                  && s.apps.count <= maxApps && s.profiles.allSatisfy({ $0.apps.count <= maxApps }) && s.prefs.filter.apps.count <= maxApps,
                  "it holds more than unbraid keeps")
         // Never a name the compiler keeps for itself: a route called so would be read as Direct, Block or a refusal.
@@ -351,7 +360,12 @@ nonisolated enum Backup {
             ok = o.config.utf8.count <= maxConfig && o.username.utf8.count <= 1024 && o.password.utf8.count <= 1024
                 && (try? Manual.parseOvpn(o.config, name: o.name, username: o.username, password: o.password)) != nil
         } else if let p = ss {
-            ok = (try? Manual.parseSs(Manual.ssLink(p), name: p.name)) == p
+            // Field by field, as the keyless branch above: a profile with an inline certificate writes as a link past
+            // the 8 KiB a link may be, and rebuilding it would refuse a backup that restores as it saved. Every rule
+            // the import makes is in `ssIsSane` (the host's length among them, counted as the import counts it), so a
+            // file can't hold what an import never makes; only the characters are added here, and the name is the
+            // `plainName` below.
+            ok = Manual.ssIsSane(p) && noStrangers(p.server) && plain(p.method, max: 64)
         } else { ok = false }
         try need(ok && plainName(name), "own server \(String(name.prefix(40))) is damaged")
     }

@@ -1,8 +1,12 @@
+import Darwin
 import Foundation
 
 /// The words and rules of the backup and restore sheets, so the views only draw them; and saving a backup file.
 nonisolated enum BackupTexts {
     static let saved = "Backup saved."
+    /// The file is where the user put it, but the folder around it couldn't be synced, so its reaching the drive is
+    /// unconfirmed: `save` answers whether the folder was synced, and this is said instead of a plain "Backup saved."
+    static let savedUnconfirmed = "The backup was written, but unbraid couldn't confirm it reached the drive."
     static let restored = "Settings restored."
     /// Notices that report something done rather than something wrong.
     static func isGood(_ notice: String) -> Bool { notice == saved || notice == restored || notice == restoredSignIn }
@@ -83,13 +87,19 @@ nonisolated enum BackupTexts {
 
     /// Why a backup couldn't be saved. Never the system's own message: it may name paths.
     static func saveFailure(_ error: Error) -> String {
-        if let e = error as? BackupFile.Unrestorable { return "Nothing was saved: a backup of this setup couldn't be restored later. \(e.why)" }
+        if let e = error as? BackupFile.Unrestorable {
+            // Too large is the one refusal with a remedy: what to remove, in the save's own voice, never the restore's.
+            if e.tooBig { return tooBig }
+            return "Nothing was saved: a backup of this setup couldn't be restored later. \(e.why)"
+        }
         return switch error as? BackupFile.Failure {
         case .tooLarge: "This setup is too large for a backup"
         case .memory: "There isn't enough memory to lock the backup. Quit some apps and try again."
         default: "The backup couldn't be saved there. Choose another folder and try again."
         }
     }
+    /// A setup holding more than a backup may, said with what to do about it.
+    static let tooBig = "This setup is too large for a backup: unbraid keeps at most \(Backup.maxRoutes) routes and \(Backup.maxServers) own servers. Remove some, then try again."
 
     /// The restore sheet's facts line: "<file> · saved 17 Nov 2026 with unbraid 1.2.0".
     static func restoreFacts(file: String, _ c: Backup.Content, locale: Locale = .current, timeZone: TimeZone = .current) -> String {
@@ -170,32 +180,65 @@ nonisolated extension Backup {
 
 nonisolated extension BackupFile {
     /// `setup` as a backup sealed under `passphrase`, written to `url`. The plaintext never touches the disk and is
-    /// cleared once sealed. Slow (the key derivation): never on the main actor.
+    /// cleared once sealed. Answers whether the folder was synced too (`write`): `false` is a file that is there, whose
+    /// reaching the drive is unconfirmed. Slow (the key derivation): never on the main actor.
     /// [passwords]: proxy server passwords by keychain item; nil reads this Mac's (`Socks5Secrets`), with keys only.
-    static func save(_ setup: Setup, app: String, keys: Bool, passphrase: String, to url: URL, now: Date = .now, passwords: [String: String]? = nil) throws {
+    @discardableResult
+    static func save(_ setup: Setup, app: String, keys: Bool, passphrase: String, to url: URL, now: Date = .now, passwords: [String: String]? = nil) throws -> Bool {
         var plain = Backup.export(setup, app: app, created: now, keys: keys, passwords: passwords ?? (keys ? Socks5Secrets.passwords(setup) : [:]))
         defer { plain.withUnsafeMutableBytes { if let p = $0.baseAddress { _ = memset_s(p, $0.count, 0, $0.count) } } }
         // Read back before anything is written: a backup that couldn't be restored is said now, while the setup is
         // still here to mend, not on the day it is needed.
-        do { _ = try Backup.read(plain) } catch { throw Unrestorable(why: (error as? Backup.Failure)?.message ?? "") }
-        try write(try seal(plain, passphrase: passphrase), to: url)
+        do { _ = try Backup.read(plain) }
+        catch Backup.Failure.tooBig { throw Unrestorable(why: Backup.Failure.tooBig.message, tooBig: true) }
+        catch { throw Unrestorable(why: (error as? Backup.Failure)?.message ?? "") }
+        return try write(try seal(plain, passphrase: passphrase), to: url)
     }
 
-    /// A setup whose backup could not be restored (see `save`), with what the restore would say.
-    struct Unrestorable: Error, Equatable { var why: String }
+    /// A setup whose backup could not be restored (see `save`), with what the restore would say; `tooBig` marks the one
+    /// refusal with a remedy (too many routes or own servers), which the save sheet says in its own words.
+    struct Unrestorable: Error, Equatable { var why: String; var tooBig = false }
 
     /// Writes `data` to `url` in one step: a file only the user can read, made beside it and moved into place, so a
-    /// failure never leaves half a backup or replaces a good one with nothing.
-    static func write(_ data: Data, to url: URL) throws {
+    /// failure never leaves half a backup or replaces a good one with nothing. The new file and the folder around it are
+    /// flushed to the drive before it is called saved: a backup that only reached the drive's cache is not one
+    /// (`Sealed.write` does the same for the files behind it, and is left alone here). Answers whether the folder was
+    /// synced: `false` is the file in place and its reaching the drive unconfirmed.
+    @discardableResult
+    static func write(_ data: Data, to url: URL) throws -> Bool {
         // A short name of its own: one made from the chosen name could be longer than a file name may be.
         let temp = url.deletingLastPathComponent().appending(path: ".unbraid-\(UUID().uuidString).tmp")
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
             throw CocoaError(.fileWriteUnknown)
         }
+        do { try flush(temp) } catch { try? FileManager.default.removeItem(at: temp); throw error }
         if rename(temp.path, url.path) != 0 {
             try? FileManager.default.removeItem(at: temp)
             throw CocoaError(.fileWriteUnknown)
         }
+        return flushFolder(of: url)
+    }
+
+    /// `url` on the drive itself. F_FULLFSYNC, because fsync alone leaves the data in the drive's cache.
+    private static func flush(_ url: URL) throws {
+        let handle = try FileHandle(forWritingTo: url)
+        guard fcntl(handle.fileDescriptor, F_FULLFSYNC) == 0 || fsync(handle.fileDescriptor) == 0 else {
+            try? handle.close()
+            throw CocoaError(.fileWriteUnknown)
+        }
+        try handle.close()
+    }
+
+    /// The rename is the commit: the backup is in place, so a folder that can't be synced is logged, not a failure
+    /// (reporting one would have the user looking for a file that is there). It is not a plain "Backup saved." either:
+    /// the answer says whether the folder was synced, and the sheet says the file was written but unconfirmed.
+    private static func flushFolder(of url: URL) -> Bool {
+        let fd = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY)
+        let synced = fd >= 0 && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0)
+        // The file's name is the user's, not a fact about what the code did: private in the log.
+        if !synced { Log.error("backup: folder not synced", detail: url.lastPathComponent) }
+        if fd >= 0 { Darwin.close(fd) }
+        return synced
     }
 
     /// Reads a file the user chose as a backup: refused before reading it all when larger than a backup can be, or when
