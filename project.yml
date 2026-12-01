@@ -169,6 +169,7 @@ targets:
       - App/Providers
       # The real Kyber library behind IVPN's key exchange (tools/build-kyber.sh), tested by Tests/KyberLibraryTests.swift.
       - App/Engine/KyberEngine.swift
+      - App/Engine/Probe.swift
       - Shared/Fail.swift
       - Shared/Redact.swift
       - Shared/Log.swift

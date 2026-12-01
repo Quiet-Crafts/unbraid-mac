@@ -30,6 +30,7 @@ nonisolated enum Probe {
         c.urlCache = nil
         c.httpCookieStorage = nil
         c.timeoutIntervalForRequest = 15
+        c.timeoutIntervalForResource = 45
         return URLSession(configuration: c)
     }
 

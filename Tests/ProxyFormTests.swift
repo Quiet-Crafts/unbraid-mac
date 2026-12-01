@@ -224,12 +224,23 @@ final class ProxyFormTests: XCTestCase {
         XCTAssertFalse(two.address.contains("p@ss"), "a refused link isn't left showing in Address")
     }
 
+    func testLocalhostAliasAsksForProxyApp() {
+        var form = ProxyForm()
+        form.address = "Proxy.LOCALHOST"
+        XCTAssertTrue(form.onThisMac)
+        XCTAssertFalse(form.remote)
+        XCTAssertEqual(form.displayName, "Proxy on this Mac")
+        let proxy = Socks5Profile(name: "Proxy", host: form.host, port: 1080, item: UUID().uuidString)
+        XCTAssertTrue(proxy.onThisMac)
+        XCTAssertTrue(Setup(routes: [Route(id: "proxy", socks5: proxy)], defaultRoute: DIRECT).asksProxyApp("proxy"))
+    }
+
     func testOnlyALoopbackAddressOrLocalhostCountsAsThisMac() {
         for host in ["127.0.0.1", "127.8.9.10", "localhost", "LOCALHOST", "::1", "[::1]", "0:0:0:0:0:0:0:1"] {
             var f = ProxyForm(); f.address = host
             XCTAssertTrue(f.onThisMac, host); XCTAssertFalse(f.remote, host)
         }
-        for host in ["proxy.localhost", "localhost.example.net", "128.0.0.1", "::2", "::ffff:127.0.0.1", "mac.local"] {
+        for host in ["localhost.example.net", "128.0.0.1", "::2", "::ffff:127.0.0.1", "mac.local"] {
             var f = ProxyForm(); f.address = host
             XCTAssertFalse(f.onThisMac, host); XCTAssertTrue(f.remote, host)
             XCTAssertNotEqual(f.displayName, "Proxy on this Mac", host)

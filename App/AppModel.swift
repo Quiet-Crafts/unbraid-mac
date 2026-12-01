@@ -453,6 +453,7 @@ final class AppModel {
             let currentAccounts = accounts
             let targets = routeEdits.targets(ticket)
             let new = Store.edited(old, change)
+            guard valid() else { return }
             var limits: [String: Limit] = [:]
             for p in Set(new.activeRoutes.filter { !$0.imported }.map { $0.loc.provider }) {
                 if let account = currentAccounts[p], let provider = Providers.get(p), let limit = try? await provider.limit(account) {
@@ -528,23 +529,28 @@ final class AppModel {
     /// `finished`: whether the switch was made, for the switch by network.
     func switchProfile(_ name: String, connectIfOff: Bool = false, offeredGeneration: String? = nil, wanted: (@MainActor () -> Bool)? = nil,
                        finished: ((Bool) -> Void)? = nil) {
-        guard setup.profiles.contains(where: { $0.name == name }) else { return }
+        guard setup.profiles.contains(where: { $0.name == name }) else { finished?(false); return }
         autoSwitch.pickedByHand()
         // Any request still waiting (one by network included) is superseded, even by choosing the profile in use.
         let id = UUID()
         profileSwitchID = id
-        if setup.profile == name { if connectIfOff && vpn.state.phase != .on { connect() }; return }
+        if setup.profile == name {
+            if connectIfOff && vpn.state.phase != .on { connect() }
+            finished?(false)
+            return
+        }
         refusedProfile = nil
+        var changesProfile = true
         guarded({ [weak self] s in
             let running = self?.vpn.state.phase == .on && self?.vpn.state.runState.standIn == RunState.StandIn.none ? self?.vpn.running : nil
             let engine = running == nil ? nil : self?.vpn.profileSwitchEngine
-            s.beginProfileSwitch(name, id: id, running: running, engine: engine)
+            changesProfile = s.beginProfileSwitch(name, id: id, running: running, engine: engine)
         }, targets: [.profile], after: { [weak self] _, _ in
             self?.forgetMoves()
             guard let self, self.profileSwitchID == id, self.setup.pendingSwitch?.id == id else { return }
             if self.vpn.state.phase != .on, connectIfOff { self.connect() }
         }, valid: { [weak self] in
-            guard let self, self.profileSwitchID == id, wanted?() ?? true else { return false }
+            guard let self, self.profileSwitchID == id, changesProfile, wanted?() ?? true else { return false }
             return offeredGeneration == nil || self.profileGeneration == offeredGeneration
         }, finished: finished ?? { _ in })
     }

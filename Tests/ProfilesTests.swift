@@ -226,6 +226,18 @@ final class ProfilesTests: XCTestCase {
         return s
     }
 
+    func testNoOpProfileSwitchReportsFalse() {
+        var setup = switchingSetup()
+        for name in ["Home", "Missing"] {
+            let result: Any = setup.beginProfileSwitch(name, id: UUID(), running: nil, engine: nil)
+            XCTAssertEqual(result as? Bool, false, name)
+            XCTAssertNil(setup.pendingSwitch)
+        }
+        let result: Any = setup.beginProfileSwitch("Trip", id: UUID(), running: nil, engine: nil)
+        XCTAssertEqual(result as? Bool, true)
+        XCTAssertEqual(setup.pendingSwitch?.target, "Trip")
+    }
+
     func testSwitchCapturesRunningEngineAndNewerUserSelection() throws {
         let running = switchingSetup()
         var s = running

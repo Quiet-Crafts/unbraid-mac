@@ -133,6 +133,7 @@
 		5B7F038BB1BB0A9FF0FF25A9 /* EngineSim.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6A5FC2309596D197889A7B5 /* EngineSim.swift */; };
 		5BA3A9B9B25DDC88EDDAB117 /* Ivpn.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8A8882D44810E7996091C410 /* Ivpn.swift */; };
 		5CEEE3F542465B75E76E1B7E /* Appearance.swift in Sources */ = {isa = PBXBuildFile; fileRef = CD379A233842C7895C3A30DF /* Appearance.swift */; };
+		5DB04ACFEA7D48A233122417 /* Probe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EC062A703D4194DE36D1B23 /* Probe.swift */; };
 		5E727B1279CFFDF30095EB2F /* PageRoomTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51BDD0D5E26EB7D7C65D1EB2 /* PageRoomTests.swift */; };
 		5E81B75BEB586E2248D6E54C /* AppGroup.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98821B9E3C4EA8B23F047FA7 /* AppGroup.swift */; };
 		5EAAF6DF8BE57D01F33E8335 /* Kyber.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = BAD53409AC867B8FADEE4349 /* Kyber.xcframework */; };
@@ -1481,6 +1482,7 @@
 				49C8F8B79873F673812051B1 /* Pia.swift in Sources */,
 				5072647D3FD8AA8166A8544D /* PiaTests.swift in Sources */,
 				055A7AB4DBF29656F0C40FDB /* PinnedServerTests.swift in Sources */,
+				5DB04ACFEA7D48A233122417 /* Probe.swift in Sources */,
 				B693AB576F94B99908D899D8 /* ProfilesTests.swift in Sources */,
 				2D5F0C0A2C4511AF0C38A203 /* PromisesTests.swift in Sources */,
 				BD1366ED9AF765941F8C1B3E /* Proton.swift in Sources */,

@@ -144,9 +144,14 @@ nonisolated struct Socks5Profile: Codable, Hashable, Sendable {
     var proxyApp: String? = nil
 
     /// The proxy listens on this Mac's own loopback: as the default route it needs `proxyApp`.
-    var onThisMac: Bool {
+    var onThisMac: Bool { Self.isLocalHost(host) }
+
+    static func isLocalHost(_ host: String) -> Bool {
         let h = host.lowercased()
-        return h == "localhost" || h.hasSuffix(".localhost") || h == "::1" || (FilterServer.ipv4(h) && h.hasPrefix("127."))
+        if h == "localhost" || h.hasSuffix(".localhost") { return true }
+        if FilterServer.ipv4(h) { return h.hasPrefix("127.") }
+        var v6 = in6_addr(), loopback = in6addr_loopback
+        return inet_pton(AF_INET6, h, &v6) == 1 && memcmp(&v6, &loopback, MemoryLayout<in6_addr>.size) == 0
     }
 
     /// What the compiler may hand the engine: a name, an IPv4 or IPv6 address or a host name, a port, and a username the
@@ -879,14 +884,16 @@ nonisolated extension Setup {
         requireKillSwitchForBlocks()
     }
 
-    mutating func beginProfileSwitch(_ name: String, id: UUID, running: Setup?, engine: String?) {
-        guard name != profile, profiles.contains(where: { $0.name == name }) else { return }
+    @discardableResult
+    mutating func beginProfileSwitch(_ name: String, id: UUID, running: Setup?, engine: String?) -> Bool {
+        guard name != profile, profiles.contains(where: { $0.name == name }) else { return false }
         let before = Profile(name: profile ?? "", defaultRoute: defaultRoute, apps: apps, sites: sites), beforePrefs = prefs
         use(name)
         pendingSwitch = ProfileSwitch(id: id, target: name, from: before.name.isEmpty ? nil : before.name, when: .now,
             switched: Profile(name: name, defaultRoute: defaultRoute, apps: apps, sites: sites),
             previous: running.map { Profile(name: $0.profile ?? "", defaultRoute: $0.defaultRoute, apps: $0.apps, sites: $0.sites) },
             previousEngine: engine, before: before, beforePrefs: beforePrefs, switchedPrefs: prefs)
+        return true
     }
 
     mutating func saveAs(_ raw: String) {

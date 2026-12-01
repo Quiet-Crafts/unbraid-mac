@@ -12,6 +12,13 @@ private actor ProbeCalls {
 }
 
 final class ExitProbeTests: XCTestCase {
+    func testProbeSessionHasAResourceDeadline() {
+        let session = Probe.session(tag: "test", probe: (port: 1, password: "test"))
+        defer { session.invalidateAndCancel() }
+        XCTAssertEqual(session.configuration.timeoutIntervalForResource, 45)
+        XCTAssertEqual(session.configuration.timeoutIntervalForRequest, 15)
+    }
+
     func testConcurrencyAndFallback() async {
         let calls = ProbeCalls()
         let tags = Set((0..<9).map(String.init))

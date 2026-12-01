@@ -699,15 +699,8 @@ nonisolated struct ProxyForm: Equatable {
     private var login: String? { username.isEmpty ? nil : username }
     /// The host as the saved profile checks it (`Socks5Profile.valid`): an IPv4 or IPv6 address or a host name.
     private var hostValid: Bool { Socks5Profile(name: "x", host: host, port: 1, item: UUID().uuidString).valid }
-    /// For the warning, the name and the status line: only `localhost` itself or a loopback address (127.0.0.0/8, ::1).
-    /// Any other name, `*.localhost` included, may resolve elsewhere, so it is warned about.
-    var onThisMac: Bool {
-        let h = host.lowercased()
-        if h == "localhost" { return true }
-        if FilterServer.ipv4(h) { return h.hasPrefix("127.") }
-        var v6 = in6_addr(), loopback = in6addr_loopback
-        return inet_pton(AF_INET6, h, &v6) == 1 && memcmp(&v6, &loopback, MemoryLayout<in6_addr>.size) == 0
-    }
+    /// The form and the saved proxy use the same local-host classification.
+    var onThisMac: Bool { Socks5Profile.isLocalHost(host) }
     /// A proxy elsewhere on the network: the warning shows and Add takes two steps.
     var remote: Bool { hostValid && !onThisMac }
 
