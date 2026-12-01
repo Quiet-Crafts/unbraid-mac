@@ -274,9 +274,15 @@ nonisolated struct AirVpn: KeyProvider {
         do { try await journal.remove(item); return result == .removed }
         catch { await journal.release(item); Log.error("AirVPN: couldn't update cleanup journal"); return false }
     }
+    /// A refused API key is a revoked account, not an outage: the device it holds is as good as gone, so the health round
+    /// ends at "sign in again" instead of retrying. Keyed on `AuthError` alone: an unanswered or unreadable `devices` call
+    /// (a rate limit, a bad row) must stay an outage, and a wrong `true` costs the user the sealed account and its device.
     @concurrent func revoked(_ account: String) async throws -> Bool {
-        guard let a = try? keyAccount(account), let key = a.apiKey, let id = a.deviceId, let old = a.deviceKey,
-              let all = try? await devices(key) else { return false }
+        guard let a = try? keyAccount(account), let key = a.apiKey, let id = a.deviceId, let old = a.deviceKey else { return false }
+        let all: [DeviceInfo]
+        do { all = try await devices(key) }
+        catch is AuthError { return true }
+        catch { return false }
         return !all.contains { $0.id == id && $0.key == old }
     }
     @concurrent func device(_ account: String) async throws -> String? {

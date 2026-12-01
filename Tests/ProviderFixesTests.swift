@@ -186,6 +186,32 @@ final class ProviderFixesTests: XCTestCase {
         XCTAssertTrue(unavailable.isEmpty)
     }
 
+    /// Nothing saved and the first fetch failed — a captive portal while setting the app up — is not a fifteen-minute
+    /// lockout: the next pick asks again, and takes what it gets.
+    func testSurfsharkAddressBookRetriesWhenItHasNothingToFallBackOn() async throws {
+        let host = "nl-a.prod.surfshark.com"
+        let calls = Mutex(0)
+        let book = Surfshark.AddressBook(snapshot: .memory())
+        let down: @Sendable () async throws -> [Catalog.Entry] = { calls.withLock { $0 += 1 }; throw Fail("offline") }
+        let first = await book.read(down)
+        XCTAssertTrue(first.isEmpty)
+        XCTAssertEqual(calls.withLock { $0 }, 1)
+        let back: @Sendable () async throws -> [Catalog.Entry] = { calls.withLock { $0 += 1 }; return [Catalog.Entry(hostname: host, ips: ["203.0.113.7"])] }
+        let second = await book.read(back)
+        XCTAssertEqual(second[host], ["203.0.113.7"])
+        XCTAssertEqual(calls.withLock { $0 }, 2)
+    }
+
+    /// A copy dated in the future says nothing about how fresh it is: it is refetched like an old one, not trusted.
+    func testSurfsharkAddressBookRefetchesACopyDatedInTheFuture() async throws {
+        let host = "nl-a.prod.surfshark.com"
+        let ahead = Surfshark.AddressBook.Saved(date: Date(timeIntervalSinceNow: 3600), addresses: [host: ["203.0.113.9"]])
+        let book = Surfshark.AddressBook(snapshot: .memory(try JSONEncoder().encode(ahead)))
+        let fetch: @Sendable () async throws -> [Catalog.Entry] = { [Catalog.Entry(hostname: host, ips: ["203.0.113.7"])] }
+        let fetched = await book.read(fetch)
+        XCTAssertEqual(fetched[host], ["203.0.113.7"])
+    }
+
     func testSurfsharkPinnedKeyNeedsOwnEvidenceDuringOutage() async throws {
         let p = F.surfshark()
         let pinned = Server(name: "nl-ams", host: "nl-ams.prod.surfshark.com", ip: "203.0.113.7", publicKey: F.key, load: -1)

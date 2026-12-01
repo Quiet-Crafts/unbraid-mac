@@ -106,10 +106,15 @@ nonisolated struct Nord: Provider {
         try await NordApi.groupCountries(group, openVpnOnly.contains(group) ? "openvpn_udp" : "wireguard_udp")
     }
 
-    /// The servers of the account's own Dedicated IP, narrowed to `loc`'s country; an account without one is told so.
+    /// The servers of the account's own Dedicated IP, narrowed to `loc`'s country; an account without one is told so,
+    /// and one whose Dedicated IP this build can't use is told that instead (it would otherwise be asked to buy what it
+    /// already owns, the same way every time).
     private func dedicated(_ a: Account, _ loc: Location, _ tech: String) async throws -> [Server] {
-        let mine = try await NordApi.dedicated(a.token, tech)
-        if mine.isEmpty { throw Fail("This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group.") }
+        let (mine, named) = try await NordApi.dedicated(a.token, tech)
+        if mine.isEmpty {
+            guard named > 0 else { throw Fail("This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group.") }
+            throw Fail("NordVPN sent details for your Dedicated IP that this version can't use. Try again later, or pick another server group.")
+        }
         guard let cc = loc.countryCode else { return mine }
         return mine.filter { $0.country.caseInsensitiveCompare(cc) == .orderedSame }
     }

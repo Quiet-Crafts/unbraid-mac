@@ -125,6 +125,18 @@ final class AirApiTests: XCTestCase {
         XCTAssertTrue(invalidRevoked)
     }
 
+    /// A key AirVPN refuses is a refused account, not an outage: the device the account holds is as good as gone, so a
+    /// health round ends at "sign in again" instead of retrying a route that can never come up.
+    func testARefusedKeyReadsAsRevokedNotAsSilence() async throws {
+        let fake = FakeAir(); let (p, _, dir) = try provider(fake); defer { try? FileManager.default.removeItem(at: dir) }
+        let blob = try await p.signIn(["key": key])
+        let before = try await p.revoked(blob)
+        XCTAssertFalse(before)
+        await fake.reject(key)
+        let after = try await p.revoked(blob)
+        XCTAssertTrue(after)
+    }
+
     /// Servers share one host name per country: a pin is found by host and name, and one whose name is gone is not
     /// matched to another server that now has its address.
     func testPinOnASharedHostIsNotFoundByAddressAlone() async throws {

@@ -120,6 +120,56 @@ final class PiaTests: XCTestCase {
         XCTAssertTrue(summary?.contains("Private Internet Access") == true)
     }
 
+    /// PIA no longer accepts the token (a 401, as `Http` answers a refused credential), the forced refresh works, and
+    /// the retry then fails for another reason: the device limit, an outage. The **retry's** error must surface — a
+    /// refused token that the refresh fixed is not a refusal of the account, and `Connection.acceptPick` latches
+    /// `refusedAccounts` on `AuthError` alone, which would block every PIA route until a sign-in that cannot help.
+    func testARefreshedAttemptThatFailsIsNotARefusal() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let a = Pia.Account(username: "retry-fails", password: "pw", token: "stale", tokenTime: now, privateKey: "k", publicKey: "p")
+        let asked = CallLog()
+        var p = Pia()
+        p.catalogue = { [] }
+        p.tokenRequest = { _, _ in "fresh" }
+        p.addKeyRequest = { _, token, _ in
+            await asked.add(token)
+            guard token == "fresh" else { throw AuthError("Sign-in was refused") }
+            return try Pia.parseAddKey(D(#"{"status":"ERROR","message":"RATELIMIT"}"#))
+        }
+        let loc = Location(provider: "pia", pinned: Server(name: "amsterdam", host: "nl1", ip: "1.1.1.1", publicKey: "", load: 0))
+        do {
+            _ = try await p.connect(loc, JSON.encode(a))
+            XCTFail("connected while PIA refused the token")
+        } catch {
+            XCTAssertFalse(error is AuthError, "the retry's own failure became a refusal: every PIA route stays blocked")
+            XCTAssertEqual(error.localizedDescription, "PIA refused the key")
+        }
+        let tokens = await asked.tokens
+        XCTAssertEqual(tokens, ["stale", "fresh"], "one addKey, one forced refresh, one retry")
+    }
+
+    /// The refreshed attempt is itself refused: that is a refusal of the account, and it still reads as one, so the
+    /// user is told to sign in again instead of the route being retried for ever.
+    func testARefreshedAttemptThatIsRefusedStaysARefusal() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let a = Pia.Account(username: "retry-refused", password: "pw", token: "stale", tokenTime: now, privateKey: "k", publicKey: "p")
+        var p = Pia()
+        p.catalogue = { [] }
+        p.tokenRequest = { _, _ in "fresh" }
+        p.addKeyRequest = { _, token, _ in
+            guard token == "fresh" else { throw AuthError("Sign-in was refused") }
+            throw AuthError("PIA refused that username or password")
+        }
+        let loc = Location(provider: "pia", pinned: Server(name: "amsterdam", host: "nl1", ip: "1.1.1.1", publicKey: "", load: 0))
+        do {
+            _ = try await p.connect(loc, JSON.encode(a))
+            XCTFail("connected while PIA refused the refreshed attempt")
+        } catch {
+            XCTAssertTrue(error is AuthError, "a refused refreshed attempt stopped being a sign-in problem")
+            XCTAssertEqual(error.localizedDescription, "PIA refused that username or password")
+        }
+    }
+
     func testAccountBlobRoundTrips() throws {
         let a = Pia.Account(username: "p1234567", password: "pw", token: "tok", tokenTime: 1, privateKey: "k1", publicKey: "k2")
         XCTAssertEqual(try Pia.account(JSON.encode(a)), a)
@@ -143,6 +193,11 @@ extension PiaTests {
         XCTAssertEqual(Pia().protection?.label, "MACE")
         XCTAssertEqual(Pia().blockingDns { _ in nil }, "10.0.0.244")
     }
+}
+
+private actor CallLog {
+    private(set) var tokens: [String] = []
+    func add(_ token: String) { tokens.append(token) }
 }
 
 private actor RefreshGate {

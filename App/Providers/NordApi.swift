@@ -83,14 +83,15 @@ nonisolated enum NordApi {
     }
 
     /// The servers of the account's active Dedicated IP services, as nordvpn-linux does it (daemon/serverpicker/dip.go):
-    /// `/users/services` lists them (service id 11, `details.servers[].id`), and the ids are looked up in the Dedicated IP group.
-    static func dedicated(_ token: String, _ tech: String) async throws -> [Server] {
+    /// `/users/services` lists them (service id 11, `details.servers[].id`), and the ids are looked up in the Dedicated IP
+    /// group. `named` is how many ids Nord gave: a name with no usable server behind it is not "you have none".
+    static func dedicated(_ token: String, _ tech: String) async throws -> (servers: [Server], named: Int) {
         let ids = try dedicatedIds(try await get("/users/services", token))
-        if ids.isEmpty { return [] }
+        if ids.isEmpty { return ([], 0) }
         let all = try await groupServers(
             "legacy_dedicated_ip", tech, "id", "name", "hostname", "station", "load", "locations.country.code", "locations.country.city.name",
             "technologies.identifier", "technologies.metadata")
-        return try withIds(all, ids, needKey: tech == "wireguard_udp")
+        return (try withIds(all, ids, needKey: tech == "wireguard_udp"), ids.count)
     }
 
     static func withIds(_ body: Data, _ ids: Set<Int>, needKey: Bool) throws -> [Server] {

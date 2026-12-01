@@ -108,8 +108,15 @@ nonisolated struct Surfshark: KeyProvider {
                     if !addresses.isEmpty { saved = Saved(date: value.date, addresses: addresses) }
                 }
             }
-            if let saved, now.timeIntervalSince(saved.date) < 86400 { return saved.addresses }
-            if now < nextTry { return saved?.addresses ?? [:] }
+            // Younger than a day, and not dated in the future (a clock that moved, a copy written by another build): only
+            // then is it today's.
+            if let saved {
+                let age = now.timeIntervalSince(saved.date)
+                if age >= 0, age < 86400 { return saved.addresses }
+            }
+            // Nothing to fall back to: no lockout, so a captive portal on the first fetch costs one ask per pick, never a
+            // quarter of an hour with no Surfshark server to offer.
+            if now < nextTry, let saved { return saved.addresses }
             let task: Task<[Catalog.Entry]?, Never>
             if let pending { task = pending } else {
                 task = Task { try? await catalogue() }; pending = task
@@ -126,7 +133,7 @@ nonisolated struct Surfshark: KeyProvider {
                     return addresses
                 }
             }
-            nextTry = now.addingTimeInterval(900)
+            nextTry = now.addingTimeInterval(saved == nil ? 30 : 900)
             return saved?.addresses ?? [:]
         }
 

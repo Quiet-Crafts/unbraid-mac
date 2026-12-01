@@ -336,19 +336,24 @@ nonisolated struct Ivpn: Provider {
     /// A pinned server is looked up in a fresh list (moved or re-keyed, or gone); the saved values stand in only when
     /// the list can't be read.
     @concurrent func connect(_ loc: Location, _ account: String) async throws -> Link {
-        let list: ServerList?
-        if loc.pinned == nil { list = try await withStatus() } else { list = try await Catalog.unlessOutage { try await catalogue() } }
-        return try Self.link(list, loc, try Self.account(account))
+        try await connect(loc, account, disguiseOn: false)
     }
 
     /// With Disguise on, a pinned server's V2Ray data comes only from a list read now: when it can't be read, this is an
     /// outage (the picker's saved tunnel stands in if it is disguised), never a plain tunnel from the saved values.
     @concurrent func connect(_ loc: Location, _ account: String, opts: [String: String]) async throws -> Link {
-        if loc.pinned != nil, opts["disguise"] == "on" {
+        let disguised = opts["disguise"] == "on"
+        if loc.pinned != nil, disguised {
             guard let list = try await Catalog.unlessOutage({ try await catalogue() }), !list.wireguard.isEmpty else { throw Fail("IVPN's server list can't be read right now") }
             return try Self.link(list, loc, try Self.account(account))
         }
-        return try await connect(loc, account)
+        return try await connect(loc, account, disguiseOn: disguised)
+    }
+
+    @concurrent private func connect(_ loc: Location, _ account: String, disguiseOn: Bool) async throws -> Link {
+        let list: ServerList?
+        if loc.pinned == nil { list = try await withStatus() } else { list = try await Catalog.unlessOutage { try await catalogue() } }
+        return try Self.link(list, loc, try Self.account(account), disguiseOn: disguiseOn)
     }
 
     @concurrent func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] {
@@ -428,7 +433,10 @@ nonisolated struct Ivpn: Provider {
             }
     }
 
-    static func link(_ l: ServerList?, _ loc: Location, _ a: Account) throws -> Link {
+    /// `disguiseOn`: with Disguise on, an unpinned pick is made among the hosts the list gives V2Ray data for, so a city
+    /// whose best-load host has none doesn't block the route. When no host of the location can carry it, the whole pool
+    /// is used again: the picker then names a real server and says why (`LinkPicker`'s `NoDisguise`).
+    static func link(_ l: ServerList?, _ loc: Location, _ a: Account, disguiseOn: Bool = false) throws -> Link {
         // No quantum-safe key (signed in before it existed): the route stays off, never a plain tunnel.
         guard let psk = a.psk else { throw KeyNotReady("Sign in to IVPN again to get its quantum-safe key: until then this route stays off.") }
         var sv: Server, dns: String, disguise: Disguise?, hop: Int?
@@ -447,7 +455,10 @@ nonisolated struct Ivpn: Provider {
                 sv.name = pinned.name
             }
         } else {
-            guard let l, let (g, h) = l.match(loc).min(by: l.best) else { throw Fail("No IVPN server for \(loc.label)") }
+            guard let l else { throw Fail("No IVPN server for \(loc.label)") }
+            let pool = l.match(loc)
+            let pickable = disguiseOn ? pool.filter { Self.disguise(l, $0.1) != nil } : pool
+            guard let (g, h) = (pickable.isEmpty ? pool : pickable).min(by: l.best) else { throw Fail("No IVPN server for \(loc.label)") }
             (sv, dns) = (server(g, h), String(h.localIp.prefix { $0 != "/" }))
             disguise = Self.disguise(l, h); hop = h.multihopPort
         }

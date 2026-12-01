@@ -86,6 +86,10 @@ nonisolated struct Pia: Provider {
 
     var tokenRequest: @Sendable (String, String) async throws -> String = { try await Pia.fetchToken($0, $1) }
 
+    /// One `addKey` over the network; tests replace it. Not private for that reason, and never per server: `register`
+    /// asks it once with the token in hand and once with a refreshed one.
+    var addKeyRequest: @Sendable (Wg, String, String) async throws -> AddKey = { try await Pia.addKey($0, $1, $2) }
+
     @concurrent func signIn(_ input: [String: String]) async throws -> String {
         let user = (input["username"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let pass = input["password"] ?? ""
@@ -226,10 +230,32 @@ nonisolated struct Pia: Provider {
         return fresh
     }
 
+    /// PIA answered `addKey` with a `status` that isn't `OK`: the token it was given may have been revoked before its
+    /// 24 hours were up (a password changed elsewhere, PIA-side), so one forced refresh is worth trying. The message is
+    /// the one this reply always had.
+    struct StaleToken: LocalizedError { var errorDescription: String? { "PIA refused the key" } }
+
+    /// One `addKey` with the token in hand, and one more after a forced refresh when the failure says that token may be
+    /// stale. One refresh per call, never one per server. The **refreshed attempt's own** error is what surfaces: an
+    /// outage, a device limit or a reply this build can't use stays that, so a stale token never becomes a sticky "sign
+    /// in again" (`Connection.acceptPick` latches `refusedAccounts` on `AuthError` alone). A refusal the refreshed
+    /// attempt itself makes is still a refusal, and a refused password is still a sign-in.
     private func register(_ sv: Wg, _ a: Account) async throws -> AddKey {
-        do { return try await Self.addKey(sv, try await Self.token(a), a.publicKey) } catch is AuthError {
-            return try await Self.addKey(sv, try await Self.token(a, force: true), a.publicKey)
+        do { return try await addKeyRequest(sv, try await Self.token(a, fetch: tokenRequest), a.publicKey) } catch {
+            let first = error
+            guard Self.stale(first) else { throw first }
+            let fresh: String
+            do { fresh = try await Self.token(a, force: true, fetch: tokenRequest) } catch let e as AuthError { throw e }
+            return try await addKeyRequest(sv, fresh, a.publicKey)
         }
+    }
+
+    /// Whether a failed `addKey` says the token it was given is no longer good (worth one fresh one), rather than the
+    /// server being unreachable or the key really being refused.
+    private static func stale(_ e: Error) -> Bool {
+        if e is AuthError { return true }
+        if let status = e as? Http.Status { return status.code == 400 || status.code == 403 }
+        return e is StaleToken
     }
 
     /// `curl --connect-to cn::ip: --cacert ca.rsa.4096.crt https://cn:1337/addKey?pt=..&pubkey=..`
@@ -249,7 +275,7 @@ nonisolated struct Pia: Provider {
 
     static func parseAddKey(_ body: Data) throws -> AddKey {
         let r = try JSON.decode(AddKeyReply.self, body, "PIA")
-        guard r.status == "OK" else { throw Fail("PIA refused the key") }
+        guard r.status == "OK" else { throw StaleToken() }
         guard let key = r.serverKey, validWgKey(key) else { throw Fail("PIA's reply has no server_key") }
         guard let port = r.serverPort, (1...65535).contains(port) else { throw Fail("PIA's reply has no server_port") }
         guard let ip = r.peerIp, Catalog.Entry.octets(ip) != nil else { throw Fail("PIA's reply has no peer_ip") }

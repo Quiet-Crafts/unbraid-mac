@@ -372,6 +372,45 @@ final class IvpnTests: XCTestCase {
         return try Ivpn.parse(JSONSerialization.data(withJSONObject: body))
     }
 
+    /// With Disguise on, the pick is among the hosts the list gives V2Ray data for: the lowest-load host of a city that
+    /// can't carry it is passed over. Only when no host can does the pick fall back to the whole pool, so the picker
+    /// still names a real server in `NoDisguise`.
+    func testDisguiseSkipsAHostWithoutV2RayData() async throws {
+        // The fixture's list with IVPN's V2Ray section, minus the V2Ray address of the hosts named.
+        func list(without missing: [String]) throws -> Ivpn.ServerList {
+            var body = try XCTUnwrap(JSONSerialization.jsonObject(with: Fixture.data("ivpn_servers.json")) as? [String: Any])
+            body["config"] = ["ports": ["wireguard": [["type": "UDP", "port": 2049]], "v2ray": ["id": "27de860d-5601-412d-8b71-baa048a94b98", "wireguard": [["type": "UDP", "port": 15351]]]]]
+            var gateways = try XCTUnwrap(body["wireguard"] as? [[String: Any]])
+            for g in gateways.indices {
+                var hosts = try XCTUnwrap(gateways[g]["hosts"] as? [[String: Any]])
+                for h in hosts.indices where missing.contains(hosts[h]["hostname"] as? String ?? "") { hosts[h]["v2ray"] = nil }
+                gateways[g]["hosts"] = hosts
+            }
+            body["wireguard"] = gateways
+            return try Ivpn.parse(JSONSerialization.data(withJSONObject: body))
+        }
+        let loc = Location(provider: "ivpn", countryCode: "NL")
+        let mixed = try list(without: ["nl2.wg.ivpn.net"])
+        let none = try list(without: ["nl2.wg.ivpn.net", "nl3.wg.ivpn.net", "nl5.wg.ivpn.net"])
+        let blob = JSON.encode(acct)
+        var p = Ivpn()
+        p.status = { [] }
+        p.catalogue = { mixed }
+        // Off, and on a city where nothing can carry it: the lowest load still wins, as before.
+        let plain = wg(try await p.connect(loc, blob, opts: ["disguise": "off"]))
+        XCTAssertEqual(plain.server.host, "nl2.wg.ivpn.net")
+        XCTAssertNil(plain.peer.disguise)
+        var blind = p
+        blind.catalogue = { none }
+        let blindOn = wg(try await blind.connect(loc, blob, opts: ["disguise": "on"]))
+        XCTAssertEqual(blindOn.server.host, "nl2.wg.ivpn.net")
+        XCTAssertNil(blindOn.peer.disguise)
+        // On: the next host that has V2Ray data, so the route runs disguised instead of being blocked.
+        let on = wg(try await p.connect(loc, blob, opts: ["disguise": "on"]))
+        XCTAssertEqual(on.server.host, "nl3.wg.ivpn.net")
+        XCTAssertNotNil(on.peer.disguise)
+    }
+
     func testDisguiseComesFromTheListsV2RaySection() throws {
         let id = "27de860d-5601-412d-8b71-baa048a94b98"
         let l = try v2List()
