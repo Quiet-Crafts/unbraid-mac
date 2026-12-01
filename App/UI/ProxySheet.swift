@@ -64,6 +64,40 @@ struct ProxySheet: View {
     }
 }
 
+struct ProxyPasswordSheet: View {
+    let name: String
+    let username: String
+    let destination: String
+    let save: (String) -> String?
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var password = ""
+    @State private var saveError: String?
+    @FocusState private var passwordFocused: Bool
+
+    var body: some View {
+        SheetFrame(title: "Proxy Password", subtitle: name) {
+            VStack(alignment: .leading, spacing: 12) {
+                LabeledContent("Server") { Text(destination).fixedSize(horizontal: false, vertical: true) }
+                LabeledContent("Username") { Text(username).fixedSize(horizontal: false, vertical: true) }
+                SecureField("Password", text: $password).focused($passwordFocused)
+                if let saveError { ErrorLine(text: saveError) }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, Layout.gutter).padding(.bottom, 16)
+        } actions: {
+            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Save Password") {
+                if let error = save(password) { saveError = error } else { dismiss() }
+            }
+            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(password.isEmpty)
+        }
+        .background(CaptureExclusion())
+        .onAppear { passwordFocused = true }
+        .onDisappear { password = "" }
+    }
+}
+
 /// A route that asks which app runs its proxy: before it becomes the default, or to change the app.
 struct ProxyAppAsk: Identifiable, Hashable {
     let id: String

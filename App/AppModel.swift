@@ -1285,6 +1285,17 @@ extension AppModel {
         })
     }
 
+    /// Give a restored proxy its password before releasing any of the routes sharing its Keychain item.
+    func giveProxyPassword(_ proxy: Socks5Profile, _ password: String) -> String? {
+        guard !password.isEmpty else { return "Enter the password for this username." }
+        store.reloadHeld()
+        guard !store.setupStandIn, setup.proxyNeedsPassword(proxy.item) else { return "This proxy no longer needs a password here." }
+        if let error = setup.writeProxyPassword(proxy, password, write: { Socks5Secrets.set(proxy.item, $0) }) { return error }
+        store.update { $0.giveProxyPassword(proxy.item) }
+        clearClipboardAfterSave([password])
+        return nil
+    }
+
     /// Gives own server `id`, restored without its keys, the config just imported (`Setup.refilled`), which unblocks its
     /// routes. Nil when done; otherwise why not.
     func refillServer(_ id: String, _ server: OwnServer, secrets: [String] = []) -> String? {

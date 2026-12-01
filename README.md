@@ -232,10 +232,10 @@ still open from an app on that proxy route. After about three minutes the route 
 on this Mac can be your default route once you choose the app that runs it. That app, and everything inside its
 bundle, then uses your normal connection. Removing a proxy leaves its password in the keychain until *Sign Out
 of Everything*. The same happens if unbraid saves the password for a new proxy but
-can't save the setup. A proxy route can't be used with *Via*. A proxy
-that needs a login, restored from a backup without its password onto a Mac that doesn't have that proxy already, keeps
-its apps blocked and can't be given the password afterwards: remove it in My Servers, add it again and put its apps
-back on it.
+can't save the setup. A proxy route can't be used with *Via*. If a restored proxy is missing its password, go to
+Settings › Providers › My Servers and click *Enter Password…* beside the proxy. While unbraid is connected, traffic
+assigned to that proxy stays blocked until you save its password.
+The routes and their app and website assignments stay in place.
 
 ### Does it get around my provider's device limit?
 

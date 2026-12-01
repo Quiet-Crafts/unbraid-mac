@@ -288,13 +288,17 @@ nonisolated enum RestoreTraffic {
 
     static func losses(_ current: Setup, _ next: Setup, apps given: [String: [String]]? = nil) -> Losses? {
         let keys = Set(current.apps.keys).union(next.apps.keys).union(current.prefs.effectiveFilter.apps.keys).union(next.prefs.effectiveFilter.apps.keys)
-        let all = (given ?? [:]).merging(patterns(keys.subtracting(given?.keys.map { $0 } ?? []))) { a, _ in a }
+        let proxyPrograms = Set((current.routes + next.routes).compactMap { $0.socks5?.proxyApp })
+        // When the catalog was consulted, a proxy companion with no match is absent.
+        let fallback = given == nil ? keys.union(proxyPrograms) : keys.subtracting(proxyPrograms)
+        let all = (given ?? [:]).merging(patterns(fallback.subtracting(given?.keys.map { $0 } ?? []))) { a, _ in a }
         // Apps the compiler can't tell apart (the same choice and filter switch on both sides, one copy, none inside
         // another's bundle or around one) go the same way: one of each is compiled and walked, and stands for the rest.
         let nested = nesting(all)
         var stands: [String: String] = [:], groups: [String: String] = [:]
         for key in all.keys.sorted() {
-            guard !nested.contains(key), all[key]?.count == 1 else { stands[key] = key; continue }
+            // The compiler needs each proxy's own program, even when it shares another app's saved route and filter.
+            guard !proxyPrograms.contains(key), !nested.contains(key), all[key]?.count == 1 else { stands[key] = key; continue }
             let f = (current.prefs.effectiveFilter.apps[key], next.prefs.effectiveFilter.apps[key])
             let kind = "\(current.apps[key] ?? "-")|\(next.apps[key] ?? "-")|\(String(describing: f.0))|\(String(describing: f.1))"
             if groups[kind] == nil { groups[kind] = key }

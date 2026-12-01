@@ -1711,6 +1711,48 @@ extension BackupTests {
         }
     }
 
+    func testRestoreSummaryNamesTheProxyWaitingForItsPassword() throws {
+        let backup = Setup(routes: [nl(), proxyRoute(), proxyRoute("p2")], defaultRoute: "nl")
+        let content = try Backup.read(Backup.export(backup, app: "1.2.0", created: .now, keys: false))
+        let plan = Backup.plan(onto: Setup(), from: content, keepPrevious: false, now: .now, held: [])
+        let notes = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false)
+        XCTAssertEqual(notes.filter { $0.contains("Office proxy") && $0.contains("password") }.count, 1)
+    }
+
+    func testAPreviewOfAProxyDefaultNeverSaysItCannotConnect() throws {
+        var proxy = proxyRoute()
+        proxy.socks5?.host = "127.0.0.1"
+        proxy.socks5?.proxyApp = "/usr/local/bin/microsocks"
+        let backup = Setup(routes: [nl()], defaultRoute: "nl")
+        let content = try Backup.read(Backup.export(backup, app: "1.2.0", created: .now, keys: false))
+        let current = Setup(routes: [proxy], defaultRoute: proxy.id)
+        let plan = Backup.plan(onto: current, from: content, keepPrevious: false, now: .now, held: [Self.proxyItem])
+        XCTAssertFalse(plan.weakens.contains { $0.contains("The default route can't connect now") }, "\(plan.weakens)")
+        XCTAssertNil(RestoreTraffic.losses(current, backup)?.defaultRoute)
+        // Both actual and made-up patterns must keep the proxy program even when another key shares its saved choices.
+        let patterns = RestoreTraffic.patterns(["/aaa", "/usr/local/bin/microsocks"])
+        XCTAssertNil(RestoreTraffic.losses(current, backup, apps: patterns)?.defaultRoute)
+
+        // If a proxy can't be modeled by the preview, explain the comparison without diagnosing its live status.
+        proxy.socks5?.proxyApp = nil
+        let unknown = Setup(routes: [proxy], defaultRoute: proxy.id)
+        let notes = Backup.plan(onto: unknown, from: content, keepPrevious: false, now: .now, held: [Self.proxyItem]).weakens
+        XCTAssertTrue(notes.contains { $0.contains("which this comparison counts as blocked") }, "\(notes)")
+    }
+
+    func testRestoringAVPNDefaultWarnsWhenTheLocalProxyCompanionIsAbsent() {
+        var proxy = proxyRoute()
+        let companion = "com.example.missing-proxy"
+        proxy.socks5?.host = "127.0.0.1"
+        proxy.socks5?.proxyApp = companion
+        let current = Setup(routes: [proxy], defaultRoute: proxy.id, apps: [companion: proxy.id])
+        let restored = Setup(routes: [nl()], defaultRoute: "nl")
+        let warning = "The default route is a proxy route, which this comparison counts as blocked. After the restore its traffic goes out."
+        XCTAssertTrue(Backup.weakens(current, restored, apps: [:]).contains(warning))
+        XCTAssertFalse(Backup.weakens(current, restored, apps: RestoreTraffic.patterns([companion])).contains(warning))
+        XCTAssertFalse(Backup.weakens(current, restored).contains(warning))
+    }
+
     /// An app blocked here that the backup puts on a proxy route that will run is named: a route with its password in
     /// the backup, and one taking this Mac's.
     func testThePreviewNamesABlockedAppThatAWorkingProxyRouteCarries() throws {

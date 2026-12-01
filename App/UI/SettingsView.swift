@@ -467,6 +467,7 @@ private struct ProxyServerRow: View {
     @State private var renaming = false
     @State private var removing = false
     @State private var name = ""
+    @State private var enteringPassword = false
 
     /// What removing does, worded as `ServerRow`'s.
     private var removalNote: String {
@@ -481,8 +482,12 @@ private struct ProxyServerRow: View {
     }
 
     var body: some View {
-        SettingsRow(title: proxy.name, caption: model.setup.proxyUse(proxy), symbol: "server.rack", mark: "S5") {
+        let needsPassword = model.setup.proxyNeedsPassword(proxy.item)
+        SettingsRow(title: proxy.name, caption: model.setup.proxyUse(proxy), symbol: "server.rack", mark: "S5",
+                    captionDot: needsPassword ? Ink.warningText : nil, captionLines: needsPassword ? nil : 2) {
+            if needsPassword, proxy.username != nil { enterPassword.contentButton() }
             Menu {
+                if needsPassword, proxy.username != nil { enterPassword }
                 Button("Rename…") { name = proxy.name; renaming = true }
                 Button("Remove…", role: .destructive) { removing = true }
             } label: { Image(systemName: "ellipsis").foregroundStyle(.secondary).frame(width: 28, height: 28).contentShape(.rect) }
@@ -499,6 +504,16 @@ private struct ProxyServerRow: View {
         } message: {
             Text(removalNote)
         }
+        .sheet(isPresented: $enteringPassword) {
+            if let username = proxy.username {
+                ProxyPasswordSheet(name: proxy.name, username: username, destination: proxy.endpoint) { model.giveProxyPassword(proxy, $0) }
+            }
+        }
+    }
+
+    private var enterPassword: some View {
+        Button("Enter Password…") { enteringPassword = true }
+            .accessibilityLabel("Enter password for \(proxy.name), \(proxy.endpoint)")
     }
 }
 

@@ -549,8 +549,13 @@ nonisolated enum Backup {
         // Refused now because its route waits for its server's config, rather than blocked by choice: said apart.
         func waiting(_ id: String?) -> Bool { id.flatMap(current.route).map { LinkPicker.keyLeftOut($0, in: current) } == true }
         if l.defaultRoute == .unblocked {
-            out.append(waiting(current.defaultRoute) ? "The default route can't connect now, because its route waits for a server's config; after the restore its traffic goes out."
-                                                     : "The default route can't connect now; after the restore its traffic goes out.")
+            if let route = current.route(current.defaultRoute), route.socks5 != nil {
+                out.append(route.keyless ? "The default route needs its proxy password. After the restore its traffic goes out."
+                                         : "The default route is a proxy route, which this comparison counts as blocked. After the restore its traffic goes out.")
+            } else {
+                out.append(waiting(current.defaultRoute) ? "The default route can't connect now, because its route waits for a server's config; after the restore its traffic goes out."
+                                                         : "The default route can't connect now; after the restore its traffic goes out.")
+            }
         }
         let rules = Sites.applied(current)
         func rule(_ name: String) -> String? { rules.filter { Sites.under(name, $0.key) }.max { $0.key.count < $1.key.count }?.value }

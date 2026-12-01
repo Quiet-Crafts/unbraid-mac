@@ -155,6 +155,73 @@ final class SetupImportTests: XCTestCase {
         XCTAssertEqual(s.proxyServers, [p], "two routes through one proxy share its keychain item and list it once")
     }
 
+    func testReselectingAWaitingProxyKeepsEveryRouteWaiting() {
+        let p = proxy
+        var s = Setup(routes: [Route(id: "r1", socks5: p, keyless: true), Route(id: "r2", socks5: p, keyless: true)], defaultRoute: "r1")
+        for id in ["r1", "r2"] { s.useProxy(id, p, id: "unused", signedIn: []) }
+        XCTAssertEqual(s.proxyRoutes(p.item).map(\.keyless), [true, true])
+        XCTAssertTrue(s.proxyNeedsPassword(p.item))
+    }
+
+    func testWaitingProxyRowsShowDistinctDestinationsForTheSameNameAndLogin() {
+        let p = proxy
+        var other = p
+        other.host = "2001:db8::1"
+        other.port = 2080
+        other.item = UUID().uuidString
+        let s = Setup(routes: [Route(id: "r1", socks5: p, keyless: true), Route(id: "r2", socks5: other, keyless: true)], defaultRoute: "r1")
+        XCTAssertEqual(s.proxyUse(p), "Password needed · proxy.example.net:1080 · used by 1 route")
+        XCTAssertEqual(s.proxyUse(other), "Password needed · [2001:db8::1]:2080 · used by 1 route")
+    }
+
+    func testProxyPasswordRepairChecksUTF8LengthBeforeWriting() {
+        let p = proxy
+        let s = Setup(routes: [Route(id: "r1", socks5: p, keyless: true)], defaultRoute: "r1")
+        let prefix = String(repeating: "é", count: 127)
+        XCTAssertNotNil(s.writeProxyPassword(p, prefix + "é") { _ in
+            XCTFail("The 256-byte password reached the writer")
+            return true
+        })
+        XCTAssertNil(s.writeProxyPassword(p, prefix + "a") { password in
+            XCTAssertEqual(password.utf8.count, 255)
+            return true
+        })
+        XCTAssertNotNil(s.writeProxyPassword(p, prefix + "a") { _ in false })
+    }
+
+    func testAPasswordGivenToAWaitingProxyUnblocksEveryRouteOnIt() {
+        let p = proxy
+        var other = p
+        other.item = "852DF54D-2936-42FD-BFA0-A57379E17B30"
+        let waiting = Setup(routes: [Route(id: "r1", socks5: p, keyless: true), Route(id: "r2", socks5: p, keyless: true),
+                                     Route(id: "other", socks5: other, keyless: true)], defaultRoute: "r1", apps: ["org.example.mail": "r2"])
+        var expected = waiting
+        expected.routes[0].keyless = false
+        expected.routes[1].keyless = false
+        let repaired = Store.edited(waiting) { $0.giveProxyPassword(p.item) }
+        XCTAssertEqual(repaired, expected)
+        var input = Compiler.Input(setup: repaired, links: [:], apps: [:], selfPattern: "", tsSuffix: nil, socks5: [p.item: "password"])
+        XCTAssertEqual(Compiler.waitingProxies(input), ["other"])
+        input.socks5 = [:]
+        XCTAssertEqual(Compiler.waitingProxies(input), ["r1", "r2", "other"])
+    }
+
+    func testASharedProxyItemCanOnlyUseTheSameServerAndLogin() {
+        let p = proxy
+        var second = p
+        second.proxyApp = "/usr/local/bin/microsocks"
+        var s = Setup(routes: [Route(id: "r1", socks5: p, keyless: true), Route(id: "r2", socks5: second, keyless: true)])
+        XCTAssertTrue(s.proxyRoutesMatchLogin(p), "a route's companion program does not change the proxy login")
+        s.routes[1].socks5?.host = "different.example.net"
+        XCTAssertFalse(s.proxyRoutesMatchLogin(p))
+        s.routes[1].socks5?.host = p.host
+        s.routes[1].socks5?.port += 1
+        XCTAssertFalse(s.proxyRoutesMatchLogin(p))
+        s.routes[1].socks5?.port = p.port
+        s.routes[1].socks5?.username = "another-user"
+        XCTAssertFalse(s.proxyRoutesMatchLogin(p))
+    }
+
     func testAProxyAddedFromSettingsNeverBecomesTheDefaultByItself() {
         var s = reset
         XCTAssertEqual(s.useProxy("", proxy, id: "r1", signedIn: [], keepDefault: true), "r1")

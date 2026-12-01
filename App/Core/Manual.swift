@@ -771,10 +771,39 @@ nonisolated extension Setup {
     /// The routes using proxy server [item].
     func proxyRoutes(_ item: String) -> [Route] { routes.filter { $0.socks5?.item == item } }
 
-    /// A proxy server's caption in My Servers, worded as the other servers': "SOCKS5 · 127.0.0.1:1080 · used by 1 route".
+    func proxyNeedsPassword(_ item: String) -> Bool {
+        proxyRoutes(item).contains { $0.keyless && $0.socks5?.username != nil }
+    }
+
+    /// A proxy server's caption in My Servers, with the password warning if any of its routes is waiting.
     func proxyUse(_ x: Socks5Profile) -> String {
         let n = proxyRoutes(x.item).count
-        return "\(x.caption) · " + (n == 0 ? "not in use" : "used by \(n) route\(n == 1 ? "" : "s")")
+        let caption = proxyNeedsPassword(x.item) ? "Password needed · \(x.endpoint)" : x.caption
+        return "\(caption) · " + (n == 0 ? "not in use" : "used by \(n) route\(n == 1 ? "" : "s")")
+    }
+
+    /// A shared item may hold this password only when every route sends it to the same server and login.
+    func proxyRoutesMatchLogin(_ proxy: Socks5Profile) -> Bool {
+        guard let username = proxy.username else { return false }
+        return proxyRoutes(proxy.item).allSatisfy { route in
+            guard let saved = route.socks5, let login = saved.username else { return false }
+            return saved.host.utf8.elementsEqual(proxy.host.utf8) && saved.port == proxy.port
+                && login.utf8.elementsEqual(username.utf8)
+        }
+    }
+
+    /// Write a repaired password only when every route sharing it uses the same server and login.
+    func writeProxyPassword(_ proxy: Socks5Profile, _ password: String, write: (String) -> Bool) -> String? {
+        guard password.utf8.count <= 255 else { return "Enter a password of up to 255 bytes (UTF-8)." }
+        guard proxyRoutesMatchLogin(proxy) else { return "The routes sharing this proxy have different server or login details." }
+        guard write(password) else { return "Couldn't save the password to this Mac's Keychain. Try again." }
+        return nil
+    }
+
+    /// Mark every route sharing the proxy item ready to use its password, after the Keychain write.
+    mutating func giveProxyPassword(_ item: String) {
+        let ids = Set(proxyRoutes(item).map(\.id))
+        for i in routes.indices where ids.contains(routes[i].id) { routes[i].keyless = false }
     }
 
     /// Renames proxy server [item] on every route using it.
@@ -799,7 +828,11 @@ nonisolated extension Setup {
     @discardableResult
     mutating func useProxy(_ target: String, _ p: Socks5Profile, id: String, signedIn: Set<String>, keepDefault: Bool = false) -> String {
         let before = defaultRoute
-        let made = addImported(target, id: id, signedIn: signedIn) { $0.socks5 = p }
+        let waiting = proxyNeedsPassword(p.item)
+        let made = addImported(target, id: id, signedIn: signedIn) {
+            $0.socks5 = p
+            $0.keyless = waiting
+        }
         // A proxy on this Mac becomes the default only through Make Default, which first asks which app runs it.
         let keep = keepDefault || p.onThisMac && p.proxyApp == nil
         if keep, defaultRoute == made, before != made { defaultRoute = route(before) != nil ? before : DIRECT }

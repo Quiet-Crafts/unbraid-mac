@@ -128,6 +128,11 @@ nonisolated enum BackupTexts {
             notes.append(names.count == 1 ? "\(list) needs its config again before its apps can connect."
                                           : "\(list) need their config again before their apps can connect.")
         }
+        let proxies = plan.setup.proxyServers.filter { plan.setup.proxyNeedsPassword($0.item) }.map { "\"\($0.name)\"" }
+        if !proxies.isEmpty {
+            let password = proxies.count == 1 ? "its password" : "their passwords"
+            notes.append("To use \(proxies.joined(separator: ", ")), enter \(password) in Settings › Providers › My Servers.")
+        }
         if plan.setup.routes.contains(where: { !$0.imported && accounts[$0.loc.provider] == nil }) {
             notes.append("Routes on a provider you aren't signed in to stay blocked until you sign in.")
         }
