@@ -47,6 +47,63 @@ final class SetupSignOutTests: XCTestCase {
         XCTAssertEqual(s.apps, ["com.b": DIRECT])
     }
 
+    /// A control-server change would strand this tailnet's exit route: the new server has no node for it, so its apps
+    /// leave without the VPN. Refused, and nothing else is looked at.
+    func testTailscaleServerChangeIsRefusedWhileAnExitRouteExists() {
+        var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9", tsName: "exit")], defaultRoute: "main",
+                      apps: ["com.a": "t", "com.b": "main"])
+        s.home.tailscale = true; s.home.tsControlUrl = "https://hs.example"
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://other.example"))
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: nil), "Tailscale's own server is another tailnet too")
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: "https://hs.example"), "the same server is no change")
+        // An unused exit route still points at a node the new tailnet hasn't got.
+        var unused = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "main")
+        unused.home.tsControlUrl = "https://hs.example"
+        XCTAssertTrue(unused.refusesTailscaleServerChange(to: "https://other.example"))
+    }
+
+    /// Exit routes are the setup's own routes, shared by every profile, so one only a saved profile routes through
+    /// refuses the change too.
+    func testTailscaleServerChangeIsRefusedWithAnExitRouteOnlyASavedProfileUses() {
+        var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "main")
+        s.home.tsControlUrl = "https://hs.example"
+        s.profiles = [Profile(name: "Away", defaultRoute: "t", apps: ["com.a": "t"])]
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://other.example"))
+    }
+
+    /// Re-saving the same server is never refused, however it is spelled: one trailing "/" and the case are no change.
+    func testTailscaleServerChangeToTheSameServerWithATrailingSlashIsAllowed() {
+        var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "main")
+        s.home.tsControlUrl = "https://hs.example"
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: "https://hs.example/"))
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: "HTTPS://HS.Example"))
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://other.example"))
+    }
+
+    /// The refusal and the saved key go by one rule (`TsLogin.sameServer`): re-saving the same server with a trailing
+    /// "/" is neither refused nor a new node, so the key stays.
+    func testTheSameServerIsRefusedAndItsKeyKeptByTheSameRule() {
+        var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "main")
+        s.home.tsControlUrl = "https://hs.example"; s.home.tsAuthKey = "k"
+        for typed in ["https://hs.example", "https://hs.example/", "HTTPS://HS.Example/"] {
+            let url = TsLogin.controlUrl(typed)
+            XCTAssertFalse(s.refusesTailscaleServerChange(to: url), typed)
+            XCTAssertNil(TsLogin.change(url: s.home.tsControlUrl, key: s.home.tsAuthKey, to: url, authKey: nil), "no logout: \(typed)")
+        }
+        let other = TsLogin.controlUrl("https://other.example")
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: other), "another tailnet's exit nodes aren't here")
+        XCTAssertNotNil(TsLogin.change(url: s.home.tsControlUrl, key: s.home.tsAuthKey, to: other, authKey: nil), "a new node logs out")
+    }
+
+    /// With no exit route there is nothing to strand: Reach your tailnet alone can move to another server.
+    func testTailscaleServerChangeWithNoExitRouteIsAllowed() {
+        var s = Setup(routes: [provider("main")], defaultRoute: "main", apps: ["com.a": "main"])
+        s.home.tailscale = true; s.home.tsControlUrl = "https://hs.example"
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: "https://other.example"))
+        var t = Setup(routes: [Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "t")
+        XCTAssertFalse(t.refusesTailscaleServerChange(to: nil), "Tailscale's own server either way is no change")
+    }
+
     /// An exit route no app uses still means a node in a tailnet: logged out with the rest, though the engine doesn't run it.
     func testTailscaleCountsAsSetUpWithAnUnusedExitRoute() {
         var s = Setup(routes: [Route(id: "main", loc: Location(provider: "mullvad")), Route(id: "ts", tsExit: "100.64.0.9")], defaultRoute: "main")

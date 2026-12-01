@@ -14,6 +14,17 @@ nonisolated extension Setup {
     /// a tailnet. Unlike `tailscale`, which decides whether the engine runs it now.
     var tailscaleConfigured: Bool { home.tailscale || routes.contains { $0.tsExit != nil } }
 
+    /// A change of control server is refused while a Tailscale exit route exists: the new server's tailnet has no node
+    /// for it, so its apps would leave without the VPN. A saved profile's routes are this setup's own (`tidyProfiles`),
+    /// so an exit route a profile uses is one of these. Signing out is the explicit way to drop them.
+    func refusesTailscaleServerChange(to url: String?) -> Bool {
+        guard !TsLogin.sameServer(home.tsControlUrl, url) else { return false }
+        return routes.contains { $0.tsExit != nil }
+    }
+
+    /// What the Control Server sheet says while a change is refused.
+    static let refusedServerChange = "Remove this server’s exit routes first, or sign out of Tailscale."
+
     /// Tailscale's sign-out: its exit routes go (their apps follow the default), with its auth key. Everything else stays.
     mutating func dropTailscale() {
         let gone = Set(routes.filter { $0.tsExit != nil }.map(\.id))

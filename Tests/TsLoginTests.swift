@@ -95,4 +95,20 @@ final class TsLoginTests: XCTestCase {
         let toDefault = TsLogin.change(url: "https://hs.example.com", key: "k", to: nil, authKey: nil)
         XCTAssertNotNil(toDefault); XCTAssertNil(toDefault?.url); XCTAssertNil(toDefault?.key)
     }
+
+    /// Re-saving the same server with a trailing "/" is no change at all: no new node, so no logout, and the auth key
+    /// stays. The Control Server sheet refuses a change by the same comparison.
+    func testReSavingTheSameServerWithATrailingSlashKeepsTheKey() {
+        XCTAssertTrue(TsLogin.sameServer("https://hs.example", "https://hs.example/"))
+        XCTAssertTrue(TsLogin.sameServer("https://hs.example/", "https://hs.example"))
+        XCTAssertTrue(TsLogin.sameServer("HTTPS://HS.Example/", "https://hs.example"))
+        XCTAssertFalse(TsLogin.sameServer("https://hs.example/", "https://other.example"))
+        for (saved, typed) in [("https://hs.example", "https://hs.example/"), ("https://hs.example/", "https://hs.example"),
+                               ("https://hs.example/", "https://hs.example/")] {
+            XCTAssertNil(TsLogin.change(url: saved, key: "k", to: typed, authKey: nil), "\(saved) then \(typed)")
+        }
+        // A new key for the same server is still saved, and the trailing "/" doesn't come back with it.
+        let newKey = TsLogin.change(url: "https://hs.example/", key: "k", to: "https://hs.example", authKey: "k2")
+        XCTAssertEqual(newKey?.url, "https://hs.example"); XCTAssertEqual(newKey?.key, "k2")
+    }
 }

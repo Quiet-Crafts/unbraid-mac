@@ -924,6 +924,8 @@ private struct ControlServerSheet: View {
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// Saved as the engine gets it ("HTTPS://Example.com" becomes "https://example.com"): the compiler checks the same way.
     private var valid: Bool { trimmed.isEmpty || TsLogin.controlUrl(trimmed) != nil }
+    /// Another server would leave this one's exit routes pointing at nodes it hasn't got: refused until they are gone.
+    private var refused: Bool { model.setup.refusesTailscaleServerChange(to: TsLogin.controlUrl(trimmed)) }
 
     var body: some View {
         FormSheet(title: "Control Server", width: 460) {
@@ -931,6 +933,7 @@ private struct ControlServerSheet: View {
                 TextField("Server URL", text: $url, prompt: Text("https://headscale.example.com"))
                 SecretField("Auth key (optional)", text: $key, prompt: Text("Signs in without a browser"))
                 if !valid { ErrorLine(text: "Use a full https:// address") }
+                else if refused { ErrorLine(text: Setup.refusedServerChange) }
             } footer: {
                 Text("For a self-hosted Headscale. Changing it gives this Mac a new Tailscale identity; with the VPN on, it also logs out of the current tailnet.")
             }
@@ -941,7 +944,7 @@ private struct ControlServerSheet: View {
                 Task { await model.setTailscaleServer(u, authKey: k.isEmpty ? nil : k) }
                 dismiss()
             }
-            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid)
+            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid || refused)
         }
         .background(CaptureExclusion())
         .onAppear { url = model.setup.home.tsControlUrl ?? "" }

@@ -50,10 +50,21 @@ nonisolated enum TsLogin {
         return c.string
     }
 
+    /// Two control-server addresses naming the same server, however spelled: as the engine is given them (`controlUrl`),
+    /// one trailing "/" ignored, no address meaning Tailscale's own control server. The one comparison a saved server is
+    /// refused a change by (`Setup.refusesTailscaleServerChange`) and keeps its auth key by.
+    static func sameServer(_ a: String?, _ b: String?) -> Bool {
+        func saved(_ s: String?) -> String {
+            guard let s, let clean = (controlUrl(s) ?? s).nilIfEmpty else { return TsEnrolment.tailscaleControl }
+            return clean
+        }
+        return TsEnrolment.sameControl(saved(a), saved(b))
+    }
+
     /// What a control-server change saves, or nil when nothing changes. The same server (however it is spelled) keeps
     /// its auth key unless a new one is given; another server never inherits it.
     static func change(url old: String?, key oldKey: String?, to url: String?, authKey: String?) -> (url: String?, key: String?)? {
-        let same = old.map { controlUrl($0) ?? $0 } == url
+        let same = sameServer(old, url)
         let key = authKey ?? (same ? oldKey : nil)
         guard !same || key != oldKey else { return nil }
         return (url, key)
