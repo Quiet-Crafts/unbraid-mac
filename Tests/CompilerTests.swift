@@ -1082,6 +1082,20 @@ final class CompilerTests: XCTestCase {
         }
     }
 
+    func testOfficialControlServerWithATrailingDot() {
+        var home = Setup().home
+        home.tsSuffix = "example.ts.net"
+        home.tsControlUrl = "https://controlplane.tailscale.com"
+        XCTAssertTrue(Compiler.officialTs(home))
+        XCTAssertEqual(Compiler.trustedStoredSuffix(home), "example.ts.net")
+        home.tsControlUrl = "https://CONTROLPLANE.Tailscale.com."
+        XCTAssertTrue(Compiler.officialTs(home))
+        XCTAssertEqual(Compiler.trustedStoredSuffix(home), "example.ts.net")
+        home.tsControlUrl = "https://nottailscale.com."
+        XCTAssertFalse(Compiler.officialTs(home))
+        XCTAssertNil(Compiler.trustedStoredSuffix(home))
+    }
+
     /// Tailscale's own tailnet domain is used as reported; any other only once the user accepts it, and a different one
     /// reported later stops the accepted one (and is offered in turn).
     func testOnlyTailscalesOwnTailnetDomainIsUsedWithoutAsking() throws {

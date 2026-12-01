@@ -16,8 +16,8 @@ nonisolated enum TsLogin {
     private static let tailscaleControl: Set = ["controlplane.tailscale.com", "login.tailscale.com"]
 
     static func pending(authURL: String?, backend: String?, was: Bool) -> Bool {
-        if let authURL, !authURL.isEmpty { return true }
         if backend == "Running" { return false }
+        if let authURL, !authURL.isEmpty { return true }
         return was
     }
 
@@ -32,11 +32,24 @@ nonisolated enum TsLogin {
               trimmed.dropFirst(scheme.count + 3).prefix(while: { !"/?#".contains($0) }).allSatisfy(\.isASCII) else { return refuse }
         if let port = u.port, !(1...65535).contains(port) { return refuse }
         let clean = "https" + trimmed.dropFirst(scheme.count)
-        // No control server set, or Tailscale's own: Tailscale's hosts are trusted. A custom server (even one that
-        // can't be parsed) trusts only its own host, so a typo never widens trust to Tailscale.
-        let custom = controlUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty.map { normalized(URLComponents(string: $0)?.encodedHost) ?? "" }
-        let trusted = custom.map { tailscaleControl.contains($0) ? isTailscale(host) : host == $0 } ?? isTailscale(host)
-        return Result(verdict: trusted ? .open : .ask, url: clean, host: host)
+        // Trust Tailscale's hosts with the default control server, and only the configured HTTPS origin with a custom one.
+        let custom = controlUrl?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+        let trusted = custom.map { raw in
+            guard let address = Self.controlUrl(raw), let control = URLComponents(string: address),
+                  let controlHost = normalized(control.encodedHost), !controlHost.isEmpty else { return false }
+            if tailscaleControl.contains(controlHost) { return isTailscale(host) }
+            // Compare origins: the endpoints can have different paths, and an omitted HTTPS port means 443.
+            return sameServer("https://\(host):\(u.port ?? 443)", "https://\(controlHost):\(control.port ?? 443)")
+        } ?? isTailscale(host)
+        let destination = u.port.map { "\(host):\($0)" } ?? host
+        return Result(verdict: trusted ? .open : .ask, url: clean, host: destination)
+    }
+
+    /// Validate new input; legacy saved URLs still go through controlUrl as before.
+    static func canSaveControlUrl(_ trimmed: String) -> Bool {
+        if trimmed.isEmpty { return true }
+        guard let parts = URLComponents(string: trimmed), parts.percentEncodedQuery == nil, parts.percentEncodedFragment == nil else { return false }
+        return controlUrl(trimmed) != nil
     }
 
     /// A Headscale control server as it is saved and given to the engine: https only (in any case as typed), a host, no
@@ -70,7 +83,7 @@ nonisolated enum TsLogin {
         return (url, key)
     }
 
-    private static func normalized(_ host: String?) -> String? {
+    static func normalized(_ host: String?) -> String? {
         host.map { h in
             var h = h.lowercased()
             while h.hasSuffix(".") { h.removeLast() }

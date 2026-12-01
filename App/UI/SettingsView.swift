@@ -923,7 +923,9 @@ private struct ControlServerSheet: View {
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// Saved as the engine gets it ("HTTPS://Example.com" becomes "https://example.com"): the compiler checks the same way.
-    private var valid: Bool { trimmed.isEmpty || TsLogin.controlUrl(trimmed) != nil }
+    private var valid: Bool {
+        TsLogin.canSaveControlUrl(trimmed) || (url == model.setup.home.tsControlUrl && TsLogin.controlUrl(trimmed) != nil)
+    }
     /// Another server would leave this one's exit routes pointing at nodes it hasn't got: refused until they are gone.
     private var refused: Bool { model.setup.refusesTailscaleServerChange(to: TsLogin.controlUrl(trimmed)) }
 

@@ -3101,7 +3101,7 @@ final class Connection {
         enrol(u)
         // Status arrives often with only peer counters changed: write the state, and so redraw, only when it differs.
         var t = state
-        t.tsLoginUrl = u.authURL
+        t.tsLoginUrl = u.backendState == "Running" ? nil : u.authURL
         t.tsState = u.backendState
         t.tsExitNodes = u.nodes
         if t != state { state = t }

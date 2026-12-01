@@ -981,7 +981,7 @@ nonisolated enum Compiler {
     }
 
     static func officialTs(_ home: Home) -> Bool {
-        home.tsControlUrl == nil || (URL(string: home.tsControlUrl ?? "")?.host?.lowercased()).map { $0 == "tailscale.com" || $0.hasSuffix(".tailscale.com") } == true
+        home.tsControlUrl == nil || TsLogin.normalized(URL(string: home.tsControlUrl ?? "")?.host).map { $0 == "tailscale.com" || $0.hasSuffix(".tailscale.com") } == true
     }
 
     static func tsSuffixIsTailscales(_ suffix: String) -> Bool { suffix.hasSuffix(".ts.net") }

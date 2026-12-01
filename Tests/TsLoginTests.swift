@@ -8,6 +8,10 @@ final class TsLoginTests: XCTestCase {
         XCTAssertFalse(TsLogin.pending(authURL: nil, backend: "NeedsLogin", was: false))
     }
 
+    func testRunningBeatsALingeringAuthUrl() {
+        XCTAssertFalse(TsLogin.pending(authURL: "https://login.tailscale.com/a", backend: "Running", was: true))
+    }
+
     private func v(_ url: String, _ control: String? = nil) -> TsLogin.Verdict { TsLogin.check(url, controlUrl: control).verdict }
 
     func testTailscaleLinksOpenWithTheDefaultServer() {
@@ -23,6 +27,28 @@ final class TsLoginTests: XCTestCase {
         XCTAssertEqual(v("https://login.tailscale.com/a/x", "https://hs.example.net"), .ask)
         XCTAssertEqual(v("https://idp.example.org/auth", "https://hs.example.net"), .ask)
         XCTAssertEqual(v("https://login.tailscale.com/a/x", "https://other.tailscale.com"), .ask)
+    }
+
+    func testACustomLoginOnAnotherPortAsks() {
+        let server = "https://hs.example.net:8443/Team"
+        XCTAssertEqual(v("https://HS.example.net.:8443/login", server), .open)
+        XCTAssertEqual(v("https://hs.example.net:9443/login", server), .ask)
+        XCTAssertEqual(v("https://hs.example.net/login", server), .ask)
+        XCTAssertEqual(v("https://hs.example.net:443/login", server), .ask)
+        XCTAssertEqual(v("https://hs.example.net:443/login", "https://hs.example.net"), .open)
+        XCTAssertEqual(v("https://hs.example.net/login", "https://hs.example.net:443"), .open)
+    }
+
+    func testApprovalShowsTheExplicitDestinationPort() {
+        let server = "https://hs.example.net:8443"
+        let result = TsLogin.check("https://hs.example.net:9443/login", controlUrl: server)
+        XCTAssertEqual(result.verdict, .ask)
+        XCTAssertEqual(result.host, "hs.example.net:9443")
+        XCTAssertEqual(TsLogin.check("https://[2001:db8::7]:9443/login", controlUrl: server).host, "[2001:db8::7]:9443")
+    }
+
+    func testSaveRejectsAFragmentIntroducedByAKeycap() {
+        XCTAssertFalse(TsLogin.canSaveControlUrl("https://hs.example.net/path#️⃣"))
     }
 
     func testAnUnreadableCustomServerTrustsNothing() {
@@ -81,6 +107,19 @@ final class TsLoginTests: XCTestCase {
         for bad in ["", "http://hs.example.com", "hs.example.com", "https://", "https://user:pw@hs.example.com", "https://hs.example.com:0", "ftp://hs.example.com"] {
             XCTAssertNil(TsLogin.controlUrl(bad), bad)
         }
+    }
+
+    func testControlServerSaveRejectsQueriesAndFragments() {
+        let server = "https://hs.example.net/Team"
+        for suffix in ["?tenant=acme", "#setup", "?", "#"] {
+            let url = server + suffix
+            XCTAssertFalse(TsLogin.canSaveControlUrl(url), url)
+            XCTAssertEqual(TsLogin.controlUrl(url), url, "An already saved address still parses")
+        }
+        XCTAssertTrue(TsLogin.canSaveControlUrl(""), "Blank selects Tailscale's default server")
+        XCTAssertTrue(TsLogin.canSaveControlUrl(server))
+        XCTAssertTrue(TsLogin.canSaveControlUrl(server + "%3F%23"))
+        XCTAssertFalse(TsLogin.canSaveControlUrl("http://hs.example.net"))
     }
 
     /// The same server however spelled keeps its auth key; another server never inherits it; nothing changed is no change.
