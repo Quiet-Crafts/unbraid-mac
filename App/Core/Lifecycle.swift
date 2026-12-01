@@ -1098,8 +1098,18 @@ nonisolated struct PauseDeadline: Sendable {
     /// When the pause started: what it asked for is `wall - since`. Nil: not known, so no ceiling (as it always was).
     var since: Date?
 
-    /// The one deadline this pause got on this boot, monotonic: the first read after a restart fixes it, every later poll
-    /// counts down from it (a clock three hours behind otherwise holds a ten-minute pause for three hours). Memory only.
+    static func uptime() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
+
+    static func bootID() -> String? {
+        var size = 0
+        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1, size < 256 else { return nil }
+        var bytes = [CChar](repeating: 0, count: size)
+        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
+        return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    }
+
+    /// The first fallback fixes the monotonic deadline. Store persists it when the boot can be identified.
+    /// Without a boot ID, the process still counts down from the first deadline it calculated.
     private static let fixed = Mutex<(wall: Date, since: Date?, at: TimeInterval)?>(nil)
 
     func remaining(wallNow: Date, uptimeNow: TimeInterval?, bootNow: String?) -> TimeInterval {

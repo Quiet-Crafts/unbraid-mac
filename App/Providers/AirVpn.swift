@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import Synchronization
 
@@ -252,7 +253,9 @@ nonisolated struct AirVpn: KeyProvider {
         }
     }
     private func signed(_ key: String, _ d: DeviceInfo, own: Bool) async throws -> String {
-        guard let ip = d.ipv4, !ip.isEmpty, let deviceKey = d.key, !deviceKey.isEmpty else { throw Fail("AirVPN is still setting up this device. Try again later") }
+        guard let ip = d.ipv4, !ip.isEmpty, let deviceKey = d.key?.trimmingCharacters(in: .whitespacesAndNewlines), !deviceKey.isEmpty else {
+            throw Fail("AirVPN is still setting up this device. Try again later")
+        }
         let servers = try Self.parse(await status(), serverKey: "")
         guard let server = servers.min(by: { $0.load < $1.load })?.serverName else { throw Fail("Empty AirVPN server list") }
         let data = try await api("generator", key, ["protocols": "wireguard_1_udp_1637", "servers": server, "device": d.name, "system": "linux", "resolve": "on", "iplayer_entry": "ipv4", "iplayer_exit": "ipv4"])
@@ -261,7 +264,12 @@ nonisolated struct AirVpn: KeyProvider {
             if r.error != nil { throw Fail("AirVPN didn't make a config for this device. Try again later") }
         }
         var a = try keyAccount(parseKey(["key": String(decoding: data, as: UTF8.self)]))
-        guard a.address.contains(where: { $0.split(separator: "/").first.map(String.init) == ip }) else { throw Fail("AirVPN sent another device's config. Try again") }
+        guard a.address.contains(where: { $0.split(separator: "/").first.map(String.init) == ip }),
+              let raw = Data(base64Encoded: a.privateKey),
+              let generated = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw),
+              generated.publicKey.rawRepresentation.base64EncodedString() == deviceKey else {
+            throw Fail("AirVPN sent another device's config. Try again")
+        }
         a.apiKey = key; a.device = d.name; a.deviceKey = deviceKey; a.deviceId = d.id; a.ownDevice = own
         return JSON.encode(a)
     }
@@ -278,12 +286,13 @@ nonisolated struct AirVpn: KeyProvider {
     /// ends at "sign in again" instead of retrying. Keyed on `AuthError` alone: an unanswered or unreadable `devices` call
     /// (a rate limit, a bad row) must stay an outage, and a wrong `true` costs the user the sealed account and its device.
     @concurrent func revoked(_ account: String) async throws -> Bool {
-        guard let a = try? keyAccount(account), let key = a.apiKey, let id = a.deviceId, let old = a.deviceKey else { return false }
+        guard let a = try? keyAccount(account), let key = a.apiKey, let id = a.deviceId,
+              let old = a.deviceKey?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         let all: [DeviceInfo]
         do { all = try await devices(key) }
         catch is AuthError { return true }
         catch { return false }
-        return !all.contains { $0.id == id && $0.key == old }
+        return !all.contains { $0.id == id && $0.key?.trimmingCharacters(in: .whitespacesAndNewlines) == old }
     }
     @concurrent func device(_ account: String) async throws -> String? {
         let a = try keyAccount(account)
@@ -365,7 +374,10 @@ nonisolated struct AirVpn: KeyProvider {
 
     private func openVpnLink(_ sv: Server, _ a: KeyAccount, _ key: String, _ kind: OpenVpnKind, _ addresses: [String]) async throws -> Link {
         // The device by its id (or name and key): a renamed one gets its new name, and the generator never falls back to Default.
-        guard let d = try await devices(key).first(where: { ($0.id == a.deviceId || (a.deviceId == nil && $0.name == a.device)) && $0.key == a.deviceKey }) else {
+        let deviceKey = a.deviceKey?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let d = try await devices(key).first(where: {
+            ($0.id == a.deviceId || (a.deviceId == nil && $0.name == a.device)) && $0.key?.trimmingCharacters(in: .whitespacesAndNewlines) == deviceKey
+        }) else {
             throw AuthError("unbraid's AirVPN device is gone or was renewed. Sign in to AirVPN again", url: deviceURL)
         }
         let at = kind.entry == 1 ? addresses.first ?? sv.ip : addresses.dropFirst().first

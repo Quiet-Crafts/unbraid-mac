@@ -205,7 +205,8 @@ nonisolated extension BackupFile {
     /// (`Sealed.write` does the same for the files behind it, and is left alone here). Answers whether the folder was
     /// synced: `false` is the file in place and its reaching the drive unconfirmed.
     @discardableResult
-    static func write(_ data: Data, to url: URL) throws -> Bool {
+    static func write(_ data: Data, to url: URL, fullSync: (Int32) -> Int32 = { fcntl($0, F_FULLFSYNC) },
+                      sync: (Int32) -> Int32 = Darwin.fsync) throws -> Bool {
         // A short name of its own: one made from the chosen name could be longer than a file name may be.
         let temp = url.deletingLastPathComponent().appending(path: ".unbraid-\(UUID().uuidString).tmp")
         guard FileManager.default.createFile(atPath: temp.path, contents: data, attributes: [.posixPermissions: 0o600]) else {
@@ -216,7 +217,7 @@ nonisolated extension BackupFile {
             try? FileManager.default.removeItem(at: temp)
             throw CocoaError(.fileWriteUnknown)
         }
-        return flushFolder(of: url)
+        return flushFolder(of: url, fullSync: fullSync, sync: sync)
     }
 
     /// `url` on the drive itself. F_FULLFSYNC, because fsync alone leaves the data in the drive's cache.
@@ -232,11 +233,14 @@ nonisolated extension BackupFile {
     /// The rename is the commit: the backup is in place, so a folder that can't be synced is logged, not a failure
     /// (reporting one would have the user looking for a file that is there). It is not a plain "Backup saved." either:
     /// the answer says whether the folder was synced, and the sheet says the file was written but unconfirmed.
-    private static func flushFolder(of url: URL) -> Bool {
+    private static func flushFolder(of url: URL, fullSync: (Int32) -> Int32, sync: (Int32) -> Int32) -> Bool {
         let fd = Darwin.open(url.deletingLastPathComponent().path, O_RDONLY)
-        let synced = fd >= 0 && (fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0)
-        // The file's name is the user's, not a fact about what the code did: private in the log.
-        if !synced { Log.error("backup: folder not synced", detail: url.lastPathComponent) }
+        let synced = fd >= 0 && fullSync(fd) == 0
+        if !synced {
+            if fd >= 0 { _ = sync(fd) }
+            // The file's name is the user's, not a fact about what the code did: private in the log.
+            Log.error("backup: folder full sync unconfirmed", detail: url.lastPathComponent)
+        }
         if fd >= 0 { Darwin.close(fd) }
         return synced
     }

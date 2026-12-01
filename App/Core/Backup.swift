@@ -350,7 +350,8 @@ nonisolated enum Backup {
             } else if let o = ovpn {
                 ok = o == OvpnProfile(name: o.name, config: "")
             } else if let p = ss {
-                ok = p.password.isEmpty && p.pluginOpts == nil && !p.server.isEmpty && plain(p.server, max: 253) && plain(p.method, max: 64)
+                ok = p.password.isEmpty && p.pluginOpts == nil && !p.server.isEmpty && p.server.utf16.count <= 253
+                    && noStrangers(p.server) && plain(p.method, max: 64)
                     && (1...65535).contains(p.port) && plain(p.plugin ?? "", max: 64)
             } else { ok = false }
         } else if let w = wg {

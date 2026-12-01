@@ -228,8 +228,7 @@ final class StoreTests: XCTestCase {
     func testOneUnreadableCachedTunnelLeavesTheOthersReadable() async throws {
         let good = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(cached["mullvad|x|"]!))
         let two: [String: Any] = ["mullvad|x|": good,
-                                  "mullvad|y|": ["hy2": ["_0": ["name": "se2", "host": "se2", "ip": "5.6.7.8", "publicKey": "k", "load": 0]]],
-                                  "mullvad|z|": "gone"]
+                                  "mullvad|y|": ["hy2": ["_0": ["name": "se2", "host": "se2", "ip": "5.6.7.8", "publicKey": "k", "load": 0]]]]
         let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
         XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: two)))
         let s = store()
@@ -240,9 +239,48 @@ final class StoreTests: XCTestCase {
         await settle()
         let sealed = try XCTUnwrap(vault.read("links.bin"))
         let kept = try JSONSerialization.jsonObject(with: sealed) as? [String: Any]
-        XCTAssertEqual(kept.map { Set($0.keys) } ?? [], ["mullvad|x|", "mullvad|y|", "mullvad|z|", "mullvad|w|"])
+        XCTAssertEqual(kept.map { Set($0.keys) } ?? [], ["mullvad|x|", "mullvad|y|", "mullvad|w|"])
         let again = await s.lastLinks()
         XCTAssertEqual(again, ["mullvad|x|": cached["mullvad|x|"]!, "mullvad|w|": cached["mullvad|x|"]!])
+    }
+
+    func testLinkMergeDropsNonObjectsForTheOlderDictionaryDecoder() async throws {
+        let link = try XCTUnwrap(cached["mullvad|x|"])
+        let record = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link))
+        let saved: [String: Any] = ["mullvad|x|": record, "mullvad|bad|": "damaged", "mullvad|null|": NSNull(),
+                                    "mullvad|array|": [record]]
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: saved)))
+        let s = store()
+        s.account("mullvad", "A")
+        s.rememberLinks(["mullvad|fresh|": link])
+        await settle()
+        let data = try XCTUnwrap(vault.read("links.bin"))
+        XCTAssertEqual(try JSONDecoder().decode([String: Link].self, from: data), ["mullvad|x|": link, "mullvad|fresh|": link])
+    }
+
+    func testFirstPauseReadAfterRebootPersistsRebasedDeadline() throws {
+        let s = store()
+        let since = Date().addingTimeInterval(3600)
+        let until = since.addingTimeInterval(600)
+        let oldBoot = "previous boot"
+        s.pause = (until, since, 42, oldBoot)
+        let before = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+        let rebased = try XCTUnwrap(s.pause)
+        let after = Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000
+        let boot = try XCTUnwrap(rebased.boot)
+        let uptime = try XCTUnwrap(rebased.uptime)
+        XCTAssertNotEqual(boot, oldBoot)
+        XCTAssertGreaterThanOrEqual(uptime, before + 600)
+        XCTAssertLessThanOrEqual(uptime, after + 600)
+        let written = defaults.dictionary(forKey: "pause")
+        XCTAssertEqual(written?["boot"] as? String, boot)
+        XCTAssertEqual(written?["uptime"] as? TimeInterval, uptime)
+        let relaunched = try XCTUnwrap(store().pause)
+        XCTAssertEqual(relaunched.boot, boot)
+        XCTAssertEqual(relaunched.uptime, uptime)
+        XCTAssertEqual(relaunched.until, until)
+        XCTAssertEqual(relaunched.since, since)
     }
 
     /// A tunnel kept for an account that is no longer signed in can never be read again: the next write drops it, and

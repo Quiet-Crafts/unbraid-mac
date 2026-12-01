@@ -4,7 +4,9 @@ import Synchronization
 import XCTest
 
 private actor FakeAir {
-    var devices: [(id: String, name: String, ip: String, key: String)] = [("old", "Default", "10.0.0.1", "oldkey")]
+    // The public key of ProviderFixtures.priv, which the fake generator returns.
+    static let publicKey = "Rn+FUZCbyOV22jkNJzUJ2GoeSNwcF23moSRAaLYPgFE="
+    var devices: [(id: String, name: String, ip: String, key: String)] = [("old", "Default", "10.0.0.1", publicKey)]
     var refuse = false
     var generatorFails = false
     var deleteFails = false
@@ -24,7 +26,7 @@ private actor FakeAir {
             switch query["action"] {
             case "add":
                 if refuse { return Data(#"{"error":"Too many devices"}"#.utf8) }
-                added += 1; devices.append(("new", "New device", "10.0.0.2", "newkey"))
+                added += 1; devices.append(("new", "New device", "10.0.0.2", Self.publicKey))
                 return Data(#"{"id":"new"}"#.utf8)
             case "modify":
                 if let i = devices.firstIndex(where: { $0.id == query["id"] }) { devices[i].name = query["name"] ?? "" }
@@ -55,7 +57,7 @@ private actor FakeAir {
     }
     func names() -> [String] { devices.map(\.name) }
     func addAnonymousDevice() { devices.append(("other", "New device", "10.0.0.9", "otherkey")) }
-    func addUserDevice() { devices.append(("phone", "Phone", "10.0.0.3", "phonekey")) }
+    func addUserDevice() { devices.append(("phone", "Phone", "10.0.0.3", Self.publicKey)) }
     func rekey() { if devices.count > 1 { devices[devices.count - 1].key = "changed" } }
     func reject(_ key: String) { refusedKey = key }
 }
@@ -84,6 +86,50 @@ final class AirApiTests: XCTestCase {
         let names = await fake.names(); XCTAssertEqual(names, ["Default"])
         let left = try await journal.records(); XCTAssertTrue(left.isEmpty)
     }
+    func testDeviceKeyWhitespaceDoesNotRevokeAccount() async throws {
+        let fake = FakeAir()
+        let (clean, _, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paddedKey = " \t\(FakeAir.publicKey)\r\n"
+        var padded = clean
+        padded.api = { service, key, query in
+            if service == "devices" && query.isEmpty {
+                let row = ["id": "old", "name": "Default", "wireguard_public_key": paddedKey, "wireguard_ipv4": "10.0.0.1"]
+                return try JSONSerialization.data(withJSONObject: ["devices": [row]])
+            }
+            return try await fake.call(service, key, query)
+        }
+
+        let blob = try await padded.signIn(["key": key, "device": "Default"])
+        var account = try padded.keyAccount(blob)
+        XCTAssertEqual(account.deviceKey, FakeAir.publicKey)
+        let revokedByPaddedList = try await padded.revoked(blob)
+        XCTAssertFalse(revokedByPaddedList)
+
+        account.deviceKey = paddedKey
+        let revokedByCleanList = try await clean.revoked(JSON.encode(account))
+        XCTAssertFalse(revokedByCleanList)
+    }
+    func testSignInRejectsSameAddressWithAnOlderPrivateKey() async throws {
+        let fake = FakeAir()
+        var (p, journal, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        p.api = { service, key, query in
+            if service == "devices" {
+                return Data(#"{"devices":[{"id":"old","name":"Default","status":"ready","wireguard_ipv4":"10.0.0.1","wireguard_public_key":"\#(ProviderFixtures.key2)"}]}"#.utf8)
+            }
+            return try await fake.call(service, key, query)
+        }
+        do {
+            _ = try await p.signIn(["key": key, "device": "Default"])
+            XCTFail("accepted the old private key for the device's current address")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "AirVPN sent another device's config. Try again")
+        }
+        let records = try await journal.records()
+        XCTAssertTrue(records.isEmpty)
+    }
+
     func testFailedSignInRetainsDeviceWhenRemovalFailsAndRetries() async throws {
         let fake = FakeAir(); await fake.configure(generatorFails: true, deleteFails: true)
         let (p, journal, dir) = try provider(fake); defer { try? FileManager.default.removeItem(at: dir) }

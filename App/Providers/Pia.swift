@@ -279,7 +279,9 @@ nonisolated struct Pia: Provider {
         guard let key = r.serverKey, validWgKey(key) else { throw Fail("PIA's reply has no server_key") }
         guard let port = r.serverPort, (1...65535).contains(port) else { throw Fail("PIA's reply has no server_port") }
         guard let ip = r.peerIp, Catalog.Entry.octets(ip) != nil else { throw Fail("PIA's reply has no peer_ip") }
-        return AddKey(serverKey: key, serverPort: port, peerIp: ip, dns: (r.dns ?? []).filter { Catalog.Entry.octets($0) != nil })
+        let dns = (r.dns ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        if let first = dns.first, Catalog.Entry.octets(first) == nil { throw Fail("PIA's reply has an unusable DNS server") }
+        return AddKey(serverKey: key, serverPort: port, peerIp: ip, dns: dns.filter { Catalog.Entry.octets($0) != nil })
     }
 
     /// PIA's own CA, the only root trusted for its WireGuard API, as the scripts do with `--cacert`.

@@ -924,7 +924,7 @@ final class Connection {
                 let old = lastInput, accounts = committed?.accounts, blocking = committed?.blocking == true, interim = committed?.interim == true
                 let since = Date.now, until = minutes > 0 ? Date.now.addingTimeInterval(Double(minutes) * 60) : nil
                 // Record intent before changing traffic, so a crash during the transition still has a deadline.
-                store.pause = (until, since, until.map { _ in Self.uptime() + Double(minutes) * 60 }, Self.bootID())
+                store.pause = (until, since, until.map { _ in PauseDeadline.uptime() + Double(minutes) * 60 }, PauseDeadline.bootID())
                 // The sealed copy is the full configuration again (connect sealed it): nothing sealed for a pause yet.
                 pauseSealed = nil; sealRetry.clear(); sealWarning = nil
                 Running.pauseBaseline(old?.setup)
@@ -2546,19 +2546,9 @@ final class Connection {
 
     private func cancelResume() { resumeGeneration += 1; resume?.cancel(); resume = nil }
 
-    private nonisolated static func uptime() -> TimeInterval { Double(clock_gettime_nsec_np(CLOCK_MONOTONIC)) / 1_000_000_000 }
-
-    private nonisolated static func bootID() -> String? {
-        var size = 0
-        guard sysctlbyname("kern.bootsessionuuid", nil, &size, nil, 0) == 0, size > 1, size < 256 else { return nil }
-        var bytes = [CChar](repeating: 0, count: size)
-        guard sysctlbyname("kern.bootsessionuuid", &bytes, &size, nil, 0) == 0 else { return nil }
-        return String(decoding: bytes.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
-    }
-
     private nonisolated static func remaining(_ pause: (until: Date?, since: Date, uptime: TimeInterval?, boot: String?), until: Date) -> TimeInterval {
         let deadline = PauseDeadline(wall: until, uptime: pause.uptime, boot: pause.boot, since: pause.since)
-        return deadline.remaining(wallNow: .now, uptimeNow: uptime(), bootNow: bootID())
+        return deadline.remaining(wallNow: .now, uptimeNow: PauseDeadline.uptime(), bootNow: PauseDeadline.bootID())
     }
 
     /// [growing]: a failed resume of an expired pause (each attempt asks the providers and may apply the paused engine

@@ -985,6 +985,26 @@ final class BackupTests: XCTestCase {
         XCTAssertFalse(refused(s).isEmpty)
     }
 
+    func testKeylessShadowsocksBackupUsesTheImportHostLength() throws {
+        var p = ss
+        p.server = Array(repeating: String(repeating: "é", count: 62), count: 4).joined(separator: ".") + ".io"
+        XCTAssertEqual(p.server.utf16.count, 254)
+        let tooLong = p.server
+        p.server.removeLast()
+        XCTAssertEqual(p.server.utf16.count, 253)
+        XCTAssertGreaterThan(p.server.utf8.count, 253)
+        var s = full()
+        s.servers[2].ss = p
+        s.routes[3].ss = p
+        let restored = try read(s, keys: false).setup
+        XCTAssertEqual(restored.servers[2].ss?.server, p.server)
+        XCTAssertEqual(restored.servers[2].ss?.password, "")
+        XCTAssertTrue(restored.servers[2].keyless)
+        s.servers[2].ss?.server = tooLong
+        s.routes[3].ss?.server = tooLong
+        XCTAssertThrowsError(try read(s, keys: false))
+    }
+
     /// Judged by their fields, a saved Shadowsocks server is still held to every rule the import makes: what an import
     /// never writes is refused from a file too, the `cert=` option (it reads a file on this Mac) included.
     func testAShadowsocksProfileFromAFileIsChecked() throws {

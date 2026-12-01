@@ -214,6 +214,22 @@ final class BackupFileTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["backup.unbraidbackup"])
     }
 
+    func testFolderFallbackLeavesTheBackupInPlaceButUnconfirmed() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unbraid-folder-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "backup.unbraidbackup")
+        let file = Data("backup".utf8)
+        var fallbackCalls = 0
+        let confirmed = try BackupFile.write(file, to: url, fullSync: { _ in -1 }, sync: { _ in
+            fallbackCalls += 1
+            return 0
+        })
+        XCTAssertEqual(fallbackCalls, 1)
+        XCTAssertFalse(confirmed)
+        XCTAssertEqual(try Data(contentsOf: url), file)
+    }
+
     func testLooksLikeBackup() throws {
         XCTAssertTrue(BackupFile.looksLikeBackup(try fast(Data())))
         XCTAssertTrue(BackupFile.looksLikeBackup(Data("UNBRAID-BACKUP\n".utf8)))

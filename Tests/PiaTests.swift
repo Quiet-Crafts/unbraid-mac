@@ -100,6 +100,23 @@ final class PiaTests: XCTestCase {
         XCTAssertEqual(k.dns, ["10.0.0.243", "10.0.0.242"])
     }
 
+    func testUnusableFirstResolverTriesTheNextServer() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let account = Pia.Account(username: "resolver-retry", password: "pw", token: "token", tokenTime: now, privateKey: "k", publicKey: "p")
+        let regions = try Pia.parseRegions(list)
+        var p = Pia()
+        p.catalogue = { regions }
+        p.tokenRequest = { _, _ in throw Fail("resolver failure must not refresh the token") }
+        p.addKeyRequest = { server, _, _ in
+            let reply = #"{"status":"OK","server_key":"eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=","server_port":1337,"peer_ip":"10.30.128.2","dns_servers":\#(server.cn == "denver425" ? #"[" ","bad.example","10.0.0.243"]"# : #"[" "," 10.0.0.242 ","bad.example"]"#)}"#
+            return try Pia.parseAddKey(D(reply))
+        }
+        let link = try await p.connect(Location(provider: "pia", region: "us_denver"), JSON.encode(account))
+        guard case .wg(let server, let peer, _, _) = link else { return XCTFail("expected WireGuard") }
+        XCTAssertEqual(server.host, "denver429")
+        XCTAssertEqual(peer.dns, ["10.0.0.242"])
+    }
+
     func testAddKeyErrors() {
         let refused = thrown { try Pia.parseAddKey(D(#"{"status":"ERROR","message":"Login failed!"}"#)) }
         XCTAssertNotNil(refused)

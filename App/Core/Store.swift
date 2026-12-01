@@ -394,11 +394,11 @@ final class Store {
         FileWork.shared.submit { [vault, weak self] in
             var ok = false
             do {
-                // Over the records as they are on disk: one this build can't decode is kept for the build that wrote it,
-                // a record of an account that is no longer signed in can never be read again and goes.
+                // Keep objects this build can't decode for the build that wrote them. Drop non-objects, which the old
+                // whole-dictionary reader can't decode, and records of accounts that are no longer signed in.
                 var all = stale ? [:] : Self.rawLinks(vault)
                 for (key, link) in add { all[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link)) }
-                let merged = all.filter { live.contains(Self.provider($0.key)) && Self.owned($0.key, by: owners) }
+                let merged = all.filter { $0.value is [String: Any] && live.contains(Self.provider($0.key)) && Self.owned($0.key, by: owners) }
                 ok = vault.write("links.bin", try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys]))
             } catch { Log.error("store: links not encoded") }
             if !ok && owed { _ = Self.delete(vault.dir, ["links.bin"]) }
@@ -456,8 +456,20 @@ final class Store {
     /// The app owns pause timing. Keep the active flag and optional wall-clock deadline together across restarts.
     var pause: (until: Date?, since: Date, uptime: TimeInterval?, boot: String?)? {
         get {
-            guard let saved = defaults.dictionary(forKey: "pause"), saved["active"] as? Bool == true else { return nil }
-            return (saved["until"] as? Date, saved["since"] as? Date ?? .now, saved["uptime"] as? TimeInterval, saved["boot"] as? String)
+            guard var saved = defaults.dictionary(forKey: "pause"), saved["active"] as? Bool == true else { return nil }
+            let until = saved["until"] as? Date, since = saved["since"] as? Date ?? .now
+            let uptime = saved["uptime"] as? TimeInterval, boot = saved["boot"] as? String
+            guard let until, let currentBoot = PauseDeadline.bootID(), boot != currentBoot || uptime == nil else {
+                return (until, since, uptime, boot)
+            }
+            let now = PauseDeadline.uptime()
+            let deadline = PauseDeadline(wall: until, uptime: uptime, boot: boot, since: since)
+            let rebased = now + deadline.remaining(wallNow: .now, uptimeNow: now, bootNow: currentBoot)
+            saved["uptime"] = rebased; saved["boot"] = currentBoot
+            defaults.set(saved, forKey: "pause")
+            // The app can be force-quit immediately after this read.
+            _ = defaults.synchronize()
+            return (until, since, rebased, currentBoot)
         }
         set {
             if let newValue {
