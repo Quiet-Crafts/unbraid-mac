@@ -141,11 +141,17 @@ nonisolated struct Mullvad: Provider {
         guard n.wholeMatch(of: /[0-9]{16}/) != nil else { throw Fail("A Mullvad account number has 16 digits") }
         let token = try await accessToken(n, fresh: true).token
         let keys = WgKeys.generate()
+        func register() async throws -> (Int, Data) {
+            try await Self.retried("/accounts/v1/devices", bearer(token)) { url, h in
+                try await post(url, #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, h)
+            }
+        }
         var reply: (Int, Data)?
         let blob: String
         do {
-            let r = try await Self.retried("/accounts/v1/devices", bearer(token)) { url, h in
-                try await post(url, #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, h)
+            var r = try await register()
+            if r.0 != 201, Self.deviceLimit(r.1), await retryPendingRelease(n, token, keeping: nil) {
+                r = try await register()
             }
             reply = r
             blob = try Self.device(r, n, keys.privateKey)
@@ -164,7 +170,9 @@ nonisolated struct Mullvad: Provider {
             }
             blob = adopted
         }
-        await retryPendingRelease(blob, token)
+        if let current = try? Self.account(blob) {
+            _ = await retryPendingRelease(current.account, token, keeping: current.deviceId)
+        }
         return blob
     }
 
@@ -213,17 +221,20 @@ nonisolated struct Mullvad: Provider {
         return released
     }
 
-    private func retryPendingRelease(_ blob: String, _ token: String) async {
+    /// With no current device, registration is at the limit and only the recorded device can be released.
+    private func retryPendingRelease(_ account: String, _ token: String, keeping currentDevice: String?) async -> Bool {
         let (old, generation) = pendingRelease.lock.withLock {
             let result = (pendingRelease.device, pendingRelease.generation)
-            pendingRelease.device = nil
+            if currentDevice != nil || result.0?.account == account { pendingRelease.device = nil }
             return result
         }
-        guard let old, let current = try? Self.account(blob), old.account == current.account,
-              !old.id.isEmpty, !current.deviceId.isEmpty, old.id != current.deviceId,
-              let data = try? await Self.retried("/accounts/v1/devices", bearer(token), { try await get($0, $1, true) }),
-              let devices = try? JSON.decode([DeviceReply].self, data, "Mullvad"),
-              devices.contains(where: { $0.id == current.deviceId }), devices.contains(where: { $0.id == old.id }) else { return }
+        guard let old, old.account == account, !old.id.isEmpty else { return false }
+        if let currentDevice {
+            guard !currentDevice.isEmpty, old.id != currentDevice,
+                  let data = try? await Self.retried("/accounts/v1/devices", bearer(token), { try await get($0, $1, true) }),
+                  let devices = try? JSON.decode([DeviceReply].self, data, "Mullvad"),
+                  devices.contains(where: { $0.id == currentDevice }), devices.contains(where: { $0.id == old.id }) else { return false }
+        }
         let id = UUID()
         let cleanup = pendingRelease.lock.withLock { () -> Task<Void, Never>? in
             guard generation == pendingRelease.generation, !Task.isCancelled else { return nil }
@@ -234,13 +245,16 @@ nonisolated struct Mullvad: Provider {
             pendingRelease.tasks[id] = task
             return task
         }
-        guard let cleanup else { return }
+        guard let cleanup else { return false }
         await withTaskCancellationHandler {
             await cleanup.value
         } onCancel: {
             cleanup.cancel()
         }
-        pendingRelease.lock.withLock { pendingRelease.tasks[id] = nil }
+        return pendingRelease.lock.withLock {
+            pendingRelease.tasks[id] = nil
+            return generation == pendingRelease.generation && !Task.isCancelled
+        }
     }
 
     /// The token call's own answer to an account number Mullvad doesn't have (deleted, or expired and purged).
@@ -428,9 +442,13 @@ nonisolated struct Mullvad: Provider {
         return parser.date(from: value)
     }
 
+    private static func deviceLimit(_ body: Data) -> Bool {
+        String(decoding: body, as: UTF8.self).contains("MAX_DEVICES_REACHED")
+    }
+
     static func device(_ reply: (Int, Data), _ account: String, _ privateKey: String) throws -> String {
         let (code, body) = reply
-        if String(decoding: body, as: UTF8.self).contains("MAX_DEVICES_REACHED") {
+        if deviceLimit(body) {
             throw AuthError(Limits.full("Mullvad", 5, "device"), url: "https://mullvad.net/account/devices")
         }
         if code == 401 || code == 403 { throw AuthError("Mullvad refused the device registration") }

@@ -138,6 +138,49 @@ final class MullvadTests: XCTestCase {
         }
     }
 
+    func testDeviceLimitRetriesRegistrationAfterThePendingRelease() async throws {
+        actor Calls {
+            var events: [String] = []
+            var slotFreed = false
+
+            func register() -> Bool {
+                events.append("register")
+                return slotFreed
+            }
+
+            func release(_ path: String, succeeds: Bool) throws {
+                events.append("release:" + String(path.split(separator: "/").last ?? ""))
+                guard events.count > 1, succeeds else { throw URLError(.notConnectedToInternet) }
+                slotFreed = true
+            }
+        }
+        for remainsFull in [false, true] {
+            let calls = Calls()
+            var provider = Mullvad()
+            provider.post = { path, _, _ in
+                if path.hasSuffix("/auth/v1/token") { return (200, D(#"{"access_token":"test-token"}"#)) }
+                guard await calls.register() else { return (400, D(#"{"code":"MAX_DEVICES_REACHED"}"#)) }
+                return (201, D(#"{"id":"new-device","ipv4_address":"10.66.12.35/32"}"#))
+            }
+            provider.remove = { path, _ in
+                try await calls.release(path, succeeds: !remainsFull)
+                return Data()
+            }
+            provider.get = { _, _, _ in throw Fail("unexpected device list request") }
+            let released = await provider.signOut(JSON.encode(acct))
+            XCTAssertFalse(released)
+            do {
+                let blob = try await provider.signIn(["account": acct.account])
+                XCTAssertFalse(remainsFull)
+                XCTAssertEqual(try Mullvad.account(blob).deviceId, "new-device")
+            } catch let error as AuthError where remainsFull {
+                XCTAssertEqual(error.url, "https://mullvad.net/account/devices")
+            }
+            let events = await calls.events
+            XCTAssertEqual(events, ["release:dev-1", "register", "release:dev-1", "register"])
+        }
+    }
+
     func testPendingReleaseIsCancelledDuringRetryBackoff() async throws {
         var provider = Mullvad()
         let reset = provider.discardPendingRelease

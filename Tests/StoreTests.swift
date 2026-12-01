@@ -223,8 +223,7 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(links.isEmpty)
     }
 
-    /// One record this build can't decode (a later build's tunnel kind, a truncated value) leaves the others readable,
-    /// and the next write keeps it for the build that wrote it instead of deleting it with the rest.
+    /// A later build's tunnel kind leaves the other records readable, and the next merge keeps those readable records.
     func testOneUnreadableCachedTunnelLeavesTheOthersReadable() async throws {
         let good = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(cached["mullvad|x|"]!))
         let two: [String: Any] = ["mullvad|x|": good,
@@ -239,7 +238,7 @@ final class StoreTests: XCTestCase {
         await settle()
         let sealed = try XCTUnwrap(vault.read("links.bin"))
         let kept = try JSONSerialization.jsonObject(with: sealed) as? [String: Any]
-        XCTAssertEqual(kept.map { Set($0.keys) } ?? [], ["mullvad|x|", "mullvad|y|", "mullvad|w|"])
+        XCTAssertEqual(kept.map { Set($0.keys) } ?? [], ["mullvad|x|", "mullvad|w|"])
         let again = await s.lastLinks()
         XCTAssertEqual(again, ["mullvad|x|": cached["mullvad|x|"]!, "mullvad|w|": cached["mullvad|x|"]!])
     }
@@ -253,6 +252,22 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: saved)))
         let s = store()
         s.account("mullvad", "A")
+        s.rememberLinks(["mullvad|fresh|": link])
+        await settle()
+        let data = try XCTUnwrap(vault.read("links.bin"))
+        XCTAssertEqual(try JSONDecoder().decode([String: Link].self, from: data), ["mullvad|x|": link, "mullvad|fresh|": link])
+    }
+
+    func testLinkMergeDropsUnreadableObjectsForTheOlderDictionaryDecoder() async throws {
+        let link = try XCTUnwrap(cached["mullvad|x|"])
+        let record = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link))
+        let saved: [String: Any] = ["mullvad|x|": record, "mullvad|bad|": ["wg": ["_0": 42]]]
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: saved)))
+        let s = store()
+        s.account("mullvad", "A")
+        let before = await s.lastLinks()
+        XCTAssertEqual(before, cached)
         s.rememberLinks(["mullvad|fresh|": link])
         await settle()
         let data = try XCTUnwrap(vault.read("links.bin"))

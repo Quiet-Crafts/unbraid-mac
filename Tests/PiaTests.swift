@@ -100,6 +100,12 @@ final class PiaTests: XCTestCase {
         XCTAssertEqual(k.dns, ["10.0.0.243", "10.0.0.242"])
     }
 
+    func testAddKeySkipsUnusableResolverBeforePrivateIPv4() throws {
+        let reply = #"{"status":"OK","server_key":"eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=","server_port":1337,"peer_ip":"10.30.128.2","dns_servers":["bad.example","0.0.0.0","10.0.0.243"]}"#
+        let key = try Pia.parseAddKey(D(reply))
+        XCTAssertEqual(key.dns, ["10.0.0.243"])
+    }
+
     func testUnusableFirstResolverTriesTheNextServer() async throws {
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let account = Pia.Account(username: "resolver-retry", password: "pw", token: "token", tokenTime: now, privateKey: "k", publicKey: "p")
@@ -108,13 +114,33 @@ final class PiaTests: XCTestCase {
         p.catalogue = { regions }
         p.tokenRequest = { _, _ in throw Fail("resolver failure must not refresh the token") }
         p.addKeyRequest = { server, _, _ in
-            let reply = #"{"status":"OK","server_key":"eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=","server_port":1337,"peer_ip":"10.30.128.2","dns_servers":\#(server.cn == "denver425" ? #"[" ","bad.example","10.0.0.243"]"# : #"[" "," 10.0.0.242 ","bad.example"]"#)}"#
+            let reply = #"{"status":"OK","server_key":"eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=","server_port":1337,"peer_ip":"10.30.128.2","dns_servers":\#(server.cn == "denver425" ? #"[" ","bad.example","2001:db8::1"]"# : #"[" "," 10.0.0.242 ","bad.example"]"#)}"#
             return try Pia.parseAddKey(D(reply))
         }
         let link = try await p.connect(Location(provider: "pia", region: "us_denver"), JSON.encode(account))
         guard case .wg(let server, let peer, _, _) = link else { return XCTFail("expected WireGuard") }
         XCTAssertEqual(server.host, "denver429")
         XCTAssertEqual(peer.dns, ["10.0.0.242"])
+    }
+
+    func testPinnedServerUsesFirstUsableIPv4Resolver() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let account = Pia.Account(username: "pinned-resolver", password: "pw", token: "token", tokenTime: now, privateKey: "k", publicKey: "p")
+        let regions = try Pia.parseRegions(list)
+        var p = Pia()
+        p.catalogue = { regions }
+        p.addKeyRequest = { server, _, _ in
+            XCTAssertEqual(server.cn, "denver425")
+            return try Pia.parseAddKey(D(#"{"status":"OK","server_key":"eo8n2+EwTSaTW8R/q9uJ813QuBY8uaF+vccoM5WNDEs=","server_port":1337,"peer_ip":"10.30.128.2","dns_servers":["bad.example"," 10.0.0.243 ","2001:db8::1","10.0.0.242"]}"#))
+        }
+        let loc = Location(provider: "pia", region: "us_denver")
+        let servers = try await p.servers(loc, JSON.encode(account), limit: 3)
+        var pinned = loc
+        pinned.pinned = try XCTUnwrap(servers.first { $0.host == "denver425" })
+        let link = try await p.connect(pinned, JSON.encode(account))
+        guard case .wg(let server, let peer, _, _) = link else { return XCTFail("expected WireGuard") }
+        XCTAssertEqual(server.host, "denver425")
+        XCTAssertEqual(peer.dns, ["10.0.0.243", "10.0.0.242"])
     }
 
     func testAddKeyErrors() {

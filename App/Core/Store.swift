@@ -394,11 +394,12 @@ final class Store {
         FileWork.shared.submit { [vault, weak self] in
             var ok = false
             do {
-                // Keep objects this build can't decode for the build that wrote them. Drop non-objects, which the old
-                // whole-dictionary reader can't decode, and records of accounts that are no longer signed in.
                 var all = stale ? [:] : Self.rawLinks(vault)
                 for (key, link) in add { all[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link)) }
-                let merged = all.filter { $0.value is [String: Any] && live.contains(Self.provider($0.key)) && Self.owned($0.key, by: owners) }
+                let owned = all.filter { live.contains(Self.provider($0.key)) && Self.owned($0.key, by: owners) }
+                // Older versions decode the whole dictionary at once. An unreadable record would lose every link.
+                let readable = Self.links(owned)
+                let merged = owned.filter { readable[$0.key] != nil }
                 ok = vault.write("links.bin", try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys]))
             } catch { Log.error("store: links not encoded") }
             if !ok && owed { _ = Self.delete(vault.dir, ["links.bin"]) }
