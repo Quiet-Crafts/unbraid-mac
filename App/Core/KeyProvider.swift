@@ -129,7 +129,13 @@ nonisolated extension KeyProvider {
         // to another server, so a pin whose name is gone is gone rather than another server by its address.
         let sharedHost = host != nil && Set(all.filter { Catalog.identity($0.hostname) == host }.map { $0.serverName ?? "" }).count > 1
         if found.isEmpty, !p.ip.isEmpty, !sharedHost { found = all.filter { $0.ips.contains(p.ip) } }
-        guard let first = found.first else { throw Catalog.Gone(provider: name, server: p.name) }
+        guard let first = found.first else {
+            // A list that wasn't read live just now (the snapshot inside the app, or the last good copy kept from before
+            // an outage) says nothing about a server it doesn't list: it may predate it. Its miss is retried next time,
+            // never remembered as `Gone`, which would block a pin for the rest of the session after one omission.
+            guard !all.contains(where: \.bundled) else { throw Fail("\(p.name) can't be reached right now") }
+            throw Catalog.Gone(provider: name, server: p.name)
+        }
         // Unresolvable now: keep the pinned address, if it is one, but with the list's current key.
         guard let live = await usable(found, Location(provider: id)).first(where: { $0.hostname == first.hostname && $0.ipv4 != nil }) else {
             guard Catalog.Entry.publicIPv4(p.ip) else { throw Fail("\(p.name) can't be reached right now") }

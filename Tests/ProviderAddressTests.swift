@@ -71,6 +71,51 @@ final class ProviderAddressTests: XCTestCase {
         }
     }
 
+    /// A pin restored from a backup carries its host and name, no address. A list that wasn't read live just now — the
+    /// snapshot inside the app, or the last good copy kept on disk — has no answer about a server it doesn't list: the
+    /// miss is retried next time instead of being called gone, which would block the pin for the rest of the session
+    /// after one live list left it out (B09 review 1).
+    func testAPinLeftOutOfAnUnliveListIsRetriedNotCalledGone() async throws {
+        let all = try Surfshark.parse(Fixture.data("surfshark_clusters.json"))
+        let cat = try F.catalog("surfshark")
+        let host = try XCTUnwrap(all.first { listed($0, in: cat) }?.hostname)
+        let other = try XCTUnwrap(all.first { listed($0, in: cat) && $0.hostname != host })
+        // The list as it was kept, from before this server was in it: one other host.
+        let kept = F.data(#"[{"country":"\#(other.country ?? "")","connectionName":"\#(other.hostname)","pubKey":"\#(other.wgpubkey ?? "")"}]"#)
+        var p = F.surfshark()
+        p.catalogue = { cat }
+        p.snapshot = .memory(kept)
+        let blob = try await p.signIn(["key": F.priv])
+        let pin = Server(name: String(host.split(separator: ".")[0]), host: host, ip: "", publicKey: "", load: 0)
+        let loc = Location(provider: p.id, pinned: pin)
+        // The live list can't be read, so Surfshark answers with the kept copy, marked as not live.
+        var failure: Error?
+        do { _ = try await p.connect(loc, blob) } catch { failure = error }
+        XCTAssertFalse(failure is Catalog.Gone, "a list that wasn't live is no proof: \(String(describing: failure))")
+        // Nothing was remembered: the read after it, live and holding the server, connects to it.
+        p.live = { Fixture.data("surfshark_clusters.json") }
+        let retried = try F.wg(try await p.connect(loc, blob))
+        XCTAssertEqual(retried.server.host, host)
+    }
+
+    /// The same pin, left out of a list read live just now: that is an answer, and still means gone — the neighbour the
+    /// retry must not weaken.
+    func testALiveListThatLeavesAPinOutIsStillGone() async throws {
+        let all = try Surfshark.parse(Fixture.data("surfshark_clusters.json"))
+        let cat = try F.catalog("surfshark")
+        let host = try XCTUnwrap(all.first { listed($0, in: cat) }?.hostname)
+        let other = try XCTUnwrap(all.first { listed($0, in: cat) && $0.hostname != host })
+        let body = F.data(#"[{"country":"\#(other.country ?? "")","connectionName":"\#(other.hostname)","pubKey":"\#(other.wgpubkey ?? "")"}]"#)
+        var p = F.surfshark()
+        p.catalogue = { cat }
+        p.live = { body }
+        let blob = try await p.signIn(["key": F.priv])
+        let pin = Server(name: String(host.split(separator: ".")[0]), host: host, ip: "", publicKey: "", load: 0)
+        var failure: Error?
+        do { _ = try await p.connect(Location(provider: p.id, pinned: pin), blob) } catch { failure = error }
+        XCTAssertTrue(failure is Catalog.Gone, "\(String(describing: failure))")
+    }
+
     func testPinnedServerOfflineNeedsPublicAddress() async throws {
         let body = Fixture.data("surfshark_clusters.json")
         let entries = try Surfshark.parse(body)

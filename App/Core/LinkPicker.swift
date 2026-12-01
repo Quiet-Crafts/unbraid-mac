@@ -553,8 +553,16 @@ nonisolated enum LinkPicker {
         let asked = AutoProtocol.resolved(r)
         let l: Link
         do {
-            if let previous = try await again(p, r, acc, last, used, accounts, opts, providers) { l = previous }
-            else { l = try await p.connect(asked, acc, opts: opts) }
+            do {
+                if let previous = try await again(p, r, acc, last, used, accounts, opts, providers) { l = previous }
+                else { l = try await p.connect(asked, acc, opts: opts) }
+            } catch is Catalog.Gone where pinned != nil {
+                // A pinned server left out of one readable list is looked up once more before it is called gone: one
+                // answer from a provider's list (a cache caught mid-update) is not proof, and the conclusion blocks
+                // the route for the rest of the session. Only a second `Gone` blocks; anything else it throws goes
+                // through the branches below, as that answer would have (Android 09cdf0d).
+                l = try await p.connect(asked, acc, opts: opts)
+            }
         } catch let e as AuthError {
             throw e
         } catch is CancellationError {

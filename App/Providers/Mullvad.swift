@@ -86,6 +86,9 @@ nonisolated struct Mullvad: Provider {
         enum CodingKeys: String, CodingKey { case id, pubkey, name, ipv4Address = "ipv4_address" }
     }
 
+    /// A registration reply read for its id alone: the address beside it may be one this Mac can't use.
+    private struct IdReply: Decodable { var id: String = "" }
+
     struct Loc: Decodable, Hashable {
         let country: String
         let city: String
@@ -130,14 +133,24 @@ nonisolated struct Mullvad: Provider {
         guard n.wholeMatch(of: /[0-9]{16}/) != nil else { throw Fail("A Mullvad account number has 16 digits") }
         let token = try await accessToken(n, fresh: true).token
         let keys = WgKeys.generate()
+        var reply: (Int, Data)?
         do {
-            let reply = try await post("\(Self.api)/accounts/v1/devices", #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, bearer(token))
-            return try Self.device(reply, n, keys.privateKey)
+            let r = try await post("\(Self.api)/accounts/v1/devices", #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, bearer(token))
+            reply = r
+            return try Self.device(r, n, keys.privateKey)
         } catch let e as AuthError {
             throw e
         } catch {
             // Lost in transit, too large, or not as expected: Mullvad may have registered the device all the same.
-            guard let blob = await adopted(token, n, keys) else { throw error }
+            guard let blob = await adopted(token, n, keys) else {
+                // A reply that arrived with a 201 says Mullvad made this device, even when its body can't be read and the
+                // device list can't hand it back: the slot may be taken, so say so and point at the device page. A body
+                // that named the device still lets this Mac give the slot back rather than strand it (09cdf0d).
+                guard let r = reply, r.0 == 201 else { throw error }
+                if let id = Self.made(r), await release(id, token) { throw error }
+                throw AuthError("Mullvad took this device but its reply couldn't be used. Check its devices on mullvad.net, then try again",
+                                url: deviceURL)
+            }
             return blob
         }
     }
@@ -167,6 +180,8 @@ nonisolated struct Mullvad: Provider {
     /// Not private: tests replace the network calls.
     var post: @Sendable (_ url: String, _ body: String, _ headers: [String: String]) async throws -> (Int, Data) = { try await postJSONRaw($0, $1, headers: $2) }
     var get: @Sendable (_ url: String, _ headers: [String: String], _ credentials: Bool) async throws -> Data = { try await Http.get($0, headers: $1, credentials: $2) }
+    /// The DELETE that gives a device slot back. Not private, for the same reason.
+    var remove: @Sendable (_ url: String, _ headers: [String: String]) async throws -> Data = { try await Http.delete($0, headers: $1, credentials: true) }
 
     /// Access tokens last a while: one is kept per account until shortly before it expires, so a visit to the provider
     /// page doesn't ask for a new one on every line. `fresh` asks for a new one regardless (sign-in, revocation check).
@@ -212,6 +227,21 @@ nonisolated struct Mullvad: Provider {
         // Registered, but with an address that can't be used: give the slot back rather than strand it.
         _ = try? await Http.delete("\(Self.api)/accounts/v1/devices/\(Http.enc(d.id))", headers: bearer(token), credentials: true)
         return nil
+    }
+
+    /// The device a registration reply named: a 201 whose reply can't be used still says what it made.
+    static func made(_ reply: (Int, Data)) -> String? {
+        guard reply.0 == 201, let id = try? JSON.decode(IdReply.self, reply.1, "Mullvad").id, !id.isEmpty else { return nil }
+        return id
+    }
+
+    /// Gives back the slot a device this sign-in made takes: true once Mullvad freed it or it was gone already (a 404,
+    /// the rule sign-out's release uses too). Never a device `adopted` matched by public key: that one is in use.
+    private func release(_ id: String, _ token: String) async -> Bool {
+        do {
+            _ = try await remove("\(Self.api)/accounts/v1/devices/\(Http.enc(id))", bearer(token))
+            return true
+        } catch { return Self.released(despite: error) }
     }
 
     private static func ours(_ list: Data, _ keys: WgKeys.Keys) throws -> DeviceReply? {
@@ -283,19 +313,25 @@ nonisolated struct Mullvad: Provider {
         do {
             let a = try Self.account(account)
             // A new token each time: a kept one that had gone bad must not hide a removed device.
-            let token = try await accessToken(a.account, fresh: true).token
+            let reply = try await post("\(Self.api)/auth/v1/token", #"{"account_number":"\#(a.account)"}"#, [:])
+            // The account Mullvad no longer has took its device with it. Neither says anything about the device: a 401
+            // among them is the request not being authorised (a proxy, a captive portal, a body stripped on the way),
+            // not this Mac being removed, so it answers false and the session goes on (Android a2bd373/7f9d6ec).
+            if Self.accountGone(reply) { return true }
+            guard let t = try? Self.session(reply) else { return false }
+            // Kept for the provider page, as `accessToken(fresh: true)` did: one token request per check.
+            if let expires = t.expires { Self.tokens.keep(t.token, until: expires, a.account) }
             // Without `credentials` a 401 here stays a plain status (a filter or hiccup, the device is still there);
-            // only the token call's own refusal or a 404 for the device means it is gone.
-            _ = try await get("\(Self.api)/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(token), false)
+            // only a 404 for the device means it is gone.
+            _ = try await get("\(Self.api)/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(t.token), false)
             return false
         } catch is CancellationError { throw CancellationError() }
         catch { return Self.revoked(despite: error) }
     }
 
-    static func revoked(despite error: Error) -> Bool {
-        if error is AuthError { return true }
-        return (error as? Http.Status)?.code == 404
-    }
+    /// Gone only when Mullvad says so: a 404 for the device. A 401 to one of these requests, from either call, is a
+    /// request that wasn't authorised, not a device that was removed.
+    static func revoked(despite error: Error) -> Bool { (error as? Http.Status)?.code == 404 }
 
     static func expiry(_ data: Data, now: Date = Date()) throws -> String? {
         struct Reply: Decodable { var expiry: String? }

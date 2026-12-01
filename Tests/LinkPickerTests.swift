@@ -96,6 +96,77 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(reconnected.links["1"]?.server, a)
     }
 
+    /// A pinned server left out of one readable list is looked up once more before the route is called gone: a single
+    /// answer from a cache that was caught mid-update is not proof (Android 09cdf0d; L02-1, L04-2, L05-1).
+    func testAPinMissingFromOneListReadIsLookedUpOnceMore() async throws {
+        /// How often a provider was asked, from inside a value type.
+        final class Reads: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func bump() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return n }
+        }
+        /// A list whose first answer leaves the pinned server out.
+        struct Blinking: Provider {
+            let id = "fake", name = "Fake"
+            let fields: [Field] = []
+            let help = ""
+            let reads: Reads
+            let server: Server
+            func signIn(_ input: [String: String]) async throws -> String { "acc" }
+            func countries(_ account: String) async throws -> [Country] { [] }
+            func connect(_ loc: Location, _ account: String) async throws -> Link {
+                if reads.bump() == 1 { throw Catalog.Gone(provider: name, server: loc.pinned?.name ?? "a") }
+                let sv = loc.pinned ?? server
+                return .wg(sv, WgPeer(name: sv.name, privateKey: "priv", address: ["10.5.0.2/32"], publicKey: sv.publicKey,
+                                      endpoint: "\(sv.ip):51820", allowedIps: ["0.0.0.0/0"]))
+            }
+            func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] { [server] }
+            func trusts(_ link: Link, _ account: String) -> Bool { true }
+            func suits(_ server: Server, opts: [String: String]) -> Bool { true }
+        }
+        let reads = Reads()
+        let r = route("1", pinned: a)
+        let result = try await LinkPicker.pick(setup(r), keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["fake": "acc"], last: [:]) { _ in Blinking(reads: reads, server: a) }
+        XCTAssertTrue(result.blocked.isEmpty, "\(result.blocked)")
+        XCTAssertEqual(result.links["1"]?.server, a)
+        XCTAssertEqual(reads.count, 2, "one look-up, one retry")
+    }
+
+    /// The retry is one, never a loop: two readable lists without the pin still block it, after exactly two reads.
+    func testAPinMissingFromTwoReadsIsGoneAfterTwo() async throws {
+        final class Reads: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func bump() -> Int { lock.lock(); defer { lock.unlock() }; n += 1; return n }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return n }
+        }
+        struct Endless: Provider {
+            let id = "fake", name = "Fake"
+            let fields: [Field] = []
+            let help = ""
+            let reads: Reads
+            let server: Server
+            func signIn(_ input: [String: String]) async throws -> String { "acc" }
+            func countries(_ account: String) async throws -> [Country] { [] }
+            func connect(_ loc: Location, _ account: String) async throws -> Link {
+                _ = reads.bump()
+                throw Catalog.Gone(provider: name, server: loc.pinned?.name ?? server.name)
+            }
+            func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] { [server] }
+            func trusts(_ link: Link, _ account: String) -> Bool { true }
+            func suits(_ server: Server, opts: [String: String]) -> Bool { true }
+        }
+        let reads = Reads()
+        let r = route("1", pinned: a)
+        let result = try await LinkPicker.pick(setup(r), keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["fake": "acc"], last: [:]) { _ in Endless(reads: reads, server: a) }
+        XCTAssertEqual(result.blocked, ["1": .noLongerOffered(a.name)])
+        XCTAssertTrue(result.links.isEmpty)
+        XCTAssertEqual(reads.count, 2, "a second readable list without the pin is what confirms it is gone")
+    }
+
     func testRemovedPinsUseProviderAndHostname() async throws {
         let r = route("1", pinned: a)
         var sameHost = a; sameHost.ip = "10.0.0.88"; sameHost.publicKey = "new-key"

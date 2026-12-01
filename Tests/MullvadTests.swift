@@ -170,7 +170,9 @@ final class MullvadTests: XCTestCase {
         XCTAssertTrue(Mullvad.revoked(despite: Http.Status(code: 404)))
         XCTAssertFalse(Mullvad.revoked(despite: Http.Status(code: 401)))
         XCTAssertFalse(Mullvad.revoked(despite: Http.Status(code: 403)))
-        XCTAssertTrue(Mullvad.revoked(despite: AuthError()))
+        // An AuthError is a request that wasn't authorised, not proof a device was removed (`revoked` inspects the
+        // token call itself for that reason: see `testA401FromTheTokenCallIsNotARevocation`).
+        XCTAssertFalse(Mullvad.revoked(despite: AuthError()))
         XCTAssertFalse(Mullvad.revoked(despite: Http.Status(code: 500)))
         XCTAssertFalse(Mullvad.revoked(despite: URLError(.timedOut)))
         // A 404 from the token endpoint is not the device's.
@@ -231,6 +233,21 @@ final class MullvadTests: XCTestCase {
         // The token call's own refusal is a real one.
         let gone = try await provider(token: (400, D(#"{"code":"INVALID_ACCOUNT"}"#)), device: 200).revoked(account)
         XCTAssertTrue(gone)
+    }
+
+    /// The token call's own failure says nothing about this Mac: a 401 above all (a proxy, a captive portal or a body
+    /// stripped on the way), and a 404 that is the token endpoint's, not the device's (Android a2bd373/7f9d6ec).
+    /// Signing out on one of those would end a healthy VPN mid-session with "Sign in again".
+    func testA401FromTheTokenCallIsNotARevocation() async throws {
+        let account = JSON.encode(Mullvad.Account(account: "1000200030004000", privateKey: "k", ipv4Address: "10.0.0.2/32", deviceId: "dev-1"))
+        for token in [(401, Data()), (404, Data()), (429, Data()), (500, D("not json"))] {
+            var p = Mullvad()
+            p.post = { _, _, _ in token }
+            // The device is there: only a token answer is under test here.
+            p.get = { _, _, credentials in try Http.check(200, credentials: credentials); return Data("{}".utf8) }
+            let revoked = try await p.revoked(account)
+            XCTAssertFalse(revoked, "HTTP \(token.0) from the token call is not a removal")
+        }
     }
 
     func testSignOutOfAnAccountMullvadNoLongerKnowsIsReleased() async throws {
@@ -297,6 +314,98 @@ final class MullvadTests: XCTestCase {
         XCTAssertEqual(try Mullvad.account(blob), Mullvad.Account(account: "1234567890123456", privateKey: "priv", ipv4Address: "10.68.0.2/32", deviceId: "d-2", deviceName: "b"))
         XCTAssertNil(try Mullvad.adopt(D("[]"), "1234567890123456", keys))
         XCTAssertNil(try Mullvad.adopt(devices, "1234567890123456", WgKeys.Keys(privateKey: "p", publicKey: "unknown")))
+    }
+
+    /// A registration POST that never answered keeps its own reason: nothing proves a slot was taken, so the sign-in
+    /// must not claim one was, and must not read as a refusal (which blocks every Mullvad route until a new sign-in).
+    func testASignInThatNeverGotAReplyStillSaysWhyItFailed() async throws {
+        var p = Mullvad()
+        p.post = { url, _, _ in
+            guard url.hasSuffix("/auth/v1/token") else { throw URLError(.cannotFindHost) }
+            return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+        }
+        p.get = { _, _, _ in throw URLError(.cannotFindHost) }
+        do { _ = try await p.signIn(["account": "2222333344445555"]); XCTFail("signed in without a reply") }
+        catch {
+            XCTAssertTrue(error is URLError, "\(error)")
+            XCTAssertFalse(error is AuthError)
+        }
+    }
+
+    /// A 201 whose reply can't be used still names the device it made: its slot is given back rather than stranded, and
+    /// a 404 on the delete counts as free, the rule sign-out's release uses (Android 09cdf0d, L04-3).
+    func testAnUnusableRegistrationReplyReleasesTheSlotItMade() async throws {
+        /// The devices a provider deleted, from inside the test.
+        final class Deleted: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urls: [String] = []
+            func add(_ url: String) { lock.lock(); urls.append(url); lock.unlock() }
+            var list: [String] { lock.lock(); defer { lock.unlock() }; return urls }
+        }
+        // Once with a delete that works, once with the device already gone.
+        for freed in [true, false] {
+            var p = Mullvad()
+            p.post = { url, _, _ in
+                guard url.hasSuffix("/auth/v1/token") else {
+                    return (201, Data(#"{"id":"d-9","pubkey":"k","ipv4_address":"nonsense"}"#.utf8))
+                }
+                return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+            }
+            // The device list can't hand the registration back.
+            p.get = { _, _, _ in throw URLError(.cannotFindHost) }
+            let deleted = Deleted()
+            p.remove = { url, _ in
+                deleted.add(url)
+                if freed { return Data() }
+                throw Http.Status(code: 404)
+            }
+            var failure: Error?
+            do { _ = try await p.signIn(["account": "3000400050006000"]) } catch { failure = error }
+            // The slot is free, so the reason the reply couldn't be used stands as it was.
+            XCTAssertEqual(failure?.localizedDescription, "Unexpected reply from Mullvad", "freed: \(freed)")
+            XCTAssertEqual(deleted.list.map { $0.hasSuffix("/accounts/v1/devices/d-9") }, [true], "freed: \(freed)")
+        }
+    }
+
+    /// The device can't be freed either: the sign-in says the slot may still be taken and where to remove it, and never
+    /// quotes the reply.
+    func testAFailedReleaseSaysTheSlotMayBeTaken() async throws {
+        var p = Mullvad()
+        p.post = { url, _, _ in
+            guard url.hasSuffix("/auth/v1/token") else {
+                return (201, Data(#"{"id":"d-9","pubkey":"k","ipv4_address":"nonsense"}"#.utf8))
+            }
+            return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+        }
+        p.get = { _, _, _ in throw URLError(.cannotFindHost) }
+        p.remove = { _, _ in throw URLError(.cannotConnectToHost) }
+        var failure: Error?
+        do { _ = try await p.signIn(["account": "4000500060007000"]) } catch { failure = error }
+        let auth = try XCTUnwrap(failure as? AuthError, "\(String(describing: failure))")
+        XCTAssertEqual(auth.url, "https://mullvad.net/account/devices")
+        XCTAssertTrue(auth.localizedDescription.contains("couldn't be used"), auth.localizedDescription)
+        XCTAssertFalse(auth.localizedDescription.contains("nonsense"), "the reply must not be quoted")
+    }
+
+    /// A 201 whose reply names no device this Mac can read (a reply cut short, or one without an id), with the device
+    /// list unreadable too: Mullvad made a device that can't be named, so the sign-in says the slot may be taken and
+    /// where to remove it, rather than quoting the reply (B09 review 1). Nothing was named, so no DELETE is sent.
+    func testAReplyWithNoUsableIdStillSaysTheSlotMayBeTaken() async throws {
+        var p = Mullvad()
+        p.post = { url, _, _ in
+            guard url.hasSuffix("/auth/v1/token") else { return (201, D(#"{"pubkey":"k","ipv4_address":"nonsense"}"#)) }
+            return (200, D(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#))
+        }
+        p.get = { _, _, _ in throw URLError(.cannotFindHost) }
+        p.remove = { url, _ in
+            XCTFail("nothing was named to delete: \(url)")
+            return Data()
+        }
+        var failure: Error?
+        do { _ = try await p.signIn(["account": "5000600070008000"]) } catch { failure = error }
+        let auth = try XCTUnwrap(failure as? AuthError, "\(String(describing: failure))")
+        XCTAssertEqual(auth.url, "https://mullvad.net/account/devices")
+        XCTAssertTrue(auth.localizedDescription.contains("couldn't be used"), auth.localizedDescription)
     }
 
     func testParseFailuresDoNotQuoteTheReply() {
