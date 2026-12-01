@@ -64,7 +64,9 @@ nonisolated enum Http {
         r.httpMethod = method
         r.httpBody = body
         headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
-        let (bytes, response) = try await session.bytes(for: r, delegate: pin)
+        var delegate: URLSessionTaskDelegate? = naming(headers, u)
+        if let pin { delegate = pin }
+        let (bytes, response) = try await session.bytes(for: r, delegate: delegate)
         try check((response as? HTTPURLResponse)?.statusCode ?? 0, credentials: credentials)
         // Stop at the cap while reading, so a hostile or broken server can't fill memory.
         var data = Data(capacity: Int(min(max(0, response.expectedContentLength), Int64(maxBody))))
@@ -78,6 +80,39 @@ nonisolated enum Http {
     class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
         func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
                         newRequest request: URLRequest) async -> URLRequest? { nil }
+    }
+
+    /// The delegate that checks a request against the host it *names*, when that isn't the host it dials: a server
+    /// reached by its address, with the name in `Host` (Mullvad's API fallback). Nil when it dials the name itself.
+    static func naming(_ headers: [String: String], _ u: URL) -> URLSessionTaskDelegate? {
+        guard let host = headers["Host"], host != u.host else { return nil }
+        return Name(host: host)
+    }
+
+    /// Trusts the system's roots — it adds no anchor and removes none — and checks the certificate against `host`
+    /// rather than against the address in the URL. The check is never switched off: a chain the system doesn't root, or
+    /// one that doesn't name `host`, is refused.
+    final class Name: NoRedirect, @unchecked Sendable {
+        let host: String
+        init(host: String) { self.host = host }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didReceive challenge: URLAuthenticationChallenge) async
+            -> (URLSession.AuthChallengeDisposition, URLCredential?) {
+            let space = challenge.protectionSpace
+            guard !space.isProxy(), space.authenticationMethod == NSURLAuthenticationMethodServerTrust else {
+                return (.performDefaultHandling, nil)
+            }
+            guard let trust = space.serverTrust, Self.accepts(trust, host) else {
+                return (.cancelAuthenticationChallenge, nil)
+            }
+            return (.useCredential, URLCredential(trust: trust))
+        }
+
+        /// Whether `trust` reaches a root the system shipped and names [host]: the decision, without a connection.
+        static func accepts(_ trust: SecTrust, _ host: String) -> Bool {
+            SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString))
+            return SecTrustEvaluateWithError(trust, nil)
+        }
     }
 
     /// Trusts only `ca` (a provider's own root) and checks the certificate against `host` rather than the URL, for

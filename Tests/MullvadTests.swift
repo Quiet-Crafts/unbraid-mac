@@ -1,4 +1,5 @@
 import CryptoKit
+import Security
 import XCTest
 
 private struct SeededRNG: RandomNumberGenerator {
@@ -21,6 +22,16 @@ private func wg(_ l: Link) -> (server: Server, peer: WgPeer) {
 }
 
 final class MullvadTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        Mullvad.transport.forget()
+    }
+
+    override func tearDown() {
+        Mullvad.transport.forget()
+        super.tearDown()
+    }
+
     private let list = try! Mullvad.parse(Fixture.data("mullvad_relays.json"))
     private let acct = Mullvad.Account(account: "1234567890123456", privateKey: "cHJpdmF0ZS1wcml2YXRlLXByaXZhdGUtcHJpdmF0ZTE=", ipv4Address: "10.66.12.34/32", deviceId: "dev-1")
 
@@ -330,6 +341,218 @@ final class MullvadTests: XCTestCase {
             XCTAssertTrue(error is URLError, "\(error)")
             XCTAssertFalse(error is AuthError)
         }
+    }
+
+    /// The API's name doesn't answer on this network: the same request is made at the fallback address, with the name in
+    /// `Host` (Mullvad's edge routes on it) and its certificate checked against that name (Android 485d131, H5).
+    func testTheApiIsRetriedAtTheFallbackAddressWhenItsNameDoesNotResolve() async throws {
+        /// Every URL asked, and the headers it carried, from inside the test.
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var seen: [(url: String, headers: [String: String])] = []
+            func add(_ url: String, _ headers: [String: String]) { lock.lock(); seen.append((url, headers)); lock.unlock() }
+            var list: [(url: String, headers: [String: String])] { lock.lock(); defer { lock.unlock() }; return seen }
+        }
+        let account = JSON.encode(Mullvad.Account(account: "7777888899990000", privateKey: "k", ipv4Address: "10.0.0.2/32", deviceId: "dev-1"))
+        let asked = Asked()
+        var p = Mullvad()
+        // The name never resolves; the address answers as the API does.
+        p.post = { url, _, headers in
+            asked.add(url, headers)
+            guard !url.hasPrefix("https://api.mullvad.net/") else { throw URLError(.cannotFindHost) }
+            return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+        }
+        p.get = { url, headers, _ in
+            asked.add(url, headers)
+            guard !url.hasPrefix("https://api.mullvad.net/") else { throw URLError(.cannotFindHost) }
+            return Data(#"{"expiry":"2099-01-01T00:00:00Z"}"#.utf8)
+        }
+        // The provider page: a token request and an account request, neither of which the name can answer.
+        let paid = try await p.plan(account)
+        XCTAssertTrue(paid?.hasPrefix("Paid until") ?? false, "\(paid ?? "nil")")
+        let atAddress = asked.list.filter { $0.url.hasPrefix("https://45.83.223.196/") }
+        XCTAssertEqual(atAddress.count, 2, "\(asked.list.map(\.url))")
+        // What the certificate is checked against, and the token that authorises the request, both survive the rewrite.
+        XCTAssertEqual(atAddress.map { $0.headers["Host"] }, ["api.mullvad.net", "api.mullvad.net"])
+        XCTAssertEqual(atAddress.map(\.url), ["https://45.83.223.196/auth/v1/token", "https://45.83.223.196/accounts/v1/accounts/me"])
+        XCTAssertEqual(atAddress.last?.headers["Authorization"], "Bearer t")
+    }
+
+    /// A second operation on the same network doesn't pay again for the name that doesn't answer: the transport that
+    /// worked is tried first while it is fresh (L04-4, Android e863406).
+    func testASecondCallDoesNotPayForTheFallingNameAgain() async throws {
+        /// How often the name was asked, from inside the test.
+        final class Tries: @unchecked Sendable {
+            private let lock = NSLock()
+            private var n = 0
+            func byName() { lock.lock(); n += 1; lock.unlock() }
+            var count: Int { lock.lock(); defer { lock.unlock() }; return n }
+        }
+        let account = JSON.encode(Mullvad.Account(account: "1212343456567878", privateKey: "k", ipv4Address: "10.0.0.2/32", deviceId: "dev-1"))
+        let tries = Tries()
+        var p = Mullvad()
+        // The name never resolves; the address answers.
+        p.post = { url, _, _ in
+            guard !url.hasPrefix("https://api.mullvad.net/") else { tries.byName(); throw URLError(.cannotFindHost) }
+            return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+        }
+        p.get = { url, _, _ in
+            guard !url.hasPrefix("https://api.mullvad.net/") else { tries.byName(); throw URLError(.cannotFindHost) }
+            return Data("[]".utf8)
+        }
+        _ = try await p.revoked(account)
+        XCTAssertEqual(tries.count, 1)
+        _ = try await p.revoked(account)
+        XCTAssertEqual(tries.count, 1, "the second call paid for the falling name again")
+    }
+
+    /// Mullvad answering "no" is not a network that blocks it: a status never moves the request to the address
+    /// (Android's `aRealApiErrorDoesNotSwitchAddresses`), and the message stays the one it was.
+    func testAnHttpErrorDoesNotSwitchAddresses() async throws {
+        /// Every URL asked, from inside the test.
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urls: [String] = []
+            func add(_ url: String) { lock.lock(); urls.append(url); lock.unlock() }
+            var list: [String] { lock.lock(); defer { lock.unlock() }; return urls }
+        }
+        let account = JSON.encode(Mullvad.Account(account: "3434565678789001", privateKey: "k", ipv4Address: "10.0.0.2/32", deviceId: "dev-1"))
+        let asked = Asked()
+        var p = Mullvad()
+        p.post = { url, _, _ in asked.add(url); return (500, Data()) }
+        p.get = { url, _, _ in asked.add(url); return Data() }
+        var failure: Error?
+        do { _ = try await p.plan(account) } catch { failure = error }
+        XCTAssertEqual(failure?.localizedDescription, "Mullvad answered with an error (HTTP 500). Try again later.")
+        XCTAssertEqual(asked.list, ["https://api.mullvad.net/auth/v1/token"])
+    }
+
+    func testHttpResponsesKeepTheTransportHint() async {
+        defer { Mullvad.transport.forget() }
+        for (status, credentials) in [(401, true), (401, false), (500, false)] {
+            Mullvad.transport.keep()
+            var asked: [String] = []
+            do {
+                try await Mullvad.retried("/accounts/v1/devices", [:]) { url, _ in
+                    asked.append(url)
+                    try Http.check(status, credentials: credentials)
+                }
+                XCTFail("Expected HTTP \(status) to throw")
+            } catch {
+                if credentials { XCTAssertTrue(error is AuthError) }
+                else { XCTAssertEqual((error as? Http.Status)?.code, status) }
+            }
+            XCTAssertEqual(asked, ["https://45.83.223.196/accounts/v1/devices"])
+            XCTAssertTrue(Mullvad.transport.fresh(), "HTTP \(status)")
+        }
+    }
+
+    func testProxiedHostnameNeverUsesTheFallbackAddress() async {
+        for (warmHint, proxyInitiallyActive) in [(false, true), (true, true), (false, false)] {
+            if warmHint { Mullvad.transport.keep() } else { Mullvad.transport.forget() }
+            var asked: [String] = []
+            do {
+                try await Mullvad.retried("/auth/v1/token", [:], usesProxy: { url in
+                    XCTAssertEqual(url.host, "api.mullvad.net")
+                    return proxyInitiallyActive || !asked.isEmpty
+                }) { url, _ in
+                    asked.append(url)
+                    throw URLError(.cannotConnectToHost)
+                }
+                XCTFail("Expected the hostname's transport error")
+            } catch {
+                XCTAssertEqual((error as? URLError)?.code, .cannotConnectToHost)
+            }
+            XCTAssertEqual(asked, ["https://api.mullvad.net/auth/v1/token"])
+        }
+    }
+
+    func testRelayListTimeoutCanUseTheFallbackAddress() async throws {
+        var asked: [String] = []
+        let body = try await Mullvad.retried("/public/relays/wireguard/v2", [:], retryTimeout: true, usesProxy: { _ in false }) { url, headers in
+            asked.append(url)
+            guard headers["Host"] != nil else { throw URLError(.timedOut) }
+            return Data("relays".utf8)
+        }
+        XCTAssertEqual(body, Data("relays".utf8))
+        XCTAssertEqual(asked, ["https://api.mullvad.net/public/relays/wireguard/v2", "https://45.83.223.196/public/relays/wireguard/v2"])
+    }
+
+    func testProxyAuthenticationUsesDefaultHandling() async throws {
+        final class Sender: NSObject, URLAuthenticationChallengeSender {
+            func use(_ credential: URLCredential, for challenge: URLAuthenticationChallenge) {}
+            func continueWithoutCredential(for challenge: URLAuthenticationChallenge) {}
+            func cancel(_ challenge: URLAuthenticationChallenge) {}
+        }
+        let session = Http.session
+        let task = session.dataTask(with: try XCTUnwrap(URL(string: "https://example.test/")))
+        defer { task.cancel() }
+        let space = URLProtectionSpace(proxyHost: "proxy.example.test", port: 8080, type: NSURLProtectionSpaceHTTPSProxy,
+                                       realm: nil, authenticationMethod: NSURLAuthenticationMethodHTTPBasic)
+        let challenge = URLAuthenticationChallenge(protectionSpace: space, proposedCredential: nil, previousFailureCount: 0,
+                                                   failureResponse: nil, error: nil, sender: Sender())
+        let (disposition, credential) = await Http.Name(host: "api.mullvad.net").urlSession(session, task: task, didReceive: challenge)
+        XCTAssertEqual(disposition, .performDefaultHandling)
+        XCTAssertNil(credential)
+    }
+
+    /// With neither the name nor the address reachable the sign-in keeps the network's own reason: it must not read as
+    /// a refusal, which would block every Mullvad route until a new sign-in.
+    func testBothAddressesFailingKeepsTheSignInError() async throws {
+        var p = Mullvad()
+        p.post = { _, _, _ in throw URLError(.cannotFindHost) }
+        p.get = { _, _, _ in throw URLError(.cannotFindHost) }
+        do {
+            _ = try await p.signIn(["account": "2323454567678989"])
+            XCTFail("signed in with no network at all")
+        } catch {
+            XCTAssertTrue(error is URLError, "\(error)")
+            XCTAssertFalse(error is AuthError)
+        }
+    }
+
+    /// A timeout is not "never reached": the request may have registered the device, and a second registration would
+    /// cost the user a slot. Only the name is asked.
+    func testATimeoutNeverMovesTheRegistrationToTheSecondAddress() async throws {
+        /// Every URL asked, from inside the test.
+        final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var urls: [String] = []
+            func add(_ url: String) { lock.lock(); urls.append(url); lock.unlock() }
+            var list: [String] { lock.lock(); defer { lock.unlock() }; return urls }
+        }
+        let asked = Asked()
+        var p = Mullvad()
+        p.post = { url, _, _ in
+            asked.add(url)
+            guard url.hasSuffix("/auth/v1/token") else { throw URLError(.timedOut) }
+            return (200, Data(#"{"access_token":"t","expiry":"2099-01-01T00:00:00Z"}"#.utf8))
+        }
+        p.get = { _, _, _ in throw URLError(.timedOut) }
+        p.remove = { _, _ in throw URLError(.timedOut) }
+        _ = try? await p.signIn(["account": "9090909090909090"])
+        // The token and the registration are the only posts; the registration is asked once, by name.
+        XCTAssertEqual(asked.list.filter { $0.hasSuffix("/accounts/v1/devices") }, ["https://api.mullvad.net/accounts/v1/devices"])
+    }
+
+    /// Once the same chain is trusted, only the DNS name in its leaf certificate should pass.
+    func testTheFallbackTrustsTheSystemRootsAndNoOthers() throws {
+        let leaf = try XCTUnwrap(SecCertificateCreateWithData(nil, Fixture.data("mullvad-test-leaf.der") as CFData))
+        let root = try XCTUnwrap(SecCertificateCreateWithData(nil, Fixture.data("mullvad-test-root.der") as CFData))
+        var trust: SecTrust?
+        let policy = SecPolicyCreateSSL(true, "api.mullvad.net" as CFString)
+        XCTAssertEqual(SecTrustCreateWithCertificates([leaf, root] as CFArray, policy, &trust), errSecSuccess)
+        let made = try XCTUnwrap(trust)
+        let fixtureDate = Date(timeIntervalSince1970: 1_796_688_000) // 2026-12-08, within the fixture's validity.
+        XCTAssertEqual(SecTrustSetVerifyDate(made, fixtureDate as CFDate), errSecSuccess)
+        XCTAssertFalse(Http.Name.accepts(made, "api.mullvad.net"))
+        XCTAssertEqual(SecTrustSetAnchorCertificates(made, [root] as CFArray), errSecSuccess)
+        XCTAssertEqual(SecTrustSetAnchorCertificatesOnly(made, true), errSecSuccess)
+        XCTAssertTrue(Http.Name.accepts(made, "api.mullvad.net"))
+        XCTAssertFalse(Http.Name.accepts(made, "other.example.test"))
+        XCTAssertNil(Http.naming(["Host": "api.mullvad.net"], try XCTUnwrap(URL(string: "https://api.mullvad.net/x"))),
+                     "a request that dials the name needs no second check")
+        XCTAssertNotNil(Http.naming(["Host": "api.mullvad.net"], try XCTUnwrap(URL(string: "https://45.83.223.196/x"))))
     }
 
     /// A 201 whose reply can't be used still names the device it made: its slot is given back rather than stranded, and

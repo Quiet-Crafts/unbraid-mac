@@ -1,3 +1,4 @@
+import CFNetwork
 import CryptoKit
 import Foundation
 
@@ -41,7 +42,8 @@ nonisolated let rawSession: URLSession = {
     r.setValue("application/json", forHTTPHeaderField: "Content-Type")
     headers.forEach { r.setValue($1, forHTTPHeaderField: $0) }
     r.httpBody = Data(body.utf8)
-    let (bytes, response) = try await rawSession.bytes(for: r)
+    // As `Http.once` does: a request that names a host other than the one it dials is checked against that name.
+    let (bytes, response) = try await rawSession.bytes(for: r, delegate: Http.naming(headers, u))
     // Stop at 1 MiB while reading, as Http does, rather than reading everything and cutting it afterwards.
     var data = Data()
     for try await b in bytes {
@@ -120,6 +122,12 @@ nonisolated struct Mullvad: Provider {
     }
 
     private static let api = "https://api.mullvad.net"
+    /// The name the API's certificate is issued for, and the name a request is addressed to at the fallback address.
+    private static let apiName = "api.mullvad.net"
+    /// Mullvad's production API address for when that name doesn't answer (`mullvad-api-constants`, as Android 485d131).
+    /// Its edge serves `api.mullvad.net`'s certificate to it, checked against the name, and answers 421 to a request
+    /// that names anything else.
+    private static let apiAddress = "45.83.223.196"
     private static let dns = "10.64.0.1"
     private static let port = 51820
 
@@ -135,7 +143,9 @@ nonisolated struct Mullvad: Provider {
         let keys = WgKeys.generate()
         var reply: (Int, Data)?
         do {
-            let r = try await post("\(Self.api)/accounts/v1/devices", #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, bearer(token))
+            let r = try await Self.retried("/accounts/v1/devices", bearer(token)) { url, h in
+                try await post(url, #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, h)
+            }
             reply = r
             return try Self.device(r, n, keys.privateKey)
         } catch let e as AuthError {
@@ -159,10 +169,14 @@ nonisolated struct Mullvad: Provider {
         do {
             let a = try Self.account(account)
             defer { Self.tokens.forget(a.account) }
-            let reply = try await post("\(Self.api)/auth/v1/token", #"{"account_number":"\#(a.account)"}"#, [:])
+            let reply = try await Self.retried("/auth/v1/token", [:]) { url, h in
+                try await post(url, #"{"account_number":"\#(a.account)"}"#, h)
+            }
             // An account Mullvad no longer knows has no device slot left to free.
             if Self.accountGone(reply) { return true }
-            _ = try await Http.delete("\(Self.api)/accounts/v1/devices/\(Http.enc(a.deviceId))", headers: bearer(try Self.token(reply)), credentials: true)
+            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(try Self.token(reply))) { url, h in
+                try await Http.delete(url, headers: h, credentials: true)
+            }
             return true
         } catch { return Self.released(despite: error) }
     }
@@ -177,6 +191,78 @@ nonisolated struct Mullvad: Provider {
 
     private func bearer(_ token: String) -> [String: String] { ["Authorization": "Bearer \(token)"] }
 
+    /// Where one API request goes: the name, or the fallback address with the name still in `Host`, so the certificate
+    /// is checked against it and Mullvad's edge routes it as it does for the name.
+    static func place(_ path: String, byAddress: Bool, _ headers: [String: String]) -> (url: String, headers: [String: String]) {
+        guard byAddress else { return ("\(api)\(path)", headers) }
+        return ("https://\(apiAddress)\(path)", headers.merging(["Host": apiName]) { current, _ in current })
+    }
+
+    /// A request that never reached Mullvad at all: the name didn't resolve, nothing answered, or TLS refused. Never an
+    /// HTTP status or timeout. Only callers that can safely replay a request opt into retrying a timeout.
+    static func unreached(_ error: Error) -> Bool {
+        guard let e = error as? URLError else { return false }
+        switch e.code {
+        case .cannotFindHost, .dnsLookupFailed, .cannotConnectToHost, .secureConnectionFailed, .serverCertificateUntrusted,
+             .serverCertificateHasBadDate, .serverCertificateNotYetValid, .serverCertificateHasUnknownRoot: return true
+        default: return false
+        }
+    }
+
+    private static func systemUsesProxy(_ url: URL) -> Bool {
+        guard let system = CFNetworkCopySystemProxySettings()?.takeRetainedValue() else { return true }
+        let sessionSettings = [Http.session, rawSession].compactMap { $0.configuration.connectionProxyDictionary }
+        return ([system] + sessionSettings.map { $0 as CFDictionary }).contains { settings in
+            // PAC and auto-discovery can pick a proxy. Only an explicit direct result permits an address fallback.
+            if ((settings as NSDictionary)[kCFNetworkProxiesProxyAutoDiscoveryEnable] as? NSNumber)?.boolValue == true { return true }
+            let proxies = CFNetworkCopyProxiesForURL(url as CFURL, settings).takeRetainedValue() as? [[String: Any]]
+            guard let proxies, !proxies.isEmpty else { return true }
+            return proxies.contains { ($0[kCFProxyTypeKey as String] as? String) != kCFProxyTypeNone as String }
+        }
+    }
+
+    /// Uses the fallback address only if the hostname can be reached directly under the current proxy settings.
+    /// The transport that last worked is tried first while it is fresh, so a blocked network pays the failing attempt
+    /// once rather than on every request (L04-4).
+    static func retried<T>(_ path: String, _ headers: [String: String],
+                           retryTimeout: Bool = false, usesProxy: (URL) -> Bool = systemUsesProxy,
+                           _ call: (String, [String: String]) async throws -> T) async throws -> T {
+        let named = place(path, byAddress: false, headers)
+        guard let url = URL(string: named.url), !usesProxy(url) else {
+            return try await call(named.url, named.headers)
+        }
+        let addressFirst = transport.fresh()
+        let first = addressFirst ? place(path, byAddress: true, headers) : named
+        do { return try await call(first.url, first.headers) } catch {
+            let code = (error as? URLError)?.code
+            if addressFirst, let code, code != .cancelled { transport.forget() }
+            guard unreached(error) || (retryTimeout && code == .timedOut) else { throw error }
+            guard addressFirst || !usesProxy(url) else { throw error }
+            let second = addressFirst ? named : place(path, byAddress: true, headers)
+            let value = try await call(second.url, second.headers)
+            // The address answered where the name didn't: lead with it while it stays fresh. Never extended by a request
+            // that began at the address, so a network that recovers gets its name back within five minutes.
+            if !addressFirst { transport.keep() }
+            return value
+        }
+    }
+
+    /// Which transport last worked here, so a network that blocks the name pays it once (Android `e863406`). Memory
+    /// only, five minutes (Android's `apiHintAge`): by then a network that recovered gets its name back.
+    final class TransportMemory: @unchecked Sendable {
+        private let lock = NSLock()
+        private var at: Date?
+        static let life: TimeInterval = 300
+        /// Whether the fallback answered recently enough to be tried first.
+        func fresh(now: Date = Date()) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            return at.map { now.timeIntervalSince($0) < Self.life } ?? false
+        }
+        func keep(now: Date = Date()) { lock.lock(); at = now; lock.unlock() }
+        func forget() { lock.lock(); at = nil; lock.unlock() }
+    }
+    static let transport = TransportMemory()
+
     /// Not private: tests replace the network calls.
     var post: @Sendable (_ url: String, _ body: String, _ headers: [String: String]) async throws -> (Int, Data) = { try await postJSONRaw($0, $1, headers: $2) }
     var get: @Sendable (_ url: String, _ headers: [String: String], _ credentials: Bool) async throws -> Data = { try await Http.get($0, headers: $1, credentials: $2) }
@@ -187,7 +273,10 @@ nonisolated struct Mullvad: Provider {
     /// page doesn't ask for a new one on every line. `fresh` asks for a new one regardless (sign-in, revocation check).
     private func accessToken(_ account: String, fresh: Bool = false) async throws -> (token: String, cached: Bool) {
         if !fresh, let t = Self.tokens.token(account) { return (t, true) }
-        let (token, expires) = try Self.session(try await post("\(Self.api)/auth/v1/token", #"{"account_number":"\#(account)"}"#, [:]))
+        let reply = try await Self.retried("/auth/v1/token", [:]) { url, h in
+            try await post(url, #"{"account_number":"\#(account)"}"#, h)
+        }
+        let (token, expires) = try Self.session(reply)
         if let expires { Self.tokens.keep(token, until: expires, account) }
         return (token, false)
     }
@@ -221,11 +310,11 @@ nonisolated struct Mullvad: Provider {
 
     /// The device Mullvad registered for `keys` although its reply never arrived, if the account lists one.
     private func adopted(_ token: String, _ account: String, _ keys: WgKeys.Keys) async -> String? {
-        guard let list = try? await get("\(Self.api)/accounts/v1/devices", bearer(token), true),
+        guard let list = try? await Self.retried("/accounts/v1/devices", bearer(token)) { try await get($0, $1, true) },
               let d = try? Self.ours(list, keys) else { return nil }
         if let blob = try? Self.blob(account, keys.privateKey, d) { return blob }
         // Registered, but with an address that can't be used: give the slot back rather than strand it.
-        _ = try? await Http.delete("\(Self.api)/accounts/v1/devices/\(Http.enc(d.id))", headers: bearer(token), credentials: true)
+        _ = try? await Self.retried("/accounts/v1/devices/\(Http.enc(d.id))", bearer(token)) { try await Http.delete($0, headers: $1, credentials: true) }
         return nil
     }
 
@@ -239,7 +328,7 @@ nonisolated struct Mullvad: Provider {
     /// the rule sign-out's release uses too). Never a device `adopted` matched by public key: that one is in use.
     private func release(_ id: String, _ token: String) async -> Bool {
         do {
-            _ = try await remove("\(Self.api)/accounts/v1/devices/\(Http.enc(id))", bearer(token))
+            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(id))", bearer(token)) { try await remove($0, $1) }
             return true
         } catch { return Self.released(despite: error) }
     }
@@ -305,7 +394,7 @@ nonisolated struct Mullvad: Provider {
 
     private func devices(_ account: Account) async throws -> [DeviceReply] {
         try await authed(account.account) { token in
-            try JSON.decode([DeviceReply].self, try await get("\(Self.api)/accounts/v1/devices", bearer(token), true), "Mullvad")
+            try JSON.decode([DeviceReply].self, try await Self.retried("/accounts/v1/devices", bearer(token)) { try await get($0, $1, true) }, "Mullvad")
         }
     }
 
@@ -313,7 +402,9 @@ nonisolated struct Mullvad: Provider {
         do {
             let a = try Self.account(account)
             // A new token each time: a kept one that had gone bad must not hide a removed device.
-            let reply = try await post("\(Self.api)/auth/v1/token", #"{"account_number":"\#(a.account)"}"#, [:])
+            let reply = try await Self.retried("/auth/v1/token", [:]) { url, h in
+                try await post(url, #"{"account_number":"\#(a.account)"}"#, h)
+            }
             // The account Mullvad no longer has took its device with it. Neither says anything about the device: a 401
             // among them is the request not being authorised (a proxy, a captive portal, a body stripped on the way),
             // not this Mac being removed, so it answers false and the session goes on (Android a2bd373/7f9d6ec).
@@ -323,7 +414,7 @@ nonisolated struct Mullvad: Provider {
             if let expires = t.expires { Self.tokens.keep(t.token, until: expires, a.account) }
             // Without `credentials` a 401 here stays a plain status (a filter or hiccup, the device is still there);
             // only a 404 for the device means it is gone.
-            _ = try await get("\(Self.api)/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(t.token), false)
+            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(t.token)) { try await get($0, $1, false) }
             return false
         } catch is CancellationError { throw CancellationError() }
         catch { return Self.revoked(despite: error) }
@@ -351,7 +442,9 @@ nonisolated struct Mullvad: Provider {
 
     @concurrent func plan(_ account: String) async throws -> String? {
         let a = try Self.account(account)
-        return try Self.expiry(try await authed(a.account) { try await get("\(Self.api)/accounts/v1/accounts/me", bearer($0), true) })
+        return try Self.expiry(try await authed(a.account) { token in
+            try await Self.retried("/accounts/v1/accounts/me", bearer(token)) { try await get($0, $1, true) }
+        })
     }
 
     @concurrent func countries(_ account: String) async throws -> [Country] { Self.countries(try await fetch()) }
@@ -382,7 +475,9 @@ nonisolated struct Mullvad: Provider {
         return l.match(loc, ownedOnly: opts["owned"] == "on").sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.hostname < $1.hostname }.prefix(limit).map { Self.server($0, l) }
     }
 
-    var catalogue: @Sendable () async throws -> RelayList = { try Self.parse(try await Http.get("\(Self.api)/public/relays/wireguard/v2")) }
+    var catalogue: @Sendable () async throws -> RelayList = {
+        try Self.parse(try await Self.retried("/public/relays/wireguard/v2", [:], retryTimeout: true) { try await Http.get($0, headers: $1) })
+    }
     private func fetch() async throws -> RelayList {
         let list = try await catalogue()
         Self.owned.set(Set(list.usable.filter(\.owned).map { Self.ownedKey($0.hostname, $0.ip, $0.publicKey) }))
