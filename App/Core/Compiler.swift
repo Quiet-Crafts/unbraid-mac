@@ -51,7 +51,7 @@ nonisolated enum Compiler {
         /// The domain websites are judged by (see `siteDomain`).
         var websiteDomain: String? { if case .given(let domain) = siteDomain { domain } else { Sites.tailnet(of: setup) } }
         /// What happens to connections whose program can't be found (see `Ownerless`).
-        var ownerless: Ownerless = .refusedWhileBlocking
+        var ownerless: Ownerless = .refusedWhileSplit
         var tsLoginPending = false
         /// Proxy server passwords by keychain item (`Socks5Profile.item`). Nil: this caller runs no proxy server, and every
         /// proxy route is refused (`waitingProxies`).
@@ -73,8 +73,8 @@ nonisolated enum Compiler {
     /// the lookup failed) matches no app rule, Block's included, and would take the default route. Refusing it is safer
     /// but can break traffic that has no owner for legitimate reasons, so the choice is one place:
     /// - followsDefault: as before, the default route (Direct, or the default VPN).
-    /// - refusedWhileBlocking (default): refused while any app is blocked, so a blocked app can't get out that way.
-    /// - refusedWhileSplit: also refused with Direct as the default and apps on a VPN, so a VPN app's last packets can't
+    /// - refusedWhileBlocking: refused while any app is blocked, so a blocked app can't get out that way.
+    /// - refusedWhileSplit (default): also refused with Direct as the default and apps on a VPN, so a VPN app's last packets can't
     ///   leave from the Mac's own address; and with a VPN as the default while an app here leaves another way (Direct,
     ///   filtered Direct or another tunnel), so its packets can't take the default's tunnel. That refusal comes right
     ///   before the default's way out (its sign-in pages and lookups included): websites and app rules decide first.
@@ -417,6 +417,12 @@ nonisolated enum Compiler {
         func dns(_ id: String) -> String { Self.dns(id, s, shared, i.links) }
         func onTs(_ id: String) -> Bool { s.route(id)?.tsExit != nil }
         func proxied(_ id: String) -> Bool { s.route(id)?.socks5 != nil }
+        func v4Only(_ id: String) -> Bool {
+            // WireGuard exits are compiled with IPv4-only AllowedIPs. OpenVPN can learn an IPv6 tunnel address
+            // from its server at runtime, and a Shadowsocks relay can carry IPv6 destinations.
+            guard shared[id] != nil, case .wg = i.links[id] else { return false }
+            return true
+        }
         var homeTs: Bool { s.home.tailscale }
         /// A website's traffic is refused: Block, a route without a tunnel right now, or one the setup no longer has
         /// (never sent to its app's route or the default instead).
@@ -562,6 +568,8 @@ nonisolated enum Compiler {
             if p.onTs(id) { rules += tsLogin.map { k, v in rule([k: v, "outbound": "direct"]) } }
             rules.append(rule(["action": "resolve", "server": .s(dns)]))
             rules += network
+            // IPv6 literals must fail before entering an IPv4-only tunnel. Named connections keep their resolver.
+            if match != nil, p.v4Only(id) { rules.append(rule(["ip_version": 6, "action": "reject"])) }
             if match != nil { rules.append(rule(["outbound": .s(p.tag(id))])) }
         }
         // A website's route beats its app's (a blocked app was refused above, whatever it opens), the most specific
@@ -578,6 +586,7 @@ nonisolated enum Compiler {
                 rules.append(rule(["action": "resolve", "server": .s(p.siteDns(id))]))
                 rules += network
             }
+            if p.v4Only(id) { rules.append(rule(["ip_version": 6, "action": "reject"])) }
             rules.append(rule(["outbound": .s(p.tag(id))]))
         }
         for (id, match) in p.perApp where id != BLOCK {

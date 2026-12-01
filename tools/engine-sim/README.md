@@ -31,9 +31,8 @@ The tests are `Tests/EngineSimTests.swift` (the scenarios) and `Tests/EngineSim.
 variants. They are evidence that those routes are what the config says; they say nothing about a setup, an app or a
 country they don't name.
 
-**One of them passes on a known defect.** `testKnownDefectAnAppsIpv6EntersItsTunnelUntilB07` asserts that an app's IPv6
-enters a tunnel that carries IPv4 only instead of being refused (the audit's M11). It flips when B07 lands. A green run
-means the defect is still what the config does — not that routing is right.
+`testAnAppsIpv6IsRefusedRatherThanCarriedIntoItsV4OnlyTunnel` checks that the engine refuses an IPv6 literal before it
+reaches an IPv4-only VPN outbound. It also checks that a Direct app's IPv6 still takes the Direct outbound.
 
 ## What it does with the compiled config
 

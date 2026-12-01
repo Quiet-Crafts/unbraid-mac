@@ -2396,7 +2396,10 @@ final class CompilerTests: XCTestCase {
     func testIpv6IsCapturedAndRefused() throws {
         let c = try compile(example)
         let rs = rules(c)
-        let v6 = rs.indices.filter { rs[$0]["ip_version"] as? Int == 6 }
+        // The config's own refusal, the one for traffic no rule claims. An app carried by a tunnel has one of its own,
+        // before its way out (`testAnAppsIpv6NeverEntersAV4OnlyTunnel`), so the count here is of the one that names no
+        // program.
+        let v6 = rs.indices.filter { rs[$0]["ip_version"] as? Int == 6 && rs[$0]["process_path_regex"] == nil }
         XCTAssertEqual(v6.count, 1)
         XCTAssertEqual(action(rs[v6[0]]), "reject")
         // After the final resolve and its LAN/home rules, so local IPv6 (lan6) and the tailnet still pass first.
@@ -2409,6 +2412,69 @@ final class CompilerTests: XCTestCase {
         let lanRule = try XCTUnwrap(rs.first { outbound($0) == "direct" && $0["ip_cidr"] != nil })
         XCTAssertTrue(Set(lan6).isSubset(of: strings(lanRule["ip_cidr"])))
         XCTAssertLessThan(try XCTUnwrap(rs.firstIndex { outbound($0) == "direct" && $0["ip_cidr"] != nil }), v6[0])
+    }
+
+    /// WireGuard exit peers are compiled with `0.0.0.0/0` as their only allowed range, so an app's IPv6 is refused
+    /// before it reaches that tunnel. A Direct app's IPv6 still leaves by this
+    /// Mac's own address, a proxy server carries either family, and a Tailscale exit carries the tailnet's own IPv6:
+    /// those three keep it. The refusal asks for IPv6 rather than the app's rule for IPv4, because the engine hands a
+    /// stand-in address to the rules as the name it answered: an IPv4-only app rule would drop the app's ordinary traffic
+    /// to the default route (`EngineSimTests.testAnAppsIpv6IsRefusedRatherThanCarriedIntoItsV4OnlyTunnel` runs it).
+    func testAnAppsIpv6NeverEntersAV4OnlyTunnel() throws {
+        let walk = try EngineWalk(try raw(example))
+        // An app on a VPN route: refused, not sent into the tunnel.
+        XCTAssertEqual(walk.connect(path("com.a"), name: nil, ip: "2606:4700::1111"), "reject")
+        // A Direct app keeps its IPv6: it leaves by this Mac's own address.
+        XCTAssertEqual(walk.connect(path("com.x"), name: nil, ip: "2606:4700::1111"), "exit:direct via local")
+        // So does an app on a Tailscale exit, whose node has the tailnet's own IPv6.
+        var exit = example
+        exit.home = Home()
+        exit.routes.append(Route(id: "ts", tsExit: "nas", hue: 4))
+        exit.apps["com.n"] = "ts"
+        XCTAssertTrue(try EngineWalk(try raw(exit)).connect(path("com.n"), name: nil, ip: "2606:4700::1111").hasPrefix("exit:\(Compiler.tsTag)"),
+                      "a Tailscale exit carries IPv6")
+        // And a proxy server carries either family itself.
+        let proxy = try EngineWalk(try proxyConfig(proxied(), passwords: [Self.proxyItem: Self.proxyPassword]))
+        XCTAssertTrue(proxy.connect(proxyApp, name: nil, ip: "2606:4700::1111").hasPrefix("exit:r-p1"), "a proxy carries IPv6")
+        // The apps' ordinary traffic is untouched: a name's stand-in address still takes the app's own route.
+        var named = example
+        named.sites = ["news.example.org": "it"]
+        let sites = try EngineWalk(try raw(named))
+        XCTAssertTrue(sites.connect(path("com.a"), name: "alpha.test", ip: EngineWalk.fake).hasPrefix("exit:r-us"))
+        let other = "/Applications/Other.app/Contents/MacOS/other"
+        XCTAssertTrue(sites.connect(other, name: "news.example.org", ip: EngineWalk.fake).hasPrefix("exit:r-it"))
+        let websiteRules = sites.route.filter { names($0)?.contains("news.example.org") == true }
+        let websiteExit = try XCTUnwrap(websiteRules.firstIndex { outbound($0) == "r-it" })
+        let websiteRefusal = try XCTUnwrap(websiteRules.firstIndex { $0["ip_version"] as? Int == 6 && action($0) == "reject" })
+        XCTAssertLessThan(websiteRefusal, websiteExit)
+        // Only apps on a v4-only tunnel gained the refusal: the Direct apps, unbraid itself and the traffic with no
+        // program are left to the config's own IPv6 refusal at the end.
+        let refused = rules(try compile(example)).filter { $0["ip_version"] as? Int == 6 && $0["process_path_regex"] != nil }
+        XCTAssertEqual(refused.count, 2, "the two apps on a VPN route: \(refused)")
+        for r in refused { XCTAssertEqual(action(r), "reject") }
+    }
+
+    func testAnAppOnShadowsocksKeepsIpv6() throws {
+        var s = example
+        let credential = Data("chacha20-ietf-poly1305:secret".utf8).base64EncodedString()
+        let profile = try Manual.parseSs("ss://\(credential)@dual-stack.example.net:8388#DualStack")
+        s.routes.append(Route(id: "ss", ss: profile))
+        s.apps["com.a"] = "ss"
+        let walk = try EngineWalk(try raw(s))
+        XCTAssertTrue(walk.connect(path("com.a"), name: nil, ip: "2606:4700::1111").hasPrefix("exit:r-ss"))
+    }
+
+    func testAnAppOnOpenVpnKeepsIpv6WhenItsServerCanPushAnAddress() throws {
+        var s = example
+        let route = try ovpnRoute("ovpn", "u")
+        let profile = try XCTUnwrap(route.ovpn)
+        s.routes.append(route)
+        s.apps["com.a"] = route.id
+        var connected = links(s)
+        connected[route.id] = .ovpn(sv(route.id), profile)
+        // The server can supply the IPv6 tunnel address at connection time, after compilation.
+        let walk = try EngineWalk(try raw(s, links: connected))
+        XCTAssertTrue(walk.connect(path("com.a"), name: nil, ip: "2606:4700::1111").hasPrefix("exit:r-ovpn"))
     }
 
     func testAppsWithoutPatternsAreSkipped() throws {
@@ -2511,7 +2577,7 @@ final class CompilerTests: XCTestCase {
         let xcode = "/Applications/Xcode.app", sim = xcode + "/Contents/Developer/Applications/Simulator.app"
         let other = "/Applications/Other.app"
         func p(_ path: String) -> String { Compiler.pattern(forPath: path) }
-        func at(_ c: O, _ pattern: String) -> Int? { rules(c).firstIndex { (outbound($0) != nil || action($0) == "reject") && paths($0)?.contains(pattern) == true } }
+        func at(_ c: O, _ pattern: String) -> Int? { rules(c).firstIndex { (outbound($0) != nil || action($0) == "reject") && $0["ip_version"] == nil && paths($0)?.contains(pattern) == true } }
         // What the app finds here: Simulator and Other are listed but on the default route.
         let apps = ["xcode": [p(xcode)], "sim": [p(sim)], "other": [p(other)]]
         var s = example
@@ -2573,9 +2639,10 @@ final class CompilerTests: XCTestCase {
         return patterns(routed + Compiler.nestedDefaults(s, patterns(routed + n.candidates(s))))
     }
 
-    /// The route a process at `path` leaves by: the first rule naming it that sends or refuses.
+    /// The route a process at `path` leaves by: the first rule naming it that sends or refuses, never the IPv6 refusal of
+    /// an app carried by a tunnel (`ip_version: 6`), which is about one family and not the app's way out.
     private func leaves(_ c: O, _ path: String) -> String? {
-        rules(c).first { (outbound($0) != nil || action($0) == "reject") && AppPaths.matches(strings($0["process_path_regex"]), path) }
+        rules(c).first { (outbound($0) != nil || action($0) == "reject") && $0["ip_version"] == nil && AppPaths.matches(strings($0["process_path_regex"]), path) }
             .map { outbound($0) ?? "reject" }
     }
 
@@ -3531,6 +3598,27 @@ extension CompilerTests {
     }
 
     // The VPN-default refusal: routes on one Tailscale exit, remembered apps and IPv6.
+    /// A caller that doesn't say what happens to a connection whose program the engine can't find gets the stronger
+    /// mode (`Ownerless.refusedWhileSplit`), never the looser one: the three callers that build a config from the
+    /// running setup already choose it, and a fourth that forgot could otherwise let a VPN app's last packets out from
+    /// this Mac's own address. Android derives the mode from the setup for the same reason (`4ca9d14`).
+    func testAnInputThatDoesntChooseRefusesWhatNobodyOwns() throws {
+        var s = example
+        s.defaultRoute = DIRECT
+        let input = Compiler.Input(setup: s, links: links(s), apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil, probe: nil)
+        let config = try Compiler.compile(input)
+        XCTAssertNoThrow(try ConfigVet.check(config))
+        let c = try parse(config)
+        XCTAssertEqual(rules(c).filter { $0["type"] as? String == "logical" && action($0) == "reject" }.count, 1,
+                       "a connection with no program is refused while an app here is on a VPN")
+        // The same setup with nothing on an exit keeps the default: what nothing claims follows the default route.
+        var direct = s
+        direct.apps = ["com.x": DIRECT, "com.y": DIRECT]
+        let quiet = try parse(Compiler.compile(Compiler.Input(setup: direct, links: links(direct), apps: patterns(direct),
+                                                              selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil, probe: nil)))
+        XCTAssertFalse(rules(quiet).contains { $0["type"] as? String == "logical" && action($0) == "reject" })
+    }
+
     func testTwoRoutesOnOneTailscaleExitDontRefuseOwnerlessConnections() throws {
         var s = example
         s.home = Home(tailscale: true)

@@ -3,8 +3,7 @@ import XCTest
 /// The Mac's emulator: the engine the app ships, run on the config `Compiler` makes from a realistic setup, with real
 /// traffic sent through it — `curl` for connections, `dig` for lookups — and the engine's own log read back to say where
 /// each one went. Every dial is to this Mac's loopback, and nothing of the owner's is touched; the helper that does the
-/// work is `EngineSim`, and `tools/engine-sim/README.md` says what this cannot cover. One test here passes on a known
-/// defect of the config and is named so: a green run is not a claim that routing is right.
+/// work is `EngineSim`, and `tools/engine-sim/README.md` says what this cannot cover.
 final class EngineSimTests: XCTestCase {
     private let alpha = "com.example.alpha", beta = "com.example.beta", gamma = "com.example.gamma"
     private let delta = "com.example.delta", omega = "com.example.omega"
@@ -236,18 +235,19 @@ final class EngineSimTests: XCTestCase {
         XCTAssertEqual(own.outbound, "r-a", own.described)
     }
 
-    /// **Documents a known defect; flips when batch B07 (the audit's M11 rule batch) lands.** This test asserts today's
-    /// behaviour, which is wrong: the config's IPv6 refusal (`ip_version: 6 => reject`) comes after every app rule and
-    /// after the default route's way out, so it is only reached by traffic nothing claims. An app's IPv6 goes into its
-    /// tunnel, which carries IPv4 only: it fails there instead of being refused. When B07 lands this test must expect a
-    /// refusal — a green run here is not a claim that routing is right.
-    func testKnownDefectAnAppsIpv6EntersItsTunnelUntilB07() throws {
+    func testAnAppsIpv6IsRefusedRatherThanCarriedIntoItsV4OnlyTunnel() throws {
         let sim = try EngineSim.start(input(setup()))
         defer { sim.stop() }
-        let (went, _) = try sim.connect("::1", as: alpha)
+        let (went, code) = try sim.connect("::1", as: alpha)
         XCTAssertEqual(went.from, alpha, went.described)
-        XCTAssertEqual(went.outbound, "r-a", "today the tunnel takes it: \(went.described)")
-        XCTAssertEqual(went.refusedBy, "", "and nothing refuses it first")
+        XCTAssertFalse(went.refusedBy.isEmpty, went.described)
+        XCTAssertEqual(went.outbound, "", went.described)
+        XCTAssertEqual(code, "000", went.described)
+
+        let direct = try sim.connect("::1", as: gamma)
+        XCTAssertEqual(direct.went.from, gamma, direct.went.described)
+        XCTAssertEqual(direct.went.refusedBy, "", direct.went.described)
+        XCTAssertEqual(direct.went.outbound, "direct", direct.went.described)
     }
 
     // MARK: - Lookups
