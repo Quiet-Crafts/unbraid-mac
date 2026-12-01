@@ -128,6 +128,7 @@ nonisolated extension KeyProvider {
         // Servers that share a host name (AirVPN: one per country) are told apart by name alone: an address can move
         // to another server, so a pin whose name is gone is gone rather than another server by its address.
         let sharedHost = host != nil && Set(all.filter { Catalog.identity($0.hostname) == host }.map { $0.serverName ?? "" }).count > 1
+        let matchedHost = !found.isEmpty
         if found.isEmpty, !p.ip.isEmpty, !sharedHost { found = all.filter { $0.ips.contains(p.ip) } }
         guard let first = found.first else {
             // A list that wasn't read live just now (the snapshot inside the app, or the last good copy kept from before
@@ -135,6 +136,12 @@ nonisolated extension KeyProvider {
             // never remembered as `Gone`, which would block a pin for the rest of the session after one omission.
             guard !all.contains(where: \.bundled) else { throw Fail("\(p.name) can't be reached right now") }
             throw Catalog.Gone(provider: name, server: p.name)
+        }
+        if matchedHost, !first.bundled, !first.refreshFailed, (first.wgpubkey ?? "").allSatisfy(\.isWhitespace) {
+            var live = p
+            live.publicKey = ""
+            // Some providers take the peer key from the account rather than the list.
+            if peerKey(live, a).allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: p.name) }
         }
         // Unresolvable now: keep the pinned address, if it is one, but with the list's current key.
         guard let live = await usable(found, Location(provider: id)).first(where: { $0.hostname == first.hostname && $0.ipv4 != nil }) else {

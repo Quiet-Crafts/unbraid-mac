@@ -224,6 +224,7 @@ nonisolated enum LinkPicker {
         var used = avoid
         var out: [String: Link] = [:]
         var blocked: [String: Blocked] = [:]
+        var unusableKeys: [String: Blocked] = [:]
         for r in setup.activeRoutes {
             if keyLeftOut(r, in: setup) { blocked[r.id] = .keyLeftOut; continue }
             // A Via that can't be used stops the route before any provider is asked anything (PIA's set-up would reach the exit).
@@ -274,6 +275,10 @@ nonisolated enum LinkPicker {
                     blocked[r.id] = .unreachable(e.errorDescription ?? "can't be reached through V2Ray")
                 } else if error is KeyNotReady || error is Unsupported {
                     blocked[r.id] = .unreachable(error.localizedDescription)
+                } else if let error = error as? Catalog.UnusableKey {
+                    let reason = Blocked.unreachable(error.localizedDescription)
+                    blocked[r.id] = reason
+                    if let pin = pinKey(r.loc) { unusableKeys[pin] = reason }
                 } else if error is Catalog.Damaged {
                     blocked[r.id] = .unreachable(error.localizedDescription)
                 } else {
@@ -283,6 +288,34 @@ nonisolated enum LinkPicker {
             }
             if !r.imported { used.insert("\(r.loc.provider)|\(serverId(link.server))") }
             out[r.id] = link
+        }
+        if !offline, setup.opt("mullvad", "owned") == "on", let provider = providers("mullvad") {
+            let opts = setup.opts["mullvad"] ?? [:]
+            let ownedRoutes = setup.activeRoutes.filter { !$0.imported && $0.loc.provider == "mullvad" && $0.loc.pinned == nil }
+            func disqualified(_ route: Route) -> Bool {
+                out[route.id].map { !provider.suits($0.server, opts: opts) } ?? false
+            }
+            // A later list read can disqualify an earlier pick. Try replacing each such link once.
+            for r in ownedRoutes where disqualified(r) {
+                out[r.id] = nil
+                do {
+                    let link = try await fresh(r, accounts, last, used, avoid, opts, providers)
+                    used.insert("mullvad|\(serverId(link.server))")
+                    out[r.id] = link
+                } catch is CancellationError { throw CancellationError() }
+                catch let refusal as AuthError {
+                    blocked[r.id] = .refused(provider.name, refusal.localizedDescription)
+                    break // The provider refusal below also blocks its other routes.
+                } catch {
+                    try Task.checkCancellation()
+                    blocked[r.id] = .unreachable("No Mullvad-owned server for \(r.loc.label) right now. Try again later.")
+                }
+            }
+            // The replacements can read the list too. Check the result without further requests.
+            for r in ownedRoutes where disqualified(r) {
+                out[r.id] = nil
+                blocked[r.id] = .unreachable("The latest list no longer shows this server as Mullvad-owned. Try again later.")
+            }
         }
         for r in setup.activeRoutes where !r.imported {
             if let refusal = setup.activeRoutes.lazy.compactMap({ other -> Blocked? in
@@ -299,6 +332,9 @@ nonisolated enum LinkPicker {
                 return nil
             }).first {
                 blocked[r.id] = gone; out.removeValue(forKey: r.id)
+            }
+            if let pin = pinKey(r.loc), let reason = unusableKeys[pin], out.removeValue(forKey: r.id) != nil {
+                blocked[r.id] = reason
             }
         }
         // The provider's own multi-hop: the exit's tunnel goes to its forwarding port at the entry's server. The entry
@@ -388,6 +424,8 @@ nonisolated enum LinkPicker {
                 entry = s
             } catch is Catalog.Gone {
                 throw Hop(reason: .unreachable("\(r.name): its entry \(e.name) is on a server that's no longer offered. Choose another for \(e.name)"))
+            } catch let error as Catalog.UnusableKey {
+                throw Hop(reason: .unreachable("\(r.name): \(error.localizedDescription)"))
             }
         }
         guard Catalog.Entry.publicIPv4(entry.ip) else { throw Hop(reason: .unreachable("\(r.name): its entry \(e.name) has no address to connect to")) }
@@ -572,6 +610,8 @@ nonisolated enum LinkPicker {
             throw e
         } catch let e as Catalog.Gone {
             // Nor is a pinned server the provider just said it no longer has.
+            throw e
+        } catch let e as Catalog.UnusableKey {
             throw e
         } catch let e as KeyNotReady {
             // No cached tunnel stands in either: it would run without the quantum-safe key.

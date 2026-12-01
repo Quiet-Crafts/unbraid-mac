@@ -44,6 +44,158 @@ final class MullvadTests: XCTestCase {
         return try Mullvad.link(list, loc, acct, using: &rng)
     }
 
+    func testALiveUnusableKeyBlocksRatherThanReusingTheCache() async throws {
+        let saved = try link(Location(provider: "mullvad", countryCode: "NL"), seed: 1)
+        let route = Route(id: "main", loc: Location(provider: "mullvad", pinned: saved.server))
+        let setup = Setup(routes: [route], defaultRoute: route.id)
+        let blob = JSON.encode(acct)
+        let last = [LinkPicker.cacheKey(route, account: blob): saved]
+        let relay = try XCTUnwrap(list.usable.first { $0.hostname == saved.server.host })
+        let locations = list.locations
+        for key in ["", "not-a-key"] {
+            var provider = Mullvad()
+            provider.catalogue = {
+                let live = Mullvad.Relay(hostname: relay.hostname, location: relay.location, ip: relay.ip, publicKey: key)
+                return Mullvad.RelayList(locations: locations, wireguard: .init(relays: [live]))
+            }
+            defer { Mullvad.owned.reset() }
+            let result = try await LinkPicker.pick(setup, keep: [:], applied: nil, appliedAccounts: [:],
+                accounts: ["mullvad": blob], last: last) { _ in provider }
+            if key.isEmpty {
+                XCTAssertNil(result.links[route.id])
+                XCTAssertTrue(result.remember.isEmpty)
+                if case .unreachable = result.blocked[route.id] {} else { XCTFail("Expected a retryable block") }
+            } else {
+                XCTAssertEqual(result.links[route.id]?.server, saved.server)
+            }
+        }
+    }
+
+    func testATwoRoutePickReChecksTheFirstRouteAgainstTheLastList() async throws {
+        actor Catalogue {
+            var reads = 0
+            let first: Mullvad.RelayList
+            let changed: Mullvad.RelayList
+            init(_ first: Mullvad.RelayList, _ changed: Mullvad.RelayList) { self.first = first; self.changed = changed }
+            func next() -> Mullvad.RelayList { reads += 1; return reads == 1 ? first : changed }
+        }
+        let a = try XCTUnwrap(list.usable.first { $0.location == "nl-ams" })
+        let b = try XCTUnwrap(list.usable.first { $0.location == "se-got" })
+        let c = try XCTUnwrap(list.usable.first { $0.location == "nl-ams" && $0.hostname != a.hostname })
+        func relay(_ r: Mullvad.Relay, owned: Bool) -> Mullvad.Relay {
+            .init(hostname: r.hostname, location: r.location, ip: r.ip, publicKey: r.publicKey, owned: owned)
+        }
+        let lists = Catalogue(.init(locations: list.locations, wireguard: .init(relays: [relay(a, owned: true)])),
+            .init(locations: list.locations, wireguard: .init(relays: [relay(a, owned: false), relay(b, owned: true), relay(c, owned: true)])))
+        var provider = Mullvad()
+        provider.catalogue = { await lists.next() }
+        defer { Mullvad.owned.reset() }
+        let nl = Route(id: "nl", loc: Location(provider: "mullvad", countryCode: "NL"))
+        let se = Route(id: "se", loc: Location(provider: "mullvad", countryCode: "SE"))
+        var setup = Setup(routes: [nl, se], defaultRoute: nl.id, apps: ["app.se": se.id])
+        setup.opts["mullvad"] = ["owned": "on"]
+        let result = try await LinkPicker.pick(setup, keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["mullvad": JSON.encode(acct)], last: [:]) { _ in provider }
+        XCTAssertEqual(result.links[nl.id]?.server.host, c.hostname)
+        XCTAssertEqual(result.links[se.id]?.server.host, b.hostname)
+        XCTAssertTrue(result.blocked.isEmpty)
+        let reads = await lists.reads
+        XCTAssertEqual(reads, 3)
+    }
+
+    func testAFailedReleaseRunsAtTheNextSignInWhenTheDeviceIsNotTheOneInUse() async throws {
+        actor Calls {
+            var attempts: [String] = []
+            var tokenReads = 0
+            func token() throws -> (Int, Data) {
+                tokenReads += 1
+                if tokenReads == 1 { throw URLError(.notConnectedToInternet) }
+                return (200, D(#"{"access_token":"test-token"}"#))
+            }
+            func remove(_ path: String) throws -> Data {
+                attempts.append(path)
+                throw URLError(.notConnectedToInternet)
+            }
+        }
+        for (device, readable, retry) in [("new-device", true, true), ("dev-1", true, false), ("new-device", false, false)] {
+            let calls = Calls()
+            var provider = Mullvad()
+            provider.post = { url, _, _ in
+                if url.hasSuffix("/auth/v1/token") { return try await calls.token() }
+                return (201, D(#"{"id":"\#(device)","ipv4_address":"10.66.12.35/32"}"#))
+            }
+            provider.get = { _, _, _ in
+                guard readable else { throw URLError(.notConnectedToInternet) }
+                return D(#"[{"id":"dev-1","ipv4_address":"10.66.12.34/32"},{"id":"new-device","ipv4_address":"10.66.12.35/32"}]"#)
+            }
+            provider.remove = { path, _ in try await calls.remove(path) }
+            let released = await provider.signOut(JSON.encode(acct))
+            XCTAssertFalse(released)
+            _ = try await provider.signIn(["account": acct.account])
+            _ = try await provider.signIn(["account": acct.account])
+            let attempts = await calls.attempts.map { $0.components(separatedBy: "/").last }
+            XCTAssertEqual(attempts, retry ? ["dev-1"] : [])
+        }
+    }
+
+    func testPendingReleaseIsCancelledDuringRetryBackoff() async throws {
+        var provider = Mullvad()
+        let reset = provider.discardPendingRelease
+        provider.post = { path, _, _ in
+            if path.hasSuffix("/auth/v1/token") { return (200, D(#"{"access_token":"test-token"}"#)) }
+            return (201, D(#"{"id":"new-device","ipv4_address":"10.66.12.35/32"}"#))
+        }
+        provider.get = { _, _, _ in
+            D(#"[{"id":"dev-1","ipv4_address":"10.66.12.34/32"},{"id":"new-device","ipv4_address":"10.66.12.35/32"}]"#)
+        }
+        provider.remove = { _, _ in throw URLError(.notConnectedToInternet) }
+        let released = await provider.signOut(JSON.encode(acct))
+        XCTAssertFalse(released)
+        provider.remove = { _, _ in
+            reset()
+            try await Task.sleep(for: .milliseconds(10))
+            XCTFail("The pending DELETE retry survived Sign Out of Everything")
+            return Data()
+        }
+        _ = try await provider.signIn(["account": acct.account])
+    }
+
+    func testMissingAndNullRelayKeysPreserveHealthyRelays() throws {
+        let key = try XCTUnwrap(list.usable.first?.publicKey)
+        for field in ["", #", "public_key":null"#] {
+            let live = try Mullvad.parse(D(#"""
+            {"locations":{"nl-ams":{"country":"Netherlands","city":"Amsterdam"}},"wireguard":{"relays":[
+                {"hostname":"blank","location":"nl-ams","ipv4_addr_in":"198.51.100.1"\#(field)},
+                {"hostname":"healthy","location":"nl-ams","ipv4_addr_in":"198.51.100.2","public_key":"\#(key)"}
+            ]}}
+            """#))
+            XCTAssertEqual(live.listed.map(\.hostname), ["blank", "healthy"])
+            XCTAssertEqual(live.listed.first?.publicKey, "")
+            XCTAssertEqual(live.usable.map(\.hostname), ["healthy"])
+        }
+    }
+
+    func testLiveBlankKeyBlocksAnotherRouteKeepingTheSamePin() async throws {
+        let saved = try link(Location(provider: "mullvad", countryCode: "NL"), seed: 1)
+        let one = Route(id: "one", loc: Location(provider: "mullvad", pinned: saved.server))
+        let two = Route(id: "two", loc: one.loc)
+        let setup = Setup(routes: [one, two], defaultRoute: one.id, apps: ["app.two": two.id])
+        let accounts = ["mullvad": JSON.encode(acct)]
+        let relay = try XCTUnwrap(list.usable.first { $0.hostname == saved.server.host })
+        let live = Mullvad.RelayList(locations: list.locations, wireguard: .init(relays: [
+            .init(hostname: relay.hostname, location: relay.location, ip: relay.ip, publicKey: "")
+        ]))
+        var provider = Mullvad()
+        provider.catalogue = { live }
+        defer { Mullvad.owned.reset() }
+        let result = try await LinkPicker.pick(setup, keep: [one.id: saved], applied: setup,
+            appliedAccounts: accounts, accounts: accounts, last: [:]) { _ in provider }
+        XCTAssertTrue(result.links.isEmpty)
+        XCTAssertTrue(result.remember.isEmpty)
+        XCTAssertEqual(result.blocked[one.id], result.blocked[two.id])
+        if case .unreachable = result.blocked[two.id] {} else { XCTFail("Expected a retryable block") }
+    }
+
     func testDerivationMatchesRfc7748() throws {
         let priv = try Curve25519.KeyAgreement.PrivateKey(rawRepresentation: hex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a"))
         XCTAssertEqual(priv.publicKey.rawRepresentation, hex("8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a"))

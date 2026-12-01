@@ -126,6 +126,12 @@ nonisolated enum Catalog {
         }
     }
 
+    /// A readable list still has the pinned host but has removed its WireGuard key. Ask again on the next pick.
+    struct UnusableKey: LocalizedError {
+        let server: String
+        var errorDescription: String? { "\(server) has no WireGuard key right now. Try again later, or pick another server." }
+    }
+
     /// A list shipped inside the app at one reviewed gluetun-servers commit (Resources/Catalog, written by
     /// tools/update-catalog.sh with `Pin`). Proton's WireGuard keys are trusted only from here: a live list may move a
     /// server or drop one, never change a key or add a host, so a new key arrives only with an app update.

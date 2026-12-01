@@ -72,6 +72,22 @@ final class IvpnTests: XCTestCase {
         XCTAssertEqual(us.serverCount, list.wireguard.filter { $0.countryCode == "US" }.reduce(0) { $0 + $1.hosts.count })
     }
 
+    func testMissingAndNullHostKeysPreserveHealthySiblings() throws {
+        let key = try XCTUnwrap(list.wireguard.first?.hosts.first?.publicKey)
+        for field in ["", #", "public_key":null"#] {
+            let live = try Ivpn.parse(D(#"""
+            {"wireguard":[{"gateway":"ams.wg.ivpn.net","country_code":"NL","country":"Netherlands","city":"Amsterdam","hosts":[
+                {"hostname":"blank","host":"198.51.100.1","local_ip":"172.16.0.1"\#(field)},
+                {"hostname":"healthy","host":"198.51.100.2","local_ip":"172.16.0.1","public_key":"\#(key)"}
+            ]}]}
+            """#))
+            let loc = Location(provider: "ivpn")
+            XCTAssertEqual(live.match(loc, listed: true).map { $0.1.hostname }, ["blank", "healthy"])
+            XCTAssertEqual(live.wireguard.first?.hosts.first?.publicKey, "")
+            XCTAssertEqual(try Ivpn.link(live, loc, acct).server.host, "healthy")
+        }
+    }
+
     func testHostKeysAreWireGuardKeys() {
         let hosts = list.wireguard.flatMap(\.hosts)
         XCTAssertFalse(hosts.isEmpty)

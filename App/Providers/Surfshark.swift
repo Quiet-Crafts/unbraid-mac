@@ -44,11 +44,13 @@ nonisolated struct Surfshark: KeyProvider {
         try JSON.decode([Cluster].self, body, "Surfshark").filter {
             !$0.country.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
             !$0.connectionName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty &&
-            $0.pubKey?.wholeMatch(of: /[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=/) != nil
+            (($0.pubKey ?? "").allSatisfy(\.isWhitespace) ||
+             $0.pubKey?.wholeMatch(of: /[A-Za-z0-9+\/]{42}[AEIMQUYcgkosw048]=/) != nil)
         }.map {
-            Catalog.Entry(vpn: "wireguard", country: $0.country, region: $0.region,
-                          city: $0.location.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
-                          hostname: $0.connectionName, wgpubkey: $0.pubKey, load: $0.load.map { min(max($0, 0), 100) } ?? -1)
+            let key = $0.pubKey.flatMap { $0.allSatisfy(\.isWhitespace) ? nil : $0 }
+            return Catalog.Entry(vpn: "wireguard", country: $0.country, region: $0.region,
+                                 city: $0.location.flatMap { $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0 },
+                                 hostname: $0.connectionName, wgpubkey: key, load: $0.load.map { min(max($0, 0), 100) } ?? -1)
         }
     }
 
@@ -63,7 +65,10 @@ nonisolated struct Surfshark: KeyProvider {
         do {
             let body = try await live()
             let all = try Self.parse(body)
-            if !all.isEmpty { snapshot.write(body); return all }
+            if !all.isEmpty {
+                if all.contains(where: { $0.wgpubkey != nil }) { snapshot.write(body) }
+                return all
+            }
         } catch { /* Keep the last good provider list when its API is unavailable. */ }
         // Marked as not live: a pin keeps its saved address, and the countries aren't cached as today's.
         if let body = snapshot.read(), let all = try? Self.parse(body), !all.isEmpty { return all.map { var e = $0; e.bundled = true; return e } }
@@ -80,8 +85,10 @@ nonisolated struct Surfshark: KeyProvider {
 
     private func usable(_ all: [Catalog.Entry], _ loc: Location, limit: Int) async -> [Catalog.Entry] {
         guard limit > 0 else { return [] }
-        let picked = Catalog.pick(all, loc)
-        if all.contains(where: { $0.ipv4 != nil }) { return Array(picked.prefix(limit)) }
+        let usable = all.filter { $0.wgpubkey.map(validWgKey) == true }
+        let picked = Catalog.pick(usable, loc)
+        guard !picked.isEmpty else { return [] }
+        if usable.contains(where: { $0.ipv4 != nil }) { return Array(picked.prefix(limit)) }
         let addresses = await addressBook.read(catalogue)
         return Array(picked.compactMap { entry in
             guard let ips = addresses[entry.hostname.lowercased()] else { return nil }

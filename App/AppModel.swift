@@ -235,6 +235,7 @@ final class AppModel {
     func signOut(_ provider: String) {
         // A second click while the first waits on the VPN does nothing.
         guard let blob = accounts[provider], signingOut.insert(blob).inserted else { return }
+        let epoch = signOutEpoch
         routeEdits.clearProfiles()
         store.update { $0.profileSalt = UUID().uuidString }
         nextLimitAsk()
@@ -253,7 +254,7 @@ final class AppModel {
             // Released alongside the extension's erase (which can take a minute), not after it.
             let released = Task {
                 guard let p = Providers.get(provider) else { return true }
-                return await release(p, blob)
+                return await release(p, blob, rememberFailure: epoch == signOutEpoch && !signingOutAll)
             }
             resetIfEmpty()
             if !(await released.value) {
@@ -285,6 +286,7 @@ final class AppModel {
         identityEpoch += 1
         signingOutAll = true
         defer { signingOutAll = false }
+        (Providers.get("mullvad") as? Mullvad)?.discardPendingRelease()
         let all = accounts
         // Devices AirVPN added for unbraid whose removal is still owed: read before the files go (the record holds the
         // API key that removes them, so it is deleted with the other credentials), then removed with the releases.
@@ -1101,10 +1103,15 @@ final class AppModel {
     /// VPN has already released that session, and a second release would fail and warn for nothing.
     /// Claimed before the first wait, so of two overlapping releases only the first calls the provider and warns; the
     /// other waits for its outcome.
-    private func release(_ p: any Provider, _ blob: String) async -> Bool {
+    private func release(_ p: any Provider, _ blob: String, rememberFailure: Bool = false) async -> Bool {
         let digest = releaseKey(p.id, blob)
         if let running = releases[digest] { _ = await running.value; return true }
-        let task = Task { await p.signOut(blob) }
+        let mullvad = p as? Mullvad
+        let generation = rememberFailure ? mullvad?.releaseGeneration : nil
+        let task = Task {
+            if let mullvad { return await mullvad.signOut(blob, rememberingAt: generation) }
+            return await p.signOut(blob)
+        }
         releases[digest] = task
         return await task.value
     }

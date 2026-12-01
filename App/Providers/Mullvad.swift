@@ -142,17 +142,18 @@ nonisolated struct Mullvad: Provider {
         let token = try await accessToken(n, fresh: true).token
         let keys = WgKeys.generate()
         var reply: (Int, Data)?
+        let blob: String
         do {
             let r = try await Self.retried("/accounts/v1/devices", bearer(token)) { url, h in
                 try await post(url, #"{"pubkey":"\#(keys.publicKey)","hijack_dns":false}"#, h)
             }
             reply = r
-            return try Self.device(r, n, keys.privateKey)
+            blob = try Self.device(r, n, keys.privateKey)
         } catch let e as AuthError {
             throw e
         } catch {
             // Lost in transit, too large, or not as expected: Mullvad may have registered the device all the same.
-            guard let blob = await adopted(token, n, keys) else {
+            guard let adopted = await adopted(token, n, keys) else {
                 // A reply that arrived with a 201 says Mullvad made this device, even when its body can't be read and the
                 // device list can't hand it back: the slot may be taken, so say so and point at the device page. A body
                 // that named the device still lets this Mac give the slot back rather than strand it (09cdf0d).
@@ -161,24 +162,85 @@ nonisolated struct Mullvad: Provider {
                 throw AuthError("Mullvad took this device but its reply couldn't be used. Check its devices on mullvad.net, then try again",
                                 url: deviceURL)
             }
-            return blob
+            blob = adopted
         }
+        await retryPendingRelease(blob, token)
+        return blob
+    }
+
+    private final class PendingRelease: @unchecked Sendable {
+        let lock = NSLock()
+        var generation = 0
+        var device: (account: String, id: String)?
+        var tasks: [UUID: Task<Void, Never>] = [:]
+    }
+    private let pendingRelease = PendingRelease()
+
+    var releaseGeneration: Int { pendingRelease.lock.withLock { pendingRelease.generation } }
+
+    func discardPendingRelease() {
+        let tasks = pendingRelease.lock.withLock {
+            pendingRelease.generation += 1
+            pendingRelease.device = nil
+            let tasks = pendingRelease.tasks
+            pendingRelease.tasks.removeAll()
+            return tasks
+        }
+        for task in tasks.values { task.cancel() }
     }
 
     @concurrent func signOut(_ account: String) async -> Bool {
+        await signOut(account, rememberingAt: releaseGeneration)
+    }
+
+    @concurrent func signOut(_ account: String, rememberingAt generation: Int?) async -> Bool {
+        guard let a = try? Self.account(account) else { return false }
+        defer { Self.tokens.forget(a.account) }
+        let released: Bool
         do {
-            let a = try Self.account(account)
-            defer { Self.tokens.forget(a.account) }
             let reply = try await Self.retried("/auth/v1/token", [:]) { url, h in
                 try await post(url, #"{"account_number":"\#(a.account)"}"#, h)
             }
             // An account Mullvad no longer knows has no device slot left to free.
             if Self.accountGone(reply) { return true }
-            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(a.deviceId))", bearer(try Self.token(reply))) { url, h in
-                try await Http.delete(url, headers: h, credentials: true)
+            released = await release(a.deviceId, try Self.token(reply))
+        } catch { released = Self.released(despite: error) }
+        if !released, let generation {
+            pendingRelease.lock.withLock {
+                if generation == pendingRelease.generation { pendingRelease.device = (a.account, a.deviceId) }
             }
-            return true
-        } catch { return Self.released(despite: error) }
+        }
+        return released
+    }
+
+    private func retryPendingRelease(_ blob: String, _ token: String) async {
+        let (old, generation) = pendingRelease.lock.withLock {
+            let result = (pendingRelease.device, pendingRelease.generation)
+            pendingRelease.device = nil
+            return result
+        }
+        guard let old, let current = try? Self.account(blob), old.account == current.account,
+              !old.id.isEmpty, !current.deviceId.isEmpty, old.id != current.deviceId,
+              let data = try? await Self.retried("/accounts/v1/devices", bearer(token), { try await get($0, $1, true) }),
+              let devices = try? JSON.decode([DeviceReply].self, data, "Mullvad"),
+              devices.contains(where: { $0.id == current.deviceId }), devices.contains(where: { $0.id == old.id }) else { return }
+        let id = UUID()
+        let cleanup = pendingRelease.lock.withLock { () -> Task<Void, Never>? in
+            guard generation == pendingRelease.generation, !Task.isCancelled else { return nil }
+            let task = Task {
+                guard !Task.isCancelled else { return }
+                _ = await release(old.id, token)
+            }
+            pendingRelease.tasks[id] = task
+            return task
+        }
+        guard let cleanup else { return }
+        await withTaskCancellationHandler {
+            await cleanup.value
+        } onCancel: {
+            cleanup.cancel()
+        }
+        pendingRelease.lock.withLock { pendingRelease.tasks[id] = nil }
     }
 
     /// The token call's own answer to an account number Mullvad doesn't have (deleted, or expired and purged).
@@ -328,7 +390,10 @@ nonisolated struct Mullvad: Provider {
     /// the rule sign-out's release uses too). Never a device `adopted` matched by public key: that one is in use.
     private func release(_ id: String, _ token: String) async -> Bool {
         do {
-            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(id))", bearer(token)) { try await remove($0, $1) }
+            _ = try await Self.retried("/accounts/v1/devices/\(Http.enc(id))", bearer(token)) { url, headers in
+                try Task.checkCancellation()
+                return try await remove(url, headers)
+            }
             return true
         } catch { return Self.released(despite: error) }
     }
@@ -542,7 +607,8 @@ nonisolated struct Mullvad: Provider {
         guard let r = l.listed.first(where: { $0.hostname == p.host }) ?? l.listed.first(where: { $0.ip == p.ip }) else {
             throw Catalog.Gone(provider: "Mullvad", server: p.name)
         }
-        // Still listed, with a key that isn't one: worth trying again later, not gone.
+        if r.hostname == p.host, r.publicKey.allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: p.name) }
+        // A nonblank malformed key can be a transient list problem.
         guard validWgKey(r.publicKey) else { throw Fail("\(p.name) can't be reached right now") }
         return server(r, l)
     }
@@ -590,7 +656,8 @@ nonisolated extension Mullvad.Relay {
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         self.init(hostname: try c.decode(String.self, forKey: .hostname), location: try c.decode(String.self, forKey: .location), active: c.flag(.active, absent: true, wrong: false),
-                  ip: try c.decode(String.self, forKey: .ip), publicKey: try c.decode(String.self, forKey: .publicKey), inCountry: c.flag(.inCountry, absent: true, wrong: false), weight: c(.weight, 0), owned: c(.owned, false))
+                  ip: try c.decode(String.self, forKey: .ip), publicKey: try c.decodeIfPresent(String.self, forKey: .publicKey) ?? "",
+                  inCountry: c.flag(.inCountry, absent: true, wrong: false), weight: c(.weight, 0), owned: c(.owned, false))
     }
 }
 

@@ -82,6 +82,32 @@ final class KeySourcesTests: XCTestCase {
         XCTAssertTrue(cat.flatMap(\.ips).contains(l.server.ip))
     }
 
+    func testSurfsharkBlankKeyBlocksOnlyItsPinUntilTheKeyReturns() async throws {
+        let key = F.key
+        let body = #"""
+        [{"country":"Netherlands","connectionName":"blank.example","pubKey":" ","load":0},
+         {"country":"Netherlands","connectionName":"healthy.example","pubKey":"\#(key)","load":1}]
+        """#
+        var p = F.surfshark()
+        p.live = { Data(body.utf8) }
+        p.catalogue = {
+            [Catalog.Entry(vpn: "wireguard", country: "Netherlands", hostname: "blank.example", ips: ["198.51.100.1"]),
+             Catalog.Entry(vpn: "wireguard", country: "Netherlands", hostname: "healthy.example", ips: ["198.51.100.2"])]
+        }
+        let account = try await p.signIn(["key": F.priv])
+        let pin = Server(name: "blank", host: "blank.example", ip: "198.51.100.1", publicKey: key, load: 0)
+        let pinned = Location(provider: p.id, pinned: pin)
+        do {
+            _ = try await p.connect(pinned, account)
+            XCTFail("Expected a retryable block for the blank key")
+        } catch { XCTAssertTrue(error is Catalog.UnusableKey, "\(error)") }
+        let servers = try await p.servers(Location(provider: p.id), account, limit: 2)
+        XCTAssertEqual(servers.map(\.host), ["healthy.example"])
+        p.live = { Data(body.replacingOccurrences(of: #""pubKey":" ""#, with: #""pubKey":"\#(key)""#).utf8) }
+        let recovered = try await p.connect(pinned, account)
+        XCTAssertEqual(recovered.server.host, pin.host)
+    }
+
     func testSurfsharkDropsMalformedKeysBeforeKeepingList() throws {
         let body = Fixture.text("surfshark_clusters.json")
         let first = try XCTUnwrap(Surfshark.parse(F.data(body)).first)

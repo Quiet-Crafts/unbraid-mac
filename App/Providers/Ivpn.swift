@@ -448,7 +448,8 @@ nonisolated struct Ivpn: Provider {
             if let l, !l.wireguard.isEmpty {
                 guard let (g, h) = l.match(Location(provider: "ivpn"), listed: true).first(where: { $0.1.hostname.caseInsensitiveCompare(pinned.host) == .orderedSame })
                 else { throw Catalog.Gone(provider: "IVPN", server: pinned.name) }
-                // Still listed, with a key or resolver that isn't one: worth trying again later, not gone.
+                if h.publicKey.allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: pinned.name) }
+                // A nonblank malformed key or unusable resolver can be a transient list problem.
                 guard h.valid else { throw Fail("\(pinned.name) can't be reached right now") }
                 (sv, dns) = (server(g, h), String(h.localIp.prefix { $0 != "/" }))
                 disguise = Self.disguise(l, h); hop = h.multihopPort
@@ -497,7 +498,7 @@ nonisolated extension Ivpn.Host {
     init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         self.init(hostname: try c.decode(String.self, forKey: .hostname), host: try c.decode(String.self, forKey: .host),
-                  publicKey: try c.decode(String.self, forKey: .publicKey), localIp: try c.decode(String.self, forKey: .localIp), load: c(.load, 0.0),
+                  publicKey: try c.decodeIfPresent(String.self, forKey: .publicKey) ?? "", localIp: try c.decode(String.self, forKey: .localIp), load: c(.load, 0.0),
                   isp: (try? c.decodeIfPresent(String.self, forKey: .isp)) ?? nil,
                   v2ray: (try? c.decodeIfPresent(String.self, forKey: .v2ray)) ?? nil,
                   multihopPort: (try? c.decodeIfPresent(Int.self, forKey: .multihopPort)) ?? nil)
