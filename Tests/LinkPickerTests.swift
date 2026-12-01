@@ -404,6 +404,54 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertNotNil(plain.blocked["1"])
     }
 
+    /// A tunnel that ran plain is refused once the provider page asks for a disguise, so a failed change never keeps or
+    /// brings it back (`Connection.recover`); turning the disguise off again, or a tunnel that is already disguised,
+    /// refuses nothing. Only the plain routes go: two routes on one server keep the disguised one.
+    func testAPlainTunnelIsRefusedWhenThePageAsksForADisguise() {
+        let a = self.a
+        func ivpn(_ id: String, _ cc: String) -> Route { Route(id: id, loc: Location(provider: "ivpn", countryCode: cc)) }
+        let data = Disguise(vmess: Vmess(server: "149.22.83.102", port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98"), wgPort: 15351)
+        guard case .wg(let server, var plain, let ports, let entries) = link(a) else { return XCTFail("no tunnel") }
+        plain.disguise = data
+        // Picked while Disguise was off: its server has the V2Ray data, and it still runs plain.
+        let ranPlain = Link.wg(server, plain, ports: ports, entries: entries)
+        var hop = plain
+        hop.vmess = data.vmess
+        let disguised = Link.wg(server, hop, ports: ports, entries: entries)
+        func saved(_ routes: [Route], _ on: Bool) -> Setup {
+            Setup(routes: routes, defaultRoute: routes[0].id, apps: [:], opts: on ? ["ivpn": ["disguise": "on"]] : [:])
+        }
+        let off = saved([ivpn("1", "NL")], false)
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: saved([ivpn("1", "NL")], true), links: ["1": ranPlain]), ["1"])
+        // Disguise off on the page, or a tunnel that is already disguised: nothing to refuse.
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: off, links: ["1": ranPlain]), [])
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: saved([ivpn("1", "NL")], true), links: ["1": disguised]), [])
+        // An imported tunnel is never disguised, whatever its provider's page asks.
+        var imported = saved([ivpn("1", "NL")], true)
+        imported.routes = [Route(id: "1", wg: WgPeer(name: "mine", privateKey: "p", address: [], publicKey: "k", endpoint: "1.2.3.4:51820", allowedIps: []))]
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: imported, links: ["1": ranPlain]), [])
+        // Two routes on one server: the plain one is refused, the disguised one keeps running.
+        let both = saved([ivpn("1", "NL"), ivpn("2", "NL")], true)
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: both, links: ["1": ranPlain, "2": disguised]), ["1"])
+    }
+
+    /// A Via exit whose entry ran plain is refused with it, never sent through that plain tunnel.
+    func testAViaExitWhoseEntryRanPlainIsRefusedWithIt() {
+        let a = self.a
+        let entry = Route(id: "entry", loc: Location(provider: "ivpn", countryCode: "NL"))
+        let exit = Route(id: "exit", loc: Location(provider: "ivpn", countryCode: "DE"), via: "entry")
+        let off = Setup(routes: [entry, exit], defaultRoute: "exit", apps: [:])
+        var on = off
+        on.opts = ["ivpn": ["disguise": "on"]]
+        guard case .wg(let server, var peer, let ports, let entries) = link(a) else { return XCTFail("no tunnel") }
+        let plain = Link.wg(server, peer, ports: ports, entries: entries)
+        peer.vmess = Vmess(server: "149.22.83.102", port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98")
+        let disguised = Link.wg(server, peer, ports: ports, entries: entries)
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: on, links: ["entry": plain, "exit": disguised]), ["entry", "exit"])
+        // Both disguised: nothing to refuse.
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: on, links: ["entry": disguised, "exit": disguised]), [])
+    }
+
     func testOfflineImportsStillApplyPortsAndBlockClashes() async throws {
         guard case .wg(_, var peer, _, _) = link(a) else { return XCTFail() }
         peer.mtu = 1280

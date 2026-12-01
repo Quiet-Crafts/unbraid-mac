@@ -421,6 +421,21 @@ nonisolated enum LinkPicker {
         return peer.disguise != nil
     }
 
+    /// The routes of [saved] whose tunnel in [links] is plain WireGuard although [saved]'s provider page asks for a
+    /// disguise now, plus every Via exit whose entry is one of them (it would go through that plain tunnel). [links] is
+    /// what is about to be kept, restored or replayed. A tunnel is made disguised only by the setup it is compiled with
+    /// (`ported`), so one that ran while Disguise was off is plain however much V2Ray data its server has, and says so
+    /// itself: its peer has no V2Ray hop. A route without a WireGuard tunnel, an imported one, or one whose provider page
+    /// has Disguise off complies.
+    static func plainRoutes(saved: Setup, links: [String: Link]) -> Set<String> {
+        let active = saved.activeRoutes
+        let plain = Set(active.filter { r in
+            guard !r.imported, saved.opt(r.loc.provider, "disguise") == "on", case .wg(_, let peer, _, _)? = links[r.id] else { return false }
+            return peer.vmess == nil
+        }.map(\.id))
+        return plain.union(active.filter { $0.via.map(plain.contains) == true }.map(\.id))
+    }
+
     /// The same from a provider's raw options (the cached tunnel that stands in for a failed lookup): only IVPN has Disguise.
     static func disguised(_ opts: [String: String], _ r: Route, _ l: Link) -> Bool {
         guard !r.imported, r.loc.provider == "ivpn", opts["disguise"] == "on", case .wg(_, let peer, _, _) = l else { return true }

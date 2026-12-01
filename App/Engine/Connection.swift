@@ -2309,6 +2309,12 @@ final class Connection {
                 }
                 input.probe = newProbe()
                 input.tsLoginPending = input.tsLoginPending && tsLoginPending
+                // Never a plainer recovery: a tunnel that ran plain for a provider whose page asks for a disguise now
+                // (`LinkPicker.plainRoutes`) is refused here, rather than kept or brought back plain. Judged by the
+                // setup saved now, never by a stand-in for one the keychain won't open yet.
+                if !store.setupStandIn {
+                    input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links))
+                }
                 let json = try await Self.compile(input).get()
                 guard g == generation else { return .off }
                 // A sign-out meanwhile (a partial one bumps no generation): a route holding its account never comes back.
