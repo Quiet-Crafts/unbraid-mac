@@ -355,6 +355,41 @@ final class EngineSimTests: XCTestCase {
         XCTAssertEqual(directCode, "200", direct.described)
     }
 
+    func testFallbackRefusesLANForProxyAppsAndDefaultFollowers() throws {
+        for level in [KillLevel.home, .internet] {
+            var s = setup(killLevel: level)
+            s.routes.append(Route(id: "proxy", socks5: Socks5Profile(name: "Proxy", host: "203.0.113.1", port: 1080, item: "test-proxy"), hue: 4))
+            s.apps[alpha] = "proxy"
+            s.defaultRoute = "proxy"
+            let i = input(s)
+            let config = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
+            let sim = try EngineSim.start(config: config, input: i)
+            defer { sim.stop() }
+            for app in [alpha, omega] {
+                let result = try sim.lan(app)
+                XCTAssertFalse(result.refusedBy.isEmpty, "\(level) \(app): \(result.described)")
+                XCTAssertEqual(result.outbound, "")
+            }
+            XCTAssertEqual(try sim.lan(delta).outbound, "direct", "the VPN app keeps the LAN")
+        }
+    }
+
+    func testFallbackRefusesRemoteHomeForExplicitBlock() throws {
+        var s = setup(killLevel: .internet)
+        s.defaultRoute = DIRECT
+        s.apps = [beta: BLOCK]
+        // This Home subnet also matches the simulator's ordinary LAN address.
+        s.home.wg = WgPeer(name: "Home", privateKey: "", address: [], publicKey: "", endpoint: "home.example:51820", allowedIps: ["192.168.0.0/16"])
+        let i = input(s)
+        let config = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
+        let sim = try EngineSim.start(config: config, input: i)
+        defer { sim.stop() }
+        let result = try sim.lan(beta)
+        XCTAssertFalse(result.refusedBy.isEmpty, result.described)
+        XCTAssertEqual(result.outbound, "")
+        XCTAssertEqual(try sim.lan(gamma).outbound, "direct", "an app on Direct can reach this LAN address")
+    }
+
     func testAPauseConfigKeepsBlockedAppsBlocked() throws {
         let s = setup()
         let sim = try EngineSim.start(input(paused(s)))

@@ -2329,7 +2329,8 @@ final class Connection {
                 // (`LinkPicker.plainRoutes`) is refused here, rather than kept or brought back plain. Judged by the
                 // setup saved now, never by a stand-in for one the keychain won't open yet.
                 if !store.setupStandIn {
-                    input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links))
+                    let routes = input.setup.activeRoutes(tailnet: input.websiteDomain)
+                    input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links, replaying: routes))
                 }
                 let json = try await Self.compile(input).get()
                 guard g == generation else { return .off }

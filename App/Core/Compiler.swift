@@ -56,14 +56,13 @@ nonisolated enum Compiler {
         /// Proxy server passwords by keychain item (`Socks5Profile.item`). Nil: this caller runs no proxy server, and every
         /// proxy route is refused (`waitingProxies`).
         var socks5: [String: String]? = nil
-        /// The patterns of apps a stale copy's fallback holds offline (`staleFallback`): a hold isn't a Block the user set,
-        /// so each keeps the local network where a Block has only what the kill switch's level gives it. Lookups are
-        /// refused as for a Block.
-        var held: [String] = []
-        /// Explicit blocks take precedence over overlapping fallback holds.
-        var fallbackBlocks: [String] = []
-        /// Remote Home networks retained only to stop held apps sending them Direct.
-        var fallbackHome: [String] = []
+        var fallback: FallbackRules? = nil
+    }
+
+    /// Process patterns and remote subnets from the saved setup, used only while compiling a stale fallback.
+    struct FallbackRules: Sendable {
+        var vpn: [String] = [], proxies: [String] = [], blocks: [String] = []
+        var home: [String]
     }
 
     /// Where an input's website domain comes from (`Input.siteDomain`): its setup's Home, or a domain given whole, none
@@ -225,27 +224,37 @@ nonisolated enum Compiler {
     /// go out as they did, and the fallback still refuses nothing wholesale: with Direct as the default only the apps on a
     /// route of their own are held.
     /// A hold is not a Block the user set: it keeps the local network where a Block has only what the kill switch's level
-    /// gives it (`Input.held`), as the app would have reached the printer had its route run.
+    /// gives it. A proxy that can't run refuses local traffic too.
     static func staleFallback(_ setup: Setup, selfPattern: String, apps: [String: [String]]) throws -> String {
         var prefs = setup.prefs
         prefs.filter = Filter(); prefs.customDns = []
-        // Where an app the setup doesn't name goes: the default route, which with a VPN default is no way out either.
-        func held(_ key: String) -> Bool { (setup.apps[key] ?? setup.defaultRoute) != DIRECT }
         var s = Setup(routes: [], defaultRoute: DIRECT, apps: [:], favorites: [], home: Home(), prefs: prefs, servers: [])
-        // Only apps here get a rule (`apps`, by their patterns); a key with none (not installed, found nowhere) adds nothing.
-        // A Block the user set and an app held here are refused alike, but only a hold keeps the local network.
-        var local: [String] = [], explicitBlocks: [String] = []
-        for key in Set(apps.keys).union(setup.apps.keys) where held(key) {
+        let proxies = Set(setup.routes.filter { $0.socks5 != nil }.map(\.id))
+        let home = (setup.home.tailscale ? homeSubnets(setup) : []) + (setup.home.wg.map(homeCidrs) ?? [])
+        var fallback = FallbackRules(home: home)
+        for key in apps.keys.sorted() {
+            let id = setup.apps[key] ?? setup.defaultRoute
+            guard id != DIRECT else { continue }
             s.apps[key] = BLOCK
-            if setup.apps[key] == BLOCK { explicitBlocks += apps[key] ?? [] }
-            else { local += apps[key] ?? [] }
+            let patterns = apps[key] ?? []
+            if proxies.contains(id) { fallback.proxies += patterns }
+            else if id == BLOCK { fallback.blocks += patterns }
+            else { fallback.vpn += patterns }
         }
         // Only the websites whose rules apply (`Sites.applied`): one normal compilation ignores (a name on the own network
         // or in a Tailscale network) is no website rule at all there, and must not become a Block here.
-        s.sites = Sites.applied(setup).filter { $0.value != DIRECT }.mapValues { _ in BLOCK }
-        let home = (setup.home.tailscale ? homeSubnets(setup) : []) + (setup.home.wg.map(homeCidrs) ?? [])
-        return try compile(Input(setup: s, links: [:], apps: apps.filter { s.apps[$0.key] != nil }, selfPattern: selfPattern, tsSuffix: nil, probe: nil,
-                                held: local.sorted(), fallbackBlocks: explicitBlocks.sorted(), fallbackHome: home))
+        let sites = Sites.applied(setup)
+        let held = sites.filter { $0.value != DIRECT }
+        s.sites = held.mapValues { _ in BLOCK }
+        for (name, id) in sites where id == DIRECT && held.keys.contains(where: { Sites.under(name, $0) }) {
+            s.sites[name] = DIRECT
+        }
+        let json = try compile(Input(setup: s, links: [:], apps: apps.filter { s.apps[$0.key] != nil }, selfPattern: selfPattern, tsSuffix: nil, probe: nil,
+                                     fallback: fallback))
+        // A permanent rejection must take the empty-fallback path in Connection.noteSetup, so the new stamp still arrives.
+        let checked = try ConfigVet.check(json)
+        guard ConfigVet.isFallback(checked, blocks: true) else { throw Fail("The stale fallback was refused") }
+        return json
     }
 
     /// The system resolver: its lookups are everyone's, so a deny-all never refuses it as an app (see `othersRefused`).
@@ -478,20 +487,20 @@ nonisolated enum Compiler {
         // they are refused here, lost either way.
         if !tunnels.isEmpty { rules.append(["inbound": J.strings(tunnels), "action": "reject"]) }
         rules.append(["ip_cidr": J.strings(Array(ConfigVet.fakeRanges.dropFirst())), "action": "reject", "no_drop": true])
-        // A fallback's holds (`Input.held`) are not Blocks the user set: with local access on and the kill switch up they
-        // reach the local network, as they would had their route run (an app on a route that can't run keeps it too,
-        // below). Everything else from them is refused with the Blocks. Never DNS, though: a resolver on the local network
-        // would answer, a channel to the internet. With local access off, or the kill switch off as `blockedAppsReachLAN`
-        // has it, a hold keeps nothing there — and the note stays as small as it was.
-        if !p.i.held.isEmpty, s.prefs.lan, s.prefs.killSwitch {
-            if !s.prefs.blockedAppsReachLAN, !p.i.fallbackBlocks.isEmpty {
-                rules.append(["process_path_regex": J.strings(p.i.fallbackBlocks), "action": "reject"])
+        // A held VPN app keeps the printer. Proxy apps never do, and a remote Home subnet must win over
+        // either LAN allowance, including the one a Block receives at the Internet kill-switch level.
+        if let f = p.i.fallback, s.prefs.lan, s.prefs.killSwitch {
+            if !f.proxies.isEmpty { rules.append(["process_path_regex": J.strings(f.proxies), "action": "reject"]) }
+            if !f.home.isEmpty {
+                rules += p.blocked.map { ["process_path_regex": $0, "ip_cidr": J.strings(f.home), "action": "reject"] }
             }
-            rules.append(["process_path_regex": J.strings(p.i.held), "port": [53, 853], "action": "reject"])
-            if !p.i.fallbackHome.isEmpty {
-                rules.append(["process_path_regex": J.strings(p.i.held), "ip_cidr": J.strings(p.i.fallbackHome), "action": "reject"])
+            if !f.vpn.isEmpty {
+                if !s.prefs.blockedAppsReachLAN, !f.blocks.isEmpty {
+                    rules.append(["process_path_regex": J.strings(f.blocks), "action": "reject"])
+                }
+                rules.append(["process_path_regex": J.strings(f.vpn), "port": [53, 853], "action": "reject"])
+                rules.append(["process_path_regex": J.strings(f.vpn), "ip_cidr": J.strings(lan + lan6), "outbound": "direct"])
             }
-            rules.append(["process_path_regex": J.strings(p.i.held), "ip_cidr": J.strings(lan + lan6), "outbound": "direct"])
         }
         if s.prefs.blockedAppsReachLAN {
             rules += p.blocked.map { ["process_path_regex": $0, "port": [53, 853], "action": "reject"] }
@@ -727,8 +736,11 @@ nonisolated enum Compiler {
         // First the blocked websites: a block holds before every exception below, on the local network and in the
         // tailnet too, and under a website with a route of its own. A name under it with a route of its own that applies
         // is left out of it, to its own rule (the most specific wins, as in routing).
-        let routed = p.sites.filter { $0.id != BLOCK }.flatMap { Self.names($0.match) }
-        for (id, match) in p.sites where id == BLOCK {
+        // A stale fallback has only Direct and Block, with no tailnet resolver. Its Direct exceptions can go
+        // beside their parents in specificity order, using the simple DNS rules the fallback validator accepts.
+        let laterSites = p.i.fallback == nil ? p.sites.filter { $0.id != BLOCK } : []
+        let routed = laterSites.flatMap { Self.names($0.match) }
+        for (id, match) in p.sites where id == BLOCK || p.i.fallback != nil {
             let names = Self.names(match)
             site(id, match, except: routed.filter { r in names.contains { r.hasSuffix("." + $0) } })
         }
@@ -745,7 +757,7 @@ nonisolated enum Compiler {
         // With LAN access off too: it decides which apps reach those devices, not whose resolver names them.
         rules.append(["query_type": ["PTR"], "domain_suffix": J.strings(localReverse), "server": "local"])
         // Then the websites with a route of their own or Direct, the most specific first as in routing.
-        for (id, match) in p.sites where id != BLOCK { site(id, match) }
+        for (id, match) in laterSites { site(id, match) }
         rules.append(["query_type": ["A", "AAAA"], "server": "fake", "rewrite_ttl": 1])
         // Other query types (HTTPS, SVCB, TXT, SRV…) go to the asking app's own route, not the default one.
         for (id, match) in p.perApp where id != BLOCK {

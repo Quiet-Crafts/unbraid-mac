@@ -459,14 +459,14 @@ nonisolated enum LinkPicker {
         return peer.disguise != nil
     }
 
-    /// The routes of [saved] whose tunnel in [links] is plain WireGuard although [saved]'s provider page asks for a
-    /// disguise now, plus every Via exit whose entry is one of them (it would go through that plain tunnel). [links] is
-    /// what is about to be kept, restored or replayed. A tunnel is made disguised only by the setup it is compiled with
+    /// Check the provider and Via entry of each replayed route against the currently saved Disguise preference.
+    /// A plain entry also disqualifies its exits. When the route definitions are still current, the linked routes
+    /// can be read from [saved], even if its default has changed. A tunnel is made disguised only by the setup it is compiled with
     /// (`ported`), so one that ran while Disguise was off is plain however much V2Ray data its server has, and says so
     /// itself: its peer has no V2Ray hop. A route without a WireGuard tunnel, an imported one, or one whose provider page
     /// has Disguise off complies.
-    static func plainRoutes(saved: Setup, links: [String: Link]) -> Set<String> {
-        let active = saved.activeRoutes
+    static func plainRoutes(saved: Setup, links: [String: Link], replaying routes: [Route]? = nil) -> Set<String> {
+        let active = routes ?? saved.routes.filter { links[$0.id] != nil }
         let plain = Set(active.filter { r in
             guard !r.imported, saved.opt(r.loc.provider, "disguise") == "on", case .wg(_, let peer, _, _)? = links[r.id] else { return false }
             return peer.vmess == nil
@@ -636,7 +636,7 @@ nonisolated enum LinkPicker {
                 var loc = asked
                 loc.pinned = server
                 let candidate = try await p.connect(loc, acc, opts: opts)
-                if dialable(candidate) { other = candidate }
+                if dialable(candidate), disguised(opts, r, candidate) { other = candidate }
             }
         } catch let error as AuthError { throw error }
         catch is CancellationError { throw CancellationError() }

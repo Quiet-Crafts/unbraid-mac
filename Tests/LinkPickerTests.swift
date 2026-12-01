@@ -523,6 +523,61 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(LinkPicker.plainRoutes(saved: on, links: ["entry": disguised, "exit": disguised]), [])
     }
 
+    func testRecoveryRefusesPlainRoutesAfterSwitchingTheDefault() {
+        let entry = Route(id: "entry", loc: Location(provider: "ivpn", countryCode: "NL"))
+        let exit = Route(id: "exit", loc: Location(provider: "fake", countryCode: "DE"), via: entry.id)
+        let next = route("next")
+        for oldDefault in [entry.id, exit.id] {
+            let ran = Setup(routes: [entry, exit, next], defaultRoute: oldDefault, apps: [:])
+            var saved = ran
+            saved.defaultRoute = next.id
+            saved.opts = ["ivpn": ["disguise": "on"]]
+            let links = oldDefault == entry.id ? [entry.id: link(a)] : [entry.id: link(a), exit.id: link(b)]
+            XCTAssertEqual(Set(saved.activeRoutes.map(\.id)), [next.id])
+            XCTAssertEqual(LinkPicker.plainRoutes(saved: saved, links: links), Set(links.keys))
+            XCTAssertTrue(LinkPicker.plainRoutes(saved: ran, links: links).isEmpty)
+        }
+    }
+
+    func testRecoveryUsesTheReplayedProviderAndViaEvenAfterTheirRoutesAreEdited() {
+        let entry = Route(id: "entry", loc: Location(provider: "ivpn", countryCode: "NL"))
+        let exit = Route(id: "exit", loc: Location(provider: "fake", countryCode: "DE"), via: entry.id)
+        let ran = Setup(routes: [entry, exit], defaultRoute: exit.id, apps: [:])
+        var saved = ran
+        saved.routes = [route(entry.id), route("next")]
+        saved.defaultRoute = "next"
+        saved.opts = ["ivpn": ["disguise": "on"]]
+        let links = [entry.id: link(a), exit.id: link(b)]
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes), [entry.id, exit.id])
+        saved.opts = [:]
+        XCTAssertTrue(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes).isEmpty)
+    }
+
+    func testDisguisedRoutesShareTheCapableHostWhenTheAlternativeIsPlain() async throws {
+        struct Mixed: Provider {
+            let first: Link, second: Link
+            let id = "ivpn", name = "IVPN", help = ""
+            let fields: [Field] = []
+            func signIn(_ input: [String: String]) async throws -> String { "acc" }
+            func countries(_ account: String) async throws -> [Country] { [] }
+            func connect(_ loc: Location, _ account: String) async throws -> Link { loc.pinned == second.server ? second : first }
+            func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] { [first.server, second.server] }
+        }
+        guard case .wg(let server, var peer, let ports, let entries) = link(a) else { return XCTFail() }
+        peer.disguise = Disguise(vmess: Vmess(server: a.ip, port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98"), wgPort: 15351)
+        let provider = Mixed(first: .wg(server, peer, ports: ports, entries: entries), second: link(b))
+        let loc = Location(provider: "ivpn", countryCode: "NL")
+        var s = setup(Route(id: "1", loc: loc), Route(id: "2", loc: loc))
+        s.opts = ["ivpn": ["disguise": "on"]]
+        let result = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: ["ivpn": "acc"], last: [:]) { _ in provider }
+        XCTAssertTrue(result.blocked.isEmpty)
+        for id in ["1", "2"] {
+            guard case .wg(let picked, let applied, _, _)? = result.links[id] else { return XCTFail("missing route \(id)") }
+            XCTAssertEqual(picked, a)
+            XCTAssertEqual(applied.vmess, peer.disguise?.vmess)
+        }
+    }
+
     func testOfflineImportsStillApplyPortsAndBlockClashes() async throws {
         guard case .wg(_, var peer, _, _) = link(a) else { return XCTFail() }
         peer.mtu = 1280

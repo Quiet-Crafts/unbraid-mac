@@ -172,9 +172,13 @@ final class PromisesTests: XCTestCase {
             "setup": "gen", "links": "gen", "blocked": "gen", "apps": "gen", "remembered": "gen", "selfPattern": "gen",
             "tsSuffix": "gen", "probe": "gen (its own path: batch 2)", "ownerless": "gen", "tsLoginPending": "gen (sign-in hosts walk: batch 2)",
             "portStep": "ports step: batch 4", "siteDomain": "gen (and the named case below)", "socks5": "gen",
-            "held": "only a stale copy's fallback holds apps: FallbackConfigTests",
-            "fallbackBlocks": "only a stale copy's fallback preserves explicit blocks: FallbackConfigTests",
-            "fallbackHome": "only a stale copy's fallback guards remote Home networks: FallbackConfigTests",
+            "fallback": "stale copy only: FallbackRules below",
+        ],
+        "FallbackRules": [
+            "vpn": "held VPN apps keep LAN access: FallbackConfigTests",
+            "blocks": "explicit blocks follow the kill-switch level: FallbackConfigTests",
+            "proxies": "a held proxy app cannot use the LAN: EngineSimTests",
+            "home": "remote Home subnets are refused before LAN access: EngineSimTests",
         ],
         "Socks5Profile": [
             "name": "gen", "host": "gen", "port": "gen", "username": "gen", "item": "gen",
@@ -196,6 +200,7 @@ final class PromisesTests: XCTestCase {
         let input = Compiler.Input(setup: Setup(), links: [:], apps: [:], selfPattern: "", tsSuffix: nil)
         let actual = ["Setup": Self.stored(Setup()), "Prefs": Self.stored(Prefs()), "Home": Self.stored(Home()),
                       "Route": Self.stored(Route(id: "x")), "Input": Self.stored(input), "Location": Self.stored(Location()),
+                      "FallbackRules": Self.stored(Compiler.FallbackRules(home: [])),
                       "Socks5Profile": Self.stored(Socks5Profile(name: "", host: "", port: 0, item: ""))]
         for (type, names) in actual {
             let listed = Set(Self.fields[type, default: [:]].keys)

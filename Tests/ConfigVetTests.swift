@@ -987,6 +987,31 @@ final class FallbackConfigTests: XCTestCase {
         }
     }
 
+    func testFallbackKeepsDirectChildOfHeldWebsite() throws {
+        var s = Setup()
+        s.sites = ["example.com": s.defaultRoute, "login.example.com": DIRECT, "private.login.example.com": BLOCK]
+        let config = try ConfigVet.check(Compiler.staleFallback(s, selfPattern: me, apps: [:]))
+        XCTAssertTrue(ConfigVet.isFallback(config, blocks: true))
+        let walk = try EngineWalk(config)
+        for name in ["login.example.com", "www.login.example.com"] {
+            XCTAssertTrue(walk.connect(nil, name: name, ip: EngineWalk.fake).hasPrefix("exit:direct"), name)
+            XCTAssertEqual(walk.lookup(name, "A"), "server:fake", name)
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:local", name)
+        }
+        for name in ["example.com", "shop.example.com", "private.login.example.com"] {
+            XCTAssertEqual(walk.connect(nil, name: name, ip: EngineWalk.fake), "reject", name)
+            XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", name)
+        }
+    }
+
+    func testOversizedStaleFallbackCannotBePublished() {
+        var s = Setup()
+        s.apps = ["app": BLOCK]
+        // One synthetic pattern crosses the wire limit without a quadratic catalog-size fixture.
+        let pattern = "^/Applications/" + String(repeating: "a", count: 4 * 1024 * 1024) + "$"
+        XCTAssertThrowsError(try Compiler.staleFallback(s, selfPattern: me, apps: ["app": [pattern]]))
+    }
+
     func testAStaleCopysFallbackKeepsBlocksAndHoldsNoAccount() throws {
         let engine = try ProviderFixtures.engine()
         for p in prefs {
