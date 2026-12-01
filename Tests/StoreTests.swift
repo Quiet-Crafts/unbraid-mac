@@ -223,6 +223,47 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(links.isEmpty)
     }
 
+    /// One record this build can't decode (a later build's tunnel kind, a truncated value) leaves the others readable,
+    /// and the next write keeps it for the build that wrote it instead of deleting it with the rest.
+    func testOneUnreadableCachedTunnelLeavesTheOthersReadable() async throws {
+        let good = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(cached["mullvad|x|"]!))
+        let two: [String: Any] = ["mullvad|x|": good,
+                                  "mullvad|y|": ["hy2": ["_0": ["name": "se2", "host": "se2", "ip": "5.6.7.8", "publicKey": "k", "load": 0]]],
+                                  "mullvad|z|": "gone"]
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: two)))
+        let s = store()
+        s.account("mullvad", "A")
+        let links = await s.lastLinks()
+        XCTAssertEqual(links, cached)
+        s.rememberLinks(["mullvad|w|": cached["mullvad|x|"]!])
+        await settle()
+        let sealed = try XCTUnwrap(vault.read("links.bin"))
+        let kept = try JSONSerialization.jsonObject(with: sealed) as? [String: Any]
+        XCTAssertEqual(kept.map { Set($0.keys) } ?? [], ["mullvad|x|", "mullvad|y|", "mullvad|z|", "mullvad|w|"])
+        let again = await s.lastLinks()
+        XCTAssertEqual(again, ["mullvad|x|": cached["mullvad|x|"]!, "mullvad|w|": cached["mullvad|x|"]!])
+    }
+
+    /// A tunnel kept for an account that is no longer signed in can never be read again: the next write drops it, and
+    /// the record of the account that is signed in stays.
+    func testARecordOfAnAccountNoLongerSignedInIsDroppedOnTheNextWrite() async throws {
+        let s = store()
+        s.account("mullvad", "A")
+        let r = Route(id: "main", loc: Location(provider: "mullvad"))
+        let old = [LinkPicker.cacheKey(r, account: "A"): cached["mullvad|x|"]!]
+        s.rememberLinks(old)
+        await settle()
+        let before = await s.lastLinks()
+        XCTAssertEqual(before, old)
+        s.account("mullvad", "B")
+        let fresh = [LinkPicker.cacheKey(r, account: "B"): cached["mullvad|x|"]!]
+        s.rememberLinks(fresh)
+        await settle()
+        let after = await s.lastLinks()
+        XCTAssertEqual(after, fresh)
+    }
+
     func testCountryCacheReadsOldFormatAndPersistsPublication() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let old = Data(#"{"provider":"proton","countries":[]}"#.utf8)

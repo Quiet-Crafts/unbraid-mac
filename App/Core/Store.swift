@@ -379,23 +379,28 @@ final class Store {
     func lastLinks() async -> [String: Link] {
         // A file still awaiting deletion holds a signed-out setup's tunnels: never read back.
         if forgetting.contains("links.bin") || linksOwed { return [:] }
-        return await FileWork.shared.read { [vault] in Self.load(vault, "links.bin", [String: Link].self, nil) ?? [:] }
+        return await FileWork.shared.read { [vault] in Self.links(Self.rawLinks(vault)) }
     }
 
     /// Merges `add`, keeping only providers still signed in (a sign-out may have raced a connect). `from` are the
     /// accounts the tunnels were made with: one whose provider has since been signed out, or into another account, is
     /// dropped, not cached for that other account to fall back on.
     func rememberLinks(_ add: [String: Link], from used: [String: String]? = nil) {
-        let live = Set(accounts.keys)
-        let add = used.map { Self.current(add, made: $0, now: accounts) } ?? add
+        let live = Set(accounts.keys), owners = Self.owners(accounts), add = used.map { Self.current(add, made: $0, now: accounts) } ?? add
         // A file still awaiting deletion is never merged back in.
         let stale = forgetting.contains("links.bin"), epoch = forgetEpoch
         linksVersion += 1
         let version = linksVersion, owed = linksOwed
         FileWork.shared.submit { [vault, weak self] in
-            let previous = stale ? [:] : Self.load(vault, "links.bin", [String: Link].self, nil) ?? [:]
-            let merged = previous.merging(add) { $1 }.filter { live.contains(Self.provider($0.key)) }
-            let ok = (try? JSONEncoder().encode(merged)).map { vault.write("links.bin", $0) } ?? false
+            var ok = false
+            do {
+                // Over the records as they are on disk: one this build can't decode is kept for the build that wrote it,
+                // a record of an account that is no longer signed in can never be read again and goes.
+                var all = stale ? [:] : Self.rawLinks(vault)
+                for (key, link) in add { all[key] = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link)) }
+                let merged = all.filter { live.contains(Self.provider($0.key)) && Self.owned($0.key, by: owners) }
+                ok = vault.write("links.bin", try JSONSerialization.data(withJSONObject: merged, options: [.sortedKeys]))
+            } catch { Log.error("store: links not encoded") }
             if !ok && owed { _ = Self.delete(vault.dir, ["links.bin"]) }
             Task { @MainActor in
                 guard let self else { return }
@@ -406,6 +411,37 @@ final class Store {
                 }
             }
         }
+    }
+
+    /// `links.bin`'s records as they are on disk, whatever they hold.
+    private nonisolated static func rawLinks(_ vault: Sealed) -> [String: Any] {
+        guard let data = vault.read("links.bin"), let all = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [:] }
+        return all
+    }
+
+    /// The records that read, each judged on its own: one value this build can't decode (a kind a later build wrote, a
+    /// truncated one) leaves the rest usable, where the whole file read as nothing before.
+    nonisolated static func links(_ raw: [String: Any]) -> [String: Link] {
+        raw.compactMapValues { value in
+            // Fragments allowed: a record that isn't an object at all is one to drop, not a crash.
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed) else { return nil }
+            return (try? SavedDecoding.$strict.withValue(true) { try JSONDecoder().decode(Link.self, from: data) })
+                ?? (try? JSONDecoder().decode(Link.self, from: data))
+        }
+    }
+
+    /// The fingerprints `LinkPicker.cacheKey` puts in a cache key, for the accounts signed in now.
+    private nonisolated static func owners(_ accounts: [String: String]) -> Set<String> {
+        Set(accounts.values.map { String(Running.fingerprint($0).prefix(16)) })
+    }
+
+    /// A record whose key names an account that is not signed in can never be read again; one written before keys named
+    /// their account names none, and is left alone.
+    private nonisolated static func owned(_ cacheKey: String, by owners: Set<String>) -> Bool {
+        let parts = cacheKey.split(separator: "|", omittingEmptySubsequences: false)
+        guard parts.count > 1, parts[1].hasPrefix("@") else { return true }
+        let owner = parts[1].dropFirst()
+        return owner.isEmpty || owners.contains(String(owner))
     }
 
     private nonisolated static func provider(_ cacheKey: String) -> String { String(cacheKey.split(separator: "|").first ?? "") }
