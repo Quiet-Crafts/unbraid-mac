@@ -58,7 +58,8 @@ nonisolated let rawSession: URLSession = {
 /// Sign-in follows mullvad-api (github.com/mullvad/mullvadvpn-app): `POST auth/v1/token {account_number}` gives an
 /// `access_token`; `POST accounts/v1/devices {pubkey, hijack_dns}` with `Authorization: Bearer` returns 201 with the
 /// device `id` and `ipv4_address`. One device (one of the account's 5) serves every relay.
-/// Server list: `GET /public/relays/wireguard/v2`; port 51820 and DNS 10.64.0.1 as in Mullvad's own mullvad-wg.sh.
+/// Server list: `GET /public/relays/wireguard/v2`, or `GET /app/v1/relays` for Shadowsocks ingress.
+/// Port 51820 and DNS 10.64.0.1 as in Mullvad's own mullvad-wg.sh.
 /// Sign-out frees the slot: `DELETE accounts/v1/devices/{id}` (204) with a fresh token. A device reply lost in transit
 /// would orphan a slot, so any failure on the POST but a refusal is reconciled by listing `GET accounts/v1/devices` and adopting
 /// the entry with our public key.
@@ -105,11 +106,16 @@ nonisolated struct Mullvad: Provider {
         var inCountry = true
         var weight = 0
         var owned = false
-        enum CodingKeys: String, CodingKey { case hostname, location, active, ip = "ipv4_addr_in", publicKey = "public_key", inCountry = "include_in_country", weight, owned }
+        var ssExtra: [String] = []
+        enum CodingKeys: String, CodingKey {
+            case hostname, location, active, ip = "ipv4_addr_in", publicKey = "public_key"
+            case inCountry = "include_in_country", weight, owned, ssExtra = "shadowsocks_extra_addr_in"
+        }
     }
 
     struct Wireguard: Decodable {
         var relays: [Relay] = []
+        var ssRanges: [[Int]] = []
     }
 
     struct RelayList: Decodable {
@@ -119,6 +125,74 @@ nonisolated struct Mullvad: Provider {
         var listed: [Relay] { wireguard.relays.filter { $0.active && locations[$0.location] != nil && Catalog.Entry.publicIPv4($0.ip) } }
         /// Those with a WireGuard key: the ones picked.
         var usable: [Relay] { listed.filter { validWgKey($0.publicKey) } }
+    }
+
+    struct SsIngress {
+        let ip: String
+        let port: Int
+    }
+
+    // The ordinary IPv4 check already excludes local, shared, benchmarking, multicast and reserved ranges.
+    // Android also excludes the IETF protocol assignments and documentation ranges for Shadowsocks ingress.
+    private static let ssExcludedPrefixes = ["192.0.0.", "192.0.2.", "198.51.100.", "203.0.113."]
+
+    static func ssAddress(_ ip: String) -> Bool {
+        Catalog.Entry.publicIPv4(ip) && !ssExcludedPrefixes.contains { ip.hasPrefix($0) }
+    }
+
+    private static func dedicatedIngress(_ relay: Relay) -> [String] {
+        var seen = Set<String>()
+        return relay.ssExtra.filter { $0 != relay.ip && ssAddress($0) && seen.insert($0).inserted }
+    }
+
+    /// Valid inclusive ranges in ascending order, with overlaps and adjacency merged.
+    private static func ssPortRanges(_ list: RelayList) -> [ClosedRange<Int>] {
+        let valid = list.wireguard.ssRanges.compactMap { pair -> ClosedRange<Int>? in
+            guard pair.count == 2, pair[0] >= 1, pair[0] <= pair[1], pair[1] <= 65535 else { return nil }
+            return pair[0]...pair[1]
+        }.sorted { $0.lowerBound < $1.lowerBound }
+        var merged: [ClosedRange<Int>] = []
+        for range in valid {
+            if let last = merged.last, range.lowerBound <= last.upperBound + 1 {
+                merged[merged.count - 1] = last.lowerBound...max(last.upperBound, range.upperBound)
+            } else {
+                merged.append(range)
+            }
+        }
+        return merged
+    }
+
+    /// Android's relay port selection uses the unsigned IEEE CRC32 of the hostname's UTF-8 bytes.
+    private static func ssHostnameCRC(_ hostname: String) -> UInt32 {
+        var crc = UInt32.max
+        for byte in hostname.utf8 {
+            crc ^= UInt32(byte)
+            for _ in 0..<8 {
+                crc = (crc >> 1) ^ (crc & 1 == 0 ? 0 : 0xEDB8_8320)
+            }
+        }
+        return ~crc
+    }
+
+    static func ssIngress(_ relay: Relay, _ list: RelayList) -> [SsIngress] {
+        let dedicated = dedicatedIngress(relay)
+        let ranges = ssPortRanges(list)
+        // A primary address requires an advertised port. Dedicated addresses also accept UDP 443 without one.
+        guard !ranges.isEmpty else { return dedicated.map { SsIngress(ip: $0, port: 443) } }
+        let addresses = dedicated.isEmpty && ssAddress(relay.ip) ? [relay.ip] : dedicated
+        let count = ranges.reduce(0) { $0 + $1.count }
+        var index = Int(ssHostnameCRC(relay.hostname) % UInt32(count))
+        for range in ranges {
+            if index < range.count { return addresses.map { SsIngress(ip: $0, port: range.lowerBound + index) } }
+            index -= range.count
+        }
+        return []
+    }
+
+    /// A malformed optional array member leaves the other members decodable.
+    fileprivate struct CatalogueMember<Value: Decodable>: Decodable {
+        let value: Value?
+        init(from decoder: Decoder) { value = try? Value(from: decoder) }
     }
 
     private static let api = "https://api.mullvad.net"
@@ -552,24 +626,48 @@ nonisolated struct Mullvad: Provider {
     }
 
     @concurrent func freshCountries(_ account: String, opts: [String: String]) async throws -> (countries: [Country], live: Bool, published: Int64?, failed: Bool) {
-        (Self.countries(try await fetch(), ownedOnly: opts["owned"] == "on"), true, nil, false)
+        let path = CataloguePath(opts)
+        return (Self.countries(try await fetch(path), ownedOnly: opts["owned"] == "on"), true, nil, false)
     }
 
     @concurrent func connect(_ loc: Location, _ account: String, opts: [String: String]) async throws -> Link {
-        let list: RelayList? = loc.pinned == nil ? try await fetch() : try? await fetch()
+        let path = CataloguePath(opts)
+        let list: RelayList? = loc.pinned == nil ? try await fetch(path) : try? await fetch(path)
         return try Self.link(list, loc, try Self.account(account), ownedOnly: opts["owned"] == "on")
     }
 
     @concurrent func servers(_ loc: Location, _ account: String, limit: Int, opts: [String: String]) async throws -> [Server] {
-        let l = try await fetch()
+        let path = CataloguePath(opts)
+        let l = try await fetch(path)
         return l.match(loc, ownedOnly: opts["owned"] == "on").sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.hostname < $1.hostname }.prefix(limit).map { Self.server($0, l) }
     }
 
-    var catalogue: @Sendable () async throws -> RelayList = {
-        try Self.parse(try await Self.retried("/public/relays/wireguard/v2", [:], retryTimeout: true) { try await Http.get($0, headers: $1) })
+    private enum CataloguePath: String {
+        case wireguard = "/public/relays/wireguard/v2"
+        case app = "/app/v1/relays"
+
+        init(_ opts: [String: String]) {
+            switch opts["disguise"] {
+            case "on", "shadowsocks": self = .app
+            default: self = .wireguard
+            }
+        }
     }
-    private func fetch() async throws -> RelayList {
-        let list = try await catalogue()
+
+    /// Fixture override for a decoded catalogue.
+    var catalogue: (@Sendable () async throws -> RelayList)?
+    var catalogueUsesProxy: @Sendable (URL) -> Bool = systemUsesProxy
+
+    private func catalogue(_ path: CataloguePath) async throws -> RelayList {
+        if let catalogue { return try await catalogue() }
+        let body = try await Self.retried(path.rawValue, [:], retryTimeout: true, usesProxy: catalogueUsesProxy) {
+            try await get($0, $1, false)
+        }
+        return try Self.parse(body)
+    }
+
+    private func fetch(_ path: CataloguePath = .wireguard) async throws -> RelayList {
+        let list = try await catalogue(path)
         Self.owned.set(Set(list.usable.filter(\.owned).map { Self.ownedKey($0.hostname, $0.ip, $0.publicKey) }))
         return list
     }
@@ -682,13 +780,18 @@ nonisolated extension Mullvad.Relay {
         let c = try d.container(keyedBy: CodingKeys.self)
         self.init(hostname: try c.decode(String.self, forKey: .hostname), location: try c.decode(String.self, forKey: .location), active: c.flag(.active, absent: true, wrong: false),
                   ip: try c.decode(String.self, forKey: .ip), publicKey: try c.decodeIfPresent(String.self, forKey: .publicKey) ?? "",
-                  inCountry: c.flag(.inCountry, absent: true, wrong: false), weight: c(.weight, 0), owned: c(.owned, false))
+                  inCountry: c.flag(.inCountry, absent: true, wrong: false), weight: c(.weight, 0), owned: c(.owned, false),
+                  ssExtra: c(.ssExtra, [Mullvad.CatalogueMember<String>]()).compactMap(\.value))
     }
 }
 
 nonisolated extension Mullvad.Wireguard {
-    init(from d: Decoder) throws { relays = try d.container(keyedBy: CodingKeys.self)(.relays, []) }
-    enum CodingKeys: String, CodingKey { case relays }
+    init(from d: Decoder) throws {
+        let c = try d.container(keyedBy: CodingKeys.self)
+        relays = c(.relays, [])
+        ssRanges = c(.ssRanges, [Mullvad.CatalogueMember<[Int]>]()).compactMap(\.value).filter { $0.count == 2 }
+    }
+    enum CodingKeys: String, CodingKey { case relays, ssRanges = "shadowsocks_port_ranges" }
 }
 
 nonisolated extension Mullvad.RelayList {

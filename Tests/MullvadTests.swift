@@ -1,5 +1,6 @@
 import CryptoKit
 import Security
+import Synchronization
 import XCTest
 
 private struct SeededRNG: RandomNumberGenerator {
@@ -470,6 +471,152 @@ final class MullvadTests: XCTestCase {
         let result = try await provider.freshCountries("", opts: ["owned": "on"])
         XCTAssertEqual(result.countries, Mullvad.countries(list, ownedOnly: true))
         XCTAssertNotEqual(result.countries, Mullvad.countries(list))
+    }
+
+    func testCataloguePathFollowsMullvadDisguiseMode() async throws {
+        let body = D(#"""
+        {"locations":{"al-tia":{"country":"Albania","city":"Tirana"}},"wireguard":{"relays":[
+          {"hostname":"al-tia-wg-001","location":"al-tia","ipv4_addr_in":"45.142.26.2",
+           "public_key":"ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8=",
+           "shadowsocks_extra_addr_in":["45.142.26.12"]}],"shadowsocks_port_ranges":[[51900,51949]]}}
+        """#)
+        let asked = Mutex<[String]>([])
+        var mullvad = Mullvad()
+        mullvad.catalogueUsesProxy = { _ in false }
+        mullvad.get = { url, headers, credentials in
+            XCTAssertTrue(headers.isEmpty)
+            XCTAssertFalse(credentials)
+            asked.withLock { $0.append(url) }
+            return body
+        }
+        defer { Mullvad.owned.reset() }
+        let provider: any Provider = mullvad
+        let loc = Location(provider: "mullvad", countryCode: "AL")
+        let account = JSON.encode(acct)
+        _ = try await provider.connect(loc, account, opts: ["disguise": "on"])
+        _ = try await provider.servers(loc, account, limit: 1, opts: ["disguise": "shadowsocks"])
+        _ = try await provider.freshCountries(account, opts: ["disguise": "on"])
+        _ = try await provider.freshCountries(account, opts: ["disguise": "v2ray"])
+        _ = try await provider.servers(loc, account, limit: 1, opts: ["disguise": "off"])
+        _ = try await provider.connect(loc, account, opts: [:])
+        _ = try await provider.countries(account)
+
+        let app = "https://api.mullvad.net/app/v1/relays"
+        let plain = "https://api.mullvad.net/public/relays/wireguard/v2"
+        XCTAssertEqual(asked.withLock { $0 }, [app, app, app, plain, plain, plain, plain])
+    }
+
+    func testAppCatalogueRetriesAtTheFallbackAddressAndKeepsOwnedRelaysWithoutIngress() async throws {
+        let body = D(#"""
+        {"locations":{"al-tia":{"country":"Albania","city":"Tirana"}},"wireguard":{"relays":[
+          {"hostname":"al-tia-wg-001","location":"al-tia","ipv4_addr_in":"45.142.26.2",
+           "public_key":"ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8=","owned":true,
+           "shadowsocks_extra_addr_in":["10.9.9.9",false]}],"shadowsocks_port_ranges":[[51900,"51949"],null]}}
+        """#)
+        let asked = Mutex<[(url: String, host: String?)]>([])
+        var p = Mullvad()
+        p.catalogueUsesProxy = { _ in false }
+        p.get = { url, headers, credentials in
+            asked.withLock { $0.append((url, headers["Host"])) }
+            XCTAssertFalse(credentials)
+            guard headers["Host"] != nil else { throw URLError(.timedOut) }
+            return body
+        }
+        Mullvad.owned.reset()
+        defer { Mullvad.owned.reset() }
+        let opts = ["disguise": "on", "owned": "on"]
+        _ = try await p.freshCountries("", opts: opts)
+        _ = try await p.freshCountries("", opts: opts)
+        let list = try Mullvad.parse(body)
+        let relay = try XCTUnwrap(list.usable.first)
+        XCTAssertTrue(Mullvad.ssIngress(relay, list).isEmpty)
+        let server = Server(name: relay.hostname, host: relay.hostname, ip: relay.ip, publicKey: relay.publicKey, load: 0)
+        XCTAssertTrue(p.suits(server, opts: opts))
+        let absent = Server(name: relay.hostname, host: relay.hostname, ip: "45.142.26.3", publicKey: relay.publicKey, load: 0)
+        XCTAssertFalse(p.suits(absent, opts: opts))
+
+        let address = "https://45.83.223.196/app/v1/relays"
+        let requests = asked.withLock { $0 }
+        XCTAssertEqual(requests.map(\.url), ["https://api.mullvad.net/app/v1/relays", address, address])
+        XCTAssertEqual(requests.map(\.host), [nil, "api.mullvad.net", "api.mullvad.net"])
+    }
+
+    func testCatalogueDropsMalformedIngressMembersWithoutDroppingRelays() throws {
+        let list = try Mullvad.parse(D(#"""
+        {"locations":{"al-tia":{"country":"Albania","city":"Tirana"}},"wireguard":{"relays":[
+          {"hostname":"al-tia-wg-001","location":"al-tia","ipv4_addr_in":"45.142.26.2",
+           "public_key":"ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8=",
+           "shadowsocks_extra_addr_in":[null,"45.142.26.12",7,{},[],"2a04:27c0:0:e::b002",true]},
+          {"hostname":"al-tia-wg-002","location":"al-tia","ipv4_addr_in":"45.142.26.3",
+           "public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","shadowsocks_extra_addr_in":"45.142.26.13"}],
+          "shadowsocks_port_ranges":[[51900,51949],null,[1],{},[2,3,4],["5",6],[7,7.5],[8,true],[65535,65535]]}}
+        """#))
+        XCTAssertEqual(list.usable.map(\.hostname), ["al-tia-wg-001", "al-tia-wg-002"])
+        XCTAssertEqual(list.usable.map(\.ssExtra), [["45.142.26.12", "2a04:27c0:0:e::b002"], []])
+        XCTAssertEqual(list.wireguard.ssRanges, [[51900, 51949], [65535, 65535]])
+        for field in ["null", "{}", "true"] {
+            let malformed = try Mullvad.parse(D(#"{"wireguard":{"shadowsocks_port_ranges":\#(field)}}"#))
+            XCTAssertTrue(malformed.wireguard.ssRanges.isEmpty)
+        }
+    }
+
+    func testShadowsocksIngressMatchesAndroidGoldenAndKeepsDedicatedOrder() throws {
+        let list = try Mullvad.parse(D(#"""
+        {"locations":{"al-tia":{"country":"Albania","city":"Tirana"}},"wireguard":{"relays":[
+          {"hostname":"al-tia-wg-001","location":"al-tia","ipv4_addr_in":"45.142.26.2",
+           "public_key":"ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8=",
+           "shadowsocks_extra_addr_in":["45.142.26.12","45.142.26.14","45.142.26.12","45.142.26.2",
+                                       "198.18.0.1","10.9.9.9","2a04:27c0:0:e::b002","45.142.26.13"]}],
+          "shadowsocks_port_ranges":[[51900,51949]]}}
+        """#))
+        let result = try Mullvad.ssIngress(XCTUnwrap(list.usable.first), list)
+        XCTAssertEqual(result.map(\.ip), ["45.142.26.12", "45.142.26.14", "45.142.26.13"])
+        XCTAssertEqual(result.map(\.port), [51942, 51942, 51942])
+    }
+
+    func testShadowsocksIngressIndexesTheInclusiveRangeUnionAcrossGaps() {
+        let list = Mullvad.RelayList(wireguard: .init(ssRanges: [
+            [65535, 65535], [3, 4], [1, 2], [4, 6], [12, 12], [1, 2],
+            [0, 1], [-1, 3], [9, 8], [65535, 65536], [1, Int.max]
+        ]))
+        for (hostname, port) in [("f", 1), ("k", 6), ("g", 12), ("c", 65535), ("münchen", 65535)] {
+            let relay = Mullvad.Relay(hostname: hostname, location: "al-tia", ip: "45.142.26.2", publicKey: "")
+            let result = Mullvad.ssIngress(relay, list)
+            XCTAssertEqual(result.map(\.ip), [relay.ip], hostname)
+            XCTAssertEqual(result.map(\.port), [port], hostname)
+        }
+    }
+
+    func testShadowsocksIngressRejectsSpecialPurposeAddresses() {
+        let rejected = [
+            "0.5.0.1", "10.9.9.9", "100.64.0.0", "100.127.255.255", "127.1.0.1", "169.254.0.1", "172.16.0.0",
+            "172.31.255.255", "192.0.0.1", "192.168.0.1", "192.0.2.1", "198.18.0.1", "198.19.255.255",
+            "198.51.100.1", "203.0.113.5", "224.0.0.1", "240.0.0.1", "255.255.255.255",
+            "2a04:27c0:0:e::b002", "45.142.026.12", "４５.142.26.12", "relay.example", "45.142.26.12/32"
+        ]
+        let list = Mullvad.RelayList(wireguard: .init(ssRanges: [[51900, 51949]]))
+        let relay = Mullvad.Relay(hostname: "al-tia-wg-001", location: "al-tia", ip: "203.0.113.5", publicKey: "",
+                                 ssExtra: rejected + ["45.142.26.12"])
+        XCTAssertEqual(Mullvad.ssIngress(relay, list).map(\.ip), ["45.142.26.12"])
+        XCTAssertTrue(rejected.allSatisfy { !Mullvad.ssAddress($0) })
+        for address in ["100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "192.0.1.0", "198.20.0.0"] {
+            XCTAssertTrue(Mullvad.ssAddress(address), address)
+        }
+        let noDedicated = Mullvad.Relay(hostname: relay.hostname, location: relay.location, ip: relay.ip, publicKey: "")
+        XCTAssertTrue(Mullvad.ssIngress(noDedicated, list).isEmpty)
+    }
+
+    func testShadowsocksIngressUses443OnlyForDedicatedAddressesWithoutRanges() {
+        let list = Mullvad.RelayList(wireguard: .init(ssRanges: [[0, 0], [65536, 65536], [51949, 51900]]))
+        let relay = Mullvad.Relay(hostname: "al-tia-wg-001", location: "al-tia", ip: "45.142.26.2", publicKey: "",
+                                 ssExtra: ["45.142.26.2", "45.142.26.12", "45.142.26.12", "45.142.26.13"])
+        let result = Mullvad.ssIngress(relay, list)
+        XCTAssertEqual(result.map(\.ip), ["45.142.26.12", "45.142.26.13"])
+        XCTAssertEqual(result.map(\.port), [443, 443])
+        let noDedicated = Mullvad.Relay(hostname: relay.hostname, location: relay.location, ip: relay.ip, publicKey: "",
+                                       ssExtra: [relay.ip, "10.9.9.9"])
+        XCTAssertTrue(Mullvad.ssIngress(noDedicated, list).isEmpty)
+        XCTAssertTrue(Mullvad.ssIngress(noDedicated, Mullvad.RelayList()).isEmpty)
     }
 
     func testRateLimitReachesSignInMessage() {
