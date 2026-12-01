@@ -2,15 +2,37 @@ import XCTest
 
 /// Small pieces of app state that the views and the quit sequence rely on.
 final class UiStateTests: XCTestCase {
+    func testSidebarUsesPageBlurOnlyForDarkSeeThroughGround() {
+        for dark in [false, true] {
+            for (preset, wash, solidity) in [("Standard", 1.0, 0.0), ("Frosted", 0.85, 0.0), ("Clear", 0.70, 0.0), ("Solid", 1.0, 1.0)] {
+                let paint = SidebarPaint.layers(dark: dark, solidity: solidity, pageWash: wash)
+                // Look up the flag so this regression test also builds on the base, before Layers carried a blur choice.
+                let blur = Mirror(reflecting: paint).descendant("blur") as? Bool
+                XCTAssertEqual(blur, dark && wash < 1, "\(preset), dark: \(dark)")
+            }
+        }
+    }
+
     func testDarkSidebarWearsThePageColourAndLightKeepsItsGlass() {
-        // Dark: as much of the page's colour as the page keeps, so the two match at every page setting.
-        XCTAssertEqual(SidebarPaint.layers(dark: true, solidity: 0, pageWash: 1), .init(ground: 1, surface: 0))
-        XCTAssertEqual(SidebarPaint.layers(dark: true, solidity: 0, pageWash: 0.7), .init(ground: 0.7, surface: 0))
-        // Light: nothing over the glass until the Sidebar setting asks for it.
-        XCTAssertEqual(SidebarPaint.layers(dark: false, solidity: 0, pageWash: 1), .init(ground: 0, surface: 0))
-        // The Sidebar setting still lays the surface colour on top, in both.
-        XCTAssertEqual(SidebarPaint.layers(dark: false, solidity: 1, pageWash: 1), .init(ground: 0, surface: 1))
-        XCTAssertEqual(SidebarPaint.layers(dark: true, solidity: 0.5, pageWash: 1), .init(ground: 1, surface: 0.5))
+        // Dark follows the page wash, light keeps its glass, and both respect the Sidebar setting.
+        for (dark, solidity, pageWash, ground) in [
+            (true, 0.0, 1.0, 1.0),
+            (true, 0.0, 0.7, 0.7),
+            (false, 0.0, 1.0, 0.0),
+            (false, 1.0, 1.0, 0.0),
+            (true, 0.5, 1.0, 1.0),
+        ] {
+            let paint = SidebarPaint.layers(dark: dark, solidity: solidity, pageWash: pageWash)
+            XCTAssertEqual(paint.ground, ground)
+            XCTAssertEqual(paint.surface, solidity)
+        }
+    }
+
+    func testAccessibilityForcesOpaqueSidebarInBothSchemes() {
+        for dark in [false, true] {
+            let paint = SidebarPaint.layers(dark: dark, solidity: 0.5, pageWash: 0.7, allowsTransparency: false)
+            XCTAssertEqual(paint, .init(ground: 1, surface: 0, blur: false))
+        }
     }
 
     func testTailscaleStatesAreNamedOnce() {

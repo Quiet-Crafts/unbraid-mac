@@ -78,6 +78,7 @@ struct TransparencyTiles: View {
             HStack(spacing: 0) {
                 // Glass, where the sidebar is glass, as a lighter wash.
                 ZStack { Ink.ground.opacity(paint.ground); Ink.surface.opacity(paint.ground > 0 || look.sidebar == 1 ? paint.surface : 0.6) }.frame(width: 24)
+                Rectangle().fill(Ink.separator).frame(width: 1).accessibilityHidden(true)
                 Ink.ground.opacity(Transparency.wash(look.page))
             }
         }

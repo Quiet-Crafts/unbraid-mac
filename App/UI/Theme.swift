@@ -14,6 +14,18 @@ private struct WindowBlur: NSViewRepresentable {
     func updateNSView(_ view: NSVisualEffectView, context: Context) {}
 }
 
+private struct WindowGround: View {
+    let wash: Double
+    let blur: Bool
+
+    var body: some View {
+        ZStack {
+            if blur { WindowBlur() }
+            Ink.ground.opacity(wash)
+        }
+    }
+}
+
 private struct PageGround: ViewModifier {
     @AppStorage(Transparency.pageKey) private var clearness = 0.0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
@@ -22,12 +34,8 @@ private struct PageGround: ViewModifier {
     func body(content: Content) -> some View {
         let value = Transparency.allowed(reduceTransparency: reduceTransparency, contrast: contrast) ? Transparency.bounded(clearness) : 0
         content.background {
-            ZStack {
-                if value > 0 { WindowBlur() }
-                Ink.ground.opacity(Transparency.wash(value))
-            }
-            // Under the toolbar too, as the plain colour it replaces did.
-            .ignoresSafeArea()
+            WindowGround(wash: Transparency.wash(value), blur: value > 0)
+                .ignoresSafeArea()
         }
     }
 }
@@ -41,12 +49,12 @@ private struct SidebarGround: ViewModifier {
 
     func body(content: Content) -> some View {
         let allowed = Transparency.allowed(reduceTransparency: reduceTransparency, contrast: contrast)
-        // In dark mode the page's own colour, so wallpaper behind the glass never tints the sidebar beside it (SidebarPaint).
-        let paint = SidebarPaint.layers(dark: scheme == .dark, solidity: allowed ? Transparency.bounded(solidity) : 0,
-                                        pageWash: Transparency.wash(allowed ? Transparency.bounded(clearness) : 0))
+        let paint = SidebarPaint.layers(dark: scheme == .dark, solidity: Transparency.bounded(solidity),
+                                        pageWash: Transparency.wash(Transparency.bounded(clearness)),
+                                        allowsTransparency: allowed)
         content.background {
             ZStack {
-                Ink.ground.opacity(paint.ground)
+                WindowGround(wash: paint.ground, blur: paint.blur)
                 Ink.surface.opacity(paint.surface)
             }
             .ignoresSafeArea()
