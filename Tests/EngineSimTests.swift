@@ -1,0 +1,371 @@
+import XCTest
+
+/// The Mac's emulator: the engine the app ships, run on the config `Compiler` makes from a realistic setup, with real
+/// traffic sent through it — `curl` for connections, `dig` for lookups — and the engine's own log read back to say where
+/// each one went. Every dial is to this Mac's loopback, and nothing of the owner's is touched; the helper that does the
+/// work is `EngineSim`, and `tools/engine-sim/README.md` says what this cannot cover. Two tests here pass on a known
+/// defect of the config and are named so: a green run is not a claim that routing is right.
+final class EngineSimTests: XCTestCase {
+    private let alpha = "com.example.alpha", beta = "com.example.beta", gamma = "com.example.gamma"
+    private let delta = "com.example.delta", omega = "com.example.omega"
+    /// A loopback address nothing listens on, and not the one the transform stands the local network in for: what a check
+    /// that must be refused aims at, so even a refusal that regressed could reach nothing but this Mac.
+    private let nowhere = "127.0.0.53"
+    /// Synthetic keys, the same ones `CompilerTests` uses: nothing here signs in to anything.
+    private let key = "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI="
+    private let otherKey = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
+
+    // MARK: - The setups
+
+    /// A realistic setup: three provider routes, a VPN route as the default, an app each on a route, one blocked, one
+    /// Direct, one with no route of its own, and a website on the third route.
+    private func setup(killLevel: KillLevel = .internet, blocks: Bool = true) -> Setup {
+        var s = Setup(
+            routes: [route("a", 153, "NL", "Netherlands"), route("b", 228, "US", "United States"), route("c", 106, "IT", "Italy")],
+            defaultRoute: "b",
+            apps: [alpha: "a", beta: blocks ? BLOCK : "c", gamma: DIRECT, delta: "c"],
+            sites: ["shop.example.test": "c"],
+            favorites: [])
+        s.prefs.lan = true
+        s.prefs.killLevel = killLevel
+        // A block needs the kill switch, as the app keeps it (`Setup.requireKillSwitchForBlocks`).
+        s.requireKillSwitchForBlocks()
+        return s
+    }
+
+    /// The pause's own setup, as `Connection.makePausedInput` builds it: no route, everything direct, only the blocks
+    /// kept, and every app's patterns known so a blocked bundle still refuses what is inside it.
+    private func paused(_ s: Setup) -> Setup {
+        var prefs = s.prefs
+        if s.home.wg != nil || s.home.tailscale, prefs.killLevel == .internet { prefs.killSwitchHome = true }
+        return Setup(routes: [], defaultRoute: DIRECT, apps: s.apps.filter { $0.value == BLOCK },
+                     sites: s.sites.filter { $0.value == BLOCK }, favorites: [], prefs: prefs)
+    }
+
+    private func route(_ id: String, _ countryId: Int, _ code: String, _ country: String) -> Route {
+        Route(id: id, loc: Location(countryId: countryId, countryCode: code, country: country))
+    }
+
+    private func server(_ name: String) -> Server {
+        let seed = stableId(name)
+        return Server(name: "\(name) #1", host: "\(name).example-provider.test", ip: "10.9.\(seed & 0xff).\(seed >> 8 & 0xff)",
+                      publicKey: otherKey, load: 10)
+    }
+
+    private func links(_ s: Setup) -> [String: Link] {
+        Dictionary(uniqueKeysWithValues: s.routes.map { r in (r.id, .wg(server(r.id), Nord.peer(server(r.id), key))) })
+    }
+
+    private func app(_ name: String) -> String { Compiler.pattern(forPath: "/Applications/\(name).app") }
+
+    /// What the app finds installed: every key of this suite's apps, each at its own path under /Applications.
+    private func apps() -> [String: [String]] {
+        [alpha, beta, gamma, delta, omega].reduce(into: [String: [String]]()) { $0[$1] = [app($1)] }
+    }
+
+    private func input(_ s: Setup) -> Compiler.Input {
+        Compiler.Input(setup: s, links: links(s), apps: apps(), selfPattern: app("unbraid"), tsSuffix: nil, probe: nil)
+    }
+
+    // MARK: - The transform itself
+
+    /// The test to attack first: if the transform quietly dropped, reordered or reshaped a rule, every scenario below
+    /// would still pass while proving nothing. Only the matcher may change.
+    func testTheTransformKeepsEveryRuleAndOnlyRenamesItsMatcher() throws {
+        let s = setup()
+        let compiled = try Compiler.compile(input(s))
+        XCTAssertNoThrow(try ConfigVet.check(compiled), "the setup is one the app would seal")
+        let names = EngineSim.channelNames(input(s))
+        let bindings = EngineSim.Bindings(
+            channels: Dictionary(uniqueKeysWithValues: names.enumerated().map { ($0.element, EngineSim.Channel(tcp: 40_000 + $0.offset * 2, dns: 40_001 + $0.offset * 2)) }),
+            responders: Dictionary(uniqueKeysWithValues: try EngineSim.resolverTags(compiled).enumerated().map { ($0.element, 41_000 + $0.offset) }),
+            patterns: EngineSim.patterns(of: input(s)))
+        let before = try EngineSim.json(compiled), after = try bindings.runnable(before)
+        for key in [alpha, beta, gamma, delta, omega] + [EngineSim.itself, EngineSim.unowned] {
+            XCTAssertNotNil(bindings.channels[key], "a stand-in for \(key)")
+        }
+        // The tunnels became direct outbounds under their own tags, with a timeout that keeps a dead one quick.
+        let tunnels = Set(try XCTUnwrap(before["endpoints"] as? [[String: Any]]).compactMap { $0["tag"] as? String })
+        XCTAssertEqual(tunnels, ["r-a", "r-b", "r-c"])
+        XCTAssertNil(after["endpoints"])
+        let outbounds = try XCTUnwrap(after["outbounds"] as? [[String: Any]])
+        for tag in tunnels {
+            XCTAssertTrue(outbounds.contains { $0["type"] as? String == "direct" && $0["tag"] as? String == tag && $0["connect_timeout"] as? String == "2s" }, tag)
+        }
+        // The tun became loopback inbounds of this Mac's: none of them a tunnel, and "tun" is gone from the config.
+        let inbounds = try XCTUnwrap(after["inbounds"] as? [[String: Any]])
+        XCTAssertEqual(inbounds.count, names.count * 2)
+        XCTAssertTrue(inbounds.allSatisfy { ($0["listen"] as? String) == "127.0.0.1" && !tunnels.contains($0["tag"] as? String ?? "") })
+        XCTAssertFalse(try EngineSim.jsonText(after).contains("\"tun\""))
+        // Every rule keeps its place, its action and its outbound: only the matcher reads differently, and the tunnels'
+        // own refuse rule (the first of each list) has no tunnel to name any more.
+        for module in ["route", "dns"] {
+            let first = try XCTUnwrap(try rules(before, module).first)
+            XCTAssertEqual(Set(first["inbound"] as? [String] ?? []), tunnels, "\(module): the rule that goes named the tunnels")
+            var expected = shape(try rules(before, module), standingIn: true)
+            expected.removeFirst()
+            XCTAssertEqual(shape(try rules(after, module)), expected, "\(module): every other rule kept its place")
+        }
+        XCTAssertFalse(try EngineSim.jsonText(after).contains("process_path_regex"))
+        // And each rule that matched a program matches exactly the stand-ins that program owns, nested rules included —
+        // rule by rule and in order, so a stand-in swapped, doubled, dropped or left on the wrong rule fails here.
+        for module in ["route", "dns"] {
+            let was = matchers(Array(try rules(before, module).dropFirst()), "process_path_regex")
+            let now = matchers(try rules(after, module), "inbound")
+            let expected = try was.map { try stands($0, bindings) }
+            XCTAssertEqual(now.count, expected.count, "\(module): the rules lost or gained a matcher")
+            for (index, (got, want)) in zip(now, expected).enumerated() {
+                XCTAssertEqual(got, want, "\(module): the matcher of the rule at \(index), after the tunnels' own")
+            }
+        }
+        // And the rules still say what they said: the blocked app refused, the app on route a through route a.
+        let afterRules = try rules(after, "route")
+        XCTAssertTrue(afterRules.contains { ($0["inbound"] as? [String])?.contains(EngineSim.Bindings.inbound(beta)) == true && $0["action"] as? String == "reject" })
+        XCTAssertTrue(afterRules.contains { ($0["inbound"] as? [String])?.contains(EngineSim.Bindings.inbound(alpha)) == true && $0["outbound"] as? String == "r-a" })
+        // Every DNS server stands on a responder of this Mac's, under its own tag, and both finals stay as they were.
+        for server in try XCTUnwrap((after["dns"] as? [String: Any])?["servers"] as? [[String: Any]]) where server["type"] as? String == "udp" {
+            XCTAssertEqual(server["server"] as? String, "127.0.0.1", server["tag"] as? String ?? "")
+            XCTAssertNotNil(bindings.responders[server["tag"] as? String ?? ""], "a resolver of its own")
+        }
+        XCTAssertEqual((after["dns"] as? [String: Any])?["final"] as? String, (before["dns"] as? [String: Any])?["final"] as? String)
+        XCTAssertEqual((after["route"] as? [String: Any])?["final"] as? String, (before["route"] as? [String: Any])?["final"] as? String)
+        XCTAssertEqual((after["log"] as? [String: Any])?["level"] as? String, "debug")
+    }
+
+    private func rules(_ config: [String: Any], _ module: String) throws -> [[String: Any]] {
+        try XCTUnwrap((try XCTUnwrap(config[module] as? [String: Any]))["rules"] as? [[String: Any]])
+    }
+
+    /// The matcher each rule of `list` names in `field`, nested rules in place: the programs a rule matches, or the
+    /// inbounds it matches, one entry per rule that names any.
+    private func matchers(_ list: [[String: Any]], _ field: String) -> [[String]] {
+        list.flatMap { rule -> [[String]] in
+            var out: [[String]] = []
+            let value = rule[field]
+            out.append((value as? [String]) ?? ((value as? String).map { [$0] } ?? []))
+            if let inner = rule["rules"] as? [[String: Any]] { out += matchers(inner, field) }
+            return out
+        }
+    }
+
+    /// The stand-in inbounds one program matcher must become: both of the app's own, or every app's for "`.`" (any
+    /// program at all), sorted as the transform writes them.
+    private func stands(_ patterns: [String], _ bindings: EngineSim.Bindings) throws -> [String] {
+        var tags: [String] = []
+        for pattern in patterns {
+            let owners = pattern == "." ? bindings.channels.keys.filter { $0 != EngineSim.unowned }.sorted()
+                : [bindings.patterns[pattern]].compactMap { $0 }
+            guard !owners.isEmpty else { throw Fail("the test has no stand-in for \(pattern)") }
+            for owner in owners { tags += [EngineSim.Bindings.inbound(owner), EngineSim.Bindings.lookup(owner)] }
+        }
+        return Array(Set(tags)).sorted()
+    }
+
+    /// Each rule without its matcher, in order: what the transform must leave exactly as it was. With `standingIn` the
+    /// local network's ranges are stood in as loopback first, as the transform must: that side is the expected one, and
+    /// the transformed config is compared unaltered, so a rule left naming a real range fails here.
+    private func shape(_ rules: [[String: Any]], standingIn: Bool = false) -> [String] {
+        rules.map { rule in
+            var copy = rule
+            copy.removeValue(forKey: "process_path_regex")
+            copy.removeValue(forKey: "inbound")
+            if standingIn, let cidrs = rule["ip_cidr"] {
+                copy["ip_cidr"] = EngineSim.Bindings.cidrs((cidrs as? [String]) ?? ((cidrs as? String).map { [$0] } ?? []))
+            }
+            if let inner = rule["rules"] as? [[String: Any]] {
+                copy["rules"] = shape(inner, standingIn: standingIn).joined(separator: ";")
+            }
+            return (try? EngineSim.jsonText(copy)) ?? ""
+        }
+    }
+
+    // MARK: - Where a connection goes
+
+    func testAnAppOnAVpnRouteLeavesThroughThatRoutesTunnel() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let standIn = try sim.standIn("alpha.test", as: alpha)
+        XCTAssertTrue(EngineWalk.inCidr(standIn, "127.64.0.0/10"), "the fake pool answered: \(standIn)")
+        let (went, code) = try sim.connect("alpha.test", as: alpha, address: standIn)
+        XCTAssertEqual(went.from, alpha, went.described)
+        XCTAssertEqual(went.outbound, "r-a", "the route's own tunnel took it: \(went.described)")
+        XCTAssertEqual(code, "200", "it reached the local target through that tunnel: \(went.described)")
+        XCTAssertEqual(sim.target.hits, 1)
+    }
+
+    func testADirectAppLeavesDirect() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let (went, code) = try sim.connect("gamma.test", as: gamma, address: try sim.standIn("gamma.test", as: gamma))
+        XCTAssertEqual(went.from, gamma, went.described)
+        XCTAssertEqual(went.outbound, "direct", "a Direct app never enters a tunnel: \(went.described)")
+        XCTAssertEqual(code, "200", went.described)
+    }
+
+    func testABlockedAppIsRefused() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let hits = sim.target.hits
+        // A loopback address nothing answers on: a block must refuse it whatever it is, and whether it was looked up.
+        let (went, code) = try sim.connect(nowhere, as: beta)
+        XCTAssertEqual(went.from, beta, went.described)
+        XCTAssertFalse(went.refusedBy.isEmpty, "a Block app is refused: \(went.described)")
+        XCTAssertEqual(went.outbound, "", "never sent anywhere: \(went.described)")
+        XCTAssertEqual(code, "000", "nothing came back: \(went.described)")
+        XCTAssertEqual(sim.target.hits, hits, "nothing of a Block app's reached the target")
+    }
+
+    func testAnAppWithNoRouteFollowsTheDefault() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let (went, code) = try sim.connect("omega.test", as: omega, address: try sim.standIn("omega.test", as: omega))
+        XCTAssertEqual(went.from, omega, went.described)
+        XCTAssertEqual(went.outbound, "r-b", "an app with no route of its own follows the default route's tunnel: \(went.described)")
+        XCTAssertEqual(code, "200", went.described)
+    }
+
+    func testAWebsiteRuleBeatsTheAppsRoute() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let (went, code) = try sim.connect("shop.example.test", as: alpha, address: try sim.standIn("shop.example.test", as: alpha))
+        XCTAssertEqual(went.from, alpha, went.described)
+        XCTAssertEqual(went.outbound, "r-c", "the website's own route beats the app's: \(went.described)")
+        XCTAssertEqual(code, "200", went.described)
+        // And the app's own names still take the app's route.
+        let own = try sim.connect("alpha.test", as: alpha, address: try sim.standIn("alpha.test", as: alpha)).went
+        XCTAssertEqual(own.outbound, "r-a", own.described)
+    }
+
+    /// **Documents a known defect; flips when batch B07 (the audit's M11 rule batch) lands.** This test asserts today's
+    /// behaviour, which is wrong: the config's IPv6 refusal (`ip_version: 6 => reject`) comes after every app rule and
+    /// after the default route's way out, so it is only reached by traffic nothing claims. An app's IPv6 goes into its
+    /// tunnel, which carries IPv4 only: it fails there instead of being refused. When B07 lands this test must expect a
+    /// refusal — a green run here is not a claim that routing is right.
+    func testKnownDefectAnAppsIpv6EntersItsTunnelUntilB07() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        let (went, _) = try sim.connect("::1", as: alpha)
+        XCTAssertEqual(went.from, alpha, went.described)
+        XCTAssertEqual(went.outbound, "r-a", "today the tunnel takes it: \(went.described)")
+        XCTAssertEqual(went.refusedBy, "", "and nothing refuses it first")
+    }
+
+    // MARK: - Lookups
+
+    func testLookupsComeFromTheRouteResolvers() throws {
+        let sim = try EngineSim.start(input(setup()))
+        defer { sim.stop() }
+        // An app's own lookup: its route's resolver, through that route's tunnel.
+        let mine = try sim.lookup("alpha.test", "TXT", as: alpha)
+        XCTAssertEqual(mine.went.server, "dns-r-a", "the route's resolver answered: \(mine.went.described)")
+        XCTAssertEqual(mine.went.outbound, "r-a", "the lookup left through the route's tunnel: \(mine.went.described)")
+        XCTAssertEqual(mine.answer, "resolver-dns-r-a")
+        // Traffic with no program behind it (the system resolver's, which the compiler lets follow the default): the
+        // default VPN's resolver, never this Mac's, so no lookup of a VPN default's leaves here.
+        let common = try sim.lookup("omega.test", "TXT")
+        XCTAssertEqual(common.went.server, "dns-r-b", "the default route's resolver answered: \(common.went.described)")
+        XCTAssertEqual(common.went.outbound, "r-b")
+        XCTAssertNotEqual(common.went.server, "local", "no lookup left through this Mac")
+        // A Direct app's lookups: this Mac's own resolver, as its route says.
+        let direct = try sim.lookup("gamma.test", "TXT", as: gamma)
+        XCTAssertEqual(direct.went.server, "local", "a Direct app's lookups are this Mac's: \(direct.went.described)")
+        XCTAssertEqual(direct.answer, "resolver-local")
+        // A Block app's lookups are refused, whatever is asked: at the routing layer, for the packet to port 53, since
+        // the kill switch's Internet level lets a blocked app reach the home network but never a resolver on it.
+        let blocked = try sim.lookup("beta.test", "TXT", as: beta)
+        XCTAssertFalse(blocked.went.refusedBy.isEmpty, "a Block app asks nothing: \(blocked.went.described)")
+        XCTAssertFalse(blocked.answer.contains("resolver-"), "and no resolver answered it: \(blocked.answer)")
+    }
+
+    // MARK: - The local network at each kill-switch level
+
+    func testLanAddressesAtEachKillSwitchLevel() throws {
+        // At the Internet level a Block app keeps the home network, but never a resolver on it.
+        let internet = try EngineSim.start(input(setup(killLevel: .internet)))
+        defer { internet.stop() }
+        let vpnOnLan = try internet.lan(alpha)
+        XCTAssertEqual(vpnOnLan.outbound, "direct", "a VPN app's LAN traffic goes direct: \(vpnOnLan.described)")
+        let blockedOnLan = try internet.lan(beta)
+        XCTAssertEqual(blockedOnLan.outbound, "direct", "a Block app keeps the LAN at the Internet level: \(blockedOnLan.described)")
+        let blockedDns = try internet.lan(beta, port: 53)
+        XCTAssertFalse(blockedDns.refusedBy.isEmpty, "but never a resolver on it: \(blockedDns.described)")
+        // At the Home level the home network is the tunnel's: a Block app reaches none of it.
+        let home = try EngineSim.start(input(setup(killLevel: .home)))
+        defer { home.stop() }
+        let vpnHomeLan = try home.lan(alpha)
+        XCTAssertEqual(vpnHomeLan.outbound, "direct", "a VPN app's LAN traffic still goes direct: \(vpnHomeLan.described)")
+        let blockedHomeLan = try home.lan(beta)
+        XCTAssertFalse(blockedHomeLan.refusedBy.isEmpty, "a Block app reaches no LAN at the Home level: \(blockedHomeLan.described)")
+        let blockedHomeDns = try home.lan(beta, port: 53)
+        XCTAssertFalse(blockedHomeDns.refusedBy.isEmpty, "and no resolver of it: \(blockedHomeDns.described)")
+        // With the kill switch off nothing is blocked (a block turns it on), and the LAN stays direct for everyone.
+        let off = try EngineSim.start(input(setup(killLevel: .off, blocks: false)))
+        defer { off.stop() }
+        let vpnOffLan = try off.lan(alpha)
+        XCTAssertEqual(vpnOffLan.outbound, "direct", "a VPN app's LAN traffic goes direct: \(vpnOffLan.described)")
+        let directOffLan = try off.lan(gamma)
+        XCTAssertEqual(directOffLan.outbound, "direct", "and a Direct app's too: \(directOffLan.described)")
+    }
+
+    // MARK: - The configs that are not the running setup
+
+    func testDenyAllRefusesVpnApps() throws {
+        let s = setup()
+        let sim = try EngineSim.start(config: try Compiler.denyAll(input(s)), input: input(s))
+        defer { sim.stop() }
+        // An app that would go through a VPN is refused: connections and lookups alike.
+        let (vpn, code) = try sim.connect(nowhere, as: alpha)
+        XCTAssertFalse(vpn.refusedBy.isEmpty, "an app that would go through a VPN is refused: \(vpn.described)")
+        XCTAssertEqual(vpn.outbound, "")
+        XCTAssertEqual(code, "000")
+        let looked = try sim.lookup("alpha.test", "TXT", as: alpha)
+        XCTAssertFalse(looked.went.refusedBy.isEmpty, "and it asks nothing: \(looked.went.described)")
+        // A Direct app keeps its own way out, and reaches it.
+        let (direct, directCode) = try sim.connect("gamma.test", as: gamma, address: try sim.standIn("gamma.test", as: gamma))
+        XCTAssertEqual(direct.outbound, "direct", direct.described)
+        XCTAssertEqual(directCode, "200", direct.described)
+        // And so does unbraid itself: its own updates and sign-ins never depend on a tunnel.
+        let itself = try sim.connect(nowhere, as: EngineSim.itself, seconds: 1).went
+        XCTAssertEqual(itself.outbound, "direct", itself.described)
+    }
+
+    /// **Documents a known defect; flips when batch B06 (H3) lands.** This test asserts today's behaviour, which is wrong:
+    /// a copy sealed before this setting existed runs `Compiler.staleFallback`, which keeps the blocks but has no route at
+    /// all, so an app that was on a VPN leaves Direct — from this Mac's own address. When B06 lands this test must expect a
+    /// refusal. A green run here is not a claim that routing is right.
+    func testKnownDefectTheStaleSealFallbackSendsAVpnAppsTrafficDirectUntilB06() throws {
+        let s = setup()
+        let i = input(s)
+        let sim = try EngineSim.start(config: try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps), input: i)
+        defer { sim.stop() }
+        let (went, code) = try sim.connect("alpha.test", as: alpha, address: try sim.standIn("alpha.test", as: alpha))
+        XCTAssertEqual(went.outbound, "direct", "today an app that was on a VPN leaves this Mac's address: \(went.described)")
+        XCTAssertEqual(code, "200", "and the traffic really reaches the target that way: \(went.described)")
+        // What the fallback does keep, and must keep after B06 too: a blocked app stays refused.
+        let (blocked, _) = try sim.connect(nowhere, as: beta)
+        XCTAssertFalse(blocked.refusedBy.isEmpty, "a Block app stays blocked: \(blocked.described)")
+    }
+
+    func testAPauseConfigKeepsBlockedAppsBlocked() throws {
+        let s = setup()
+        let sim = try EngineSim.start(input(paused(s)))
+        defer { sim.stop() }
+        // Traffic leaves without the VPN meanwhile; what was blocked stays blocked.
+        let (blocked, _) = try sim.connect(nowhere, as: beta)
+        XCTAssertFalse(blocked.refusedBy.isEmpty, "a Block app stays blocked through a pause: \(blocked.described)")
+        let (vpn, code) = try sim.connect("alpha.test", as: alpha, address: try sim.standIn("alpha.test", as: alpha))
+        XCTAssertEqual(vpn.outbound, "direct", "an app that was on a VPN leaves this Mac: \(vpn.described)")
+        XCTAssertEqual(code, "200", vpn.described)
+        let (other, _) = try sim.connect(nowhere, as: omega)
+        XCTAssertEqual(other.outbound, "direct", other.described)
+    }
+}
+
+private extension EngineSim {
+    /// A connection to the local network: the transform stands the compiler's local ranges in as a loopback address of
+    /// this Mac's where nothing answers, so the owner's router is never dialled and the dial itself is allowed to fail.
+    /// The route the engine gave the connection is the proof; a resolver on the network is refused before any dial.
+    func lan(_ key: String, port: Int? = nil) throws -> Went {
+        try connect(Bindings.lanAddress, port: port ?? target.port, as: key, seconds: 1).went
+    }
+}
