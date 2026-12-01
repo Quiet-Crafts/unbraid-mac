@@ -97,7 +97,11 @@ struct MenuBarPanel: View {
                 } label: {
                     HStack(spacing: 8) {
                         Slash(color: s.color(id)).frame(width: Measure.slashColumn)
-                        Text(s.label(id)).lineLimit(1)
+                        let name = s.label(id)
+                        let route = s.route(id)
+                        Text(RouteText.line(name, route: route, routes: s.routes, compact: true)).lineLimit(1)
+                            .truncationMode(.middle)
+                            .accessibilityLabel(RouteText.line(name, route: route, routes: s.routes))
                         if v.phase == .on, let server = v.servers[id], let line = s.route(id)?.serverLine(server), !s.label(id).hasSuffix(" · \(line)") {
                             Text(line).font(.system(size: 11, design: .monospaced)).foregroundStyle(Ink.dim).lineLimit(1)
                         }

@@ -35,6 +35,73 @@ final class UiStateTests: XCTestCase {
         }
     }
 
+#if UNBRAID_TESTS
+    func testViaUsesFullNamesAndShortensOnlyTightRows() {
+        let entry = Route(id: "de", loc: Location(countryCode: "de", country: "Germany"))
+        var route = Route(id: "nl", loc: Location(countryCode: "NL", country: "Netherlands"), via: entry.id)
+        XCTAssertEqual(RouteText.line("Netherlands", route: route, routes: [entry]), "Netherlands via Germany")
+        XCTAssertTrue(place(route, [:], routes: [entry]).hasPrefix("Netherlands via Germany · "))
+        XCTAssertEqual(RouteText.line("Netherlands", route: route, routes: [entry], compact: true), "Netherlands via DE")
+
+        var unnamedCode = entry
+        unnamedCode.loc.countryCode = nil
+        XCTAssertEqual(RouteText.line("Netherlands", route: route, routes: [unnamedCode], compact: true), "Netherlands via Germany")
+        route.viaNative = true
+        XCTAssertEqual(RouteText.line("Netherlands", route: route, routes: [entry]), "Netherlands via Germany, one tunnel")
+        XCTAssertEqual(RouteText.line("Netherlands", route: route, routes: []), "Netherlands · Entry route removed")
+
+        let peer = WgPeer(name: "Office", privateKey: "", address: [], publicKey: "", endpoint: "192.0.2.1:51820", allowedIps: [])
+        let office = Route(id: "office", wg: peer, via: entry.id)
+        var other = Route(id: "other", wg: peer, via: entry.id)
+        other.wg?.endpoint = "192.0.2.2:51820"
+        let setup = Setup(routes: [entry, office, other])
+        XCTAssertTrue(place(office, [:], routes: setup.routes, name: setup.label(office.id)).hasPrefix("Office · 192.0.2.1 via Germany · "))
+        XCTAssertTrue(place(other, [:], routes: setup.routes, name: setup.label(other.id)).hasPrefix("Office · 192.0.2.2 via Germany · "))
+    }
+
+    func testRemovedViaIsNeverStraight() {
+        let route = Route(id: "nl", via: "deleted")
+        var setup = Setup()
+        setup.routes = [route]
+        let removed = ViaField(ViaChoice(entry: route.via), setup: setup, pending: route)
+        XCTAssertEqual(removed.title, "Entry route removed")
+        XCTAssertEqual(removed.problem, "Choose another entry or choose Straight to the server")
+        XCTAssertFalse(removed.straight)
+
+        let straight = ViaField(ViaChoice(), setup: setup, pending: route)
+        XCTAssertTrue(straight.straight)
+        XCTAssertEqual(straight.title, "Straight to the server")
+        XCTAssertNil(straight.problem)
+
+        let damaged = ViaField(ViaChoice(native: true), setup: setup, pending: route)
+        XCTAssertFalse(damaged.straight)
+        XCTAssertNotNil(damaged.problem)
+    }
+
+    func testViaPickerLabelsMatchAndExplainAnUnusableEntry() {
+        let amsterdam = Route(id: "ams", loc: Location(country: "Netherlands", city: "Amsterdam"))
+        let rotterdam = Route(id: "rot", loc: Location(country: "Netherlands", city: "Rotterdam", proto: "openvpn_tcp"))
+        let exit = Route(id: "de", loc: Location(country: "Germany"))
+        var setup = Setup()
+        setup.routes = [amsterdam, rotterdam, exit]
+        let usable = ViaField(ViaChoice(entry: amsterdam.id), setup: setup, pending: exit)
+        XCTAssertEqual(usable.title, "Netherlands · Amsterdam")
+        XCTAssertNil(usable.problem)
+        let unusable = ViaField(ViaChoice(entry: rotterdam.id), setup: setup, pending: exit)
+        XCTAssertEqual(unusable.title, "Netherlands · Rotterdam")
+        XCTAssertEqual(unusable.problem, "Germany can go through a WireGuard route only")
+        XCTAssertFalse(unusable.straight)
+
+        var mullvad = Route(id: "mullvad-ams", loc: amsterdam.loc)
+        mullvad.loc.provider = "mullvad"
+        setup.routes.append(mullvad)
+        XCTAssertEqual(ViaField.entryLabel(amsterdam, setup: setup, excluding: exit.id), "Netherlands · Amsterdam · Nord")
+        XCTAssertEqual(ViaField(ViaChoice(entry: mullvad.id), setup: setup, pending: exit).title, "Netherlands · Amsterdam · Mullvad")
+        setup.routes.append(Route(id: "other-ams", loc: amsterdam.loc))
+        XCTAssertEqual(ViaField(ViaChoice(entry: amsterdam.id), setup: setup, pending: exit).title, "Netherlands · Amsterdam · Nord · ams")
+    }
+#endif
+
     func testTailscaleStatesAreNamedOnce() {
         XCTAssertNil(TailscaleStatus(nil))
         XCTAssertEqual(TailscaleStatus("Running"), .connected)

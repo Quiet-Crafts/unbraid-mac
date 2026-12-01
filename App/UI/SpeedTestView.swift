@@ -205,6 +205,13 @@ struct SpeedTestView: View {
 
     // MARK: Content
 
+    private func defaultRouteSummary(_ setup: Setup, route: Route?) -> String {
+        let name = setup.label(setup.defaultRoute)
+        guard let route else { return "\(name) · Your normal connection" }
+        let details = place(route, [:], routes: setup.routes, name: name)
+        return route.via != nil || route.viaNative ? details : "\(name) · \(details)"
+    }
+
     private var preparation: some View {
         let s = model.setup, route = s.route(s.defaultRoute)
         let phase = model.vpn.state.phase
@@ -220,7 +227,7 @@ struct SpeedTestView: View {
                     RouteBadge(route: route, id: s.defaultRoute, size: 24)
                     VStack(alignment: .leading, spacing: 4) {
                         Text("Default route").overline()
-                        Text([s.label(s.defaultRoute), route.map { place($0, [:]) } ?? "Your normal connection"].joined(separator: " · "))
+                        Text(defaultRouteSummary(s, route: route))
                             .font(.system(size: 13, weight: .semibold))
                     }
                 }

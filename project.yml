@@ -170,6 +170,7 @@ targets:
       # The real Kyber library behind IVPN's key exchange (tools/build-kyber.sh), tested by Tests/KyberLibraryTests.swift.
       - App/Engine/KyberEngine.swift
       - App/Engine/Probe.swift
+      - App/UI/RouteText.swift
       - Shared/Fail.swift
       - Shared/Redact.swift
       - Shared/Log.swift
@@ -197,6 +198,7 @@ targets:
       base:
         GENERATE_INFOPLIST_FILE: YES
         ENABLE_USER_SCRIPT_SANDBOXING: NO
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: $(inherited) UNBRAID_TESTS
 schemes:
   unbraid:
     build: { targets: { unbraid: all, UnbraidTests: [test] } }

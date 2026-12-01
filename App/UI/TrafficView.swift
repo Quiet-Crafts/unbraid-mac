@@ -397,7 +397,8 @@ private struct ExitDetail: View {
     /// The provider of today's route with this Stats id (an id carries a digest of what carried it, so a route changed since has none).
     private var provider: (any Provider)? {
         let model = AppModel.shared
-        let route = (model.setup.routes + (model.vpn.running?.routes ?? [])).first { StatsMath.idOf($0) == exit }
+        let route = StatsMath.matchingRoute(exit, setup: model.setup)
+            ?? model.vpn.running.flatMap { StatsMath.matchingRoute(exit, setup: $0) }
         guard let route, !route.imported, let p = Providers.get(route.loc.provider), p.reportsQuality else { return nil }
         return p
     }

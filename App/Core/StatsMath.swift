@@ -118,6 +118,8 @@ nonisolated struct StatsView: Sendable, Equatable {
     var dailyPeaks: [Int64: [String: Int64]]
     /// Each exit's fastest speed test in the period (by download).
     var tests: [String: TestResult]
+    /// Exits with a speed test anywhere in retained history.
+    var testedExits: Set<String>
     /// Hours protected per day: this week's seven days, and the last 13 weeks (91 days from `heatStart`; -1 = future).
     var week: [Float]
     var weekMs: Int64
@@ -182,15 +184,19 @@ nonisolated enum StatsMath {
     }
 
     /// Identifies the carrier without keeping credentials in the statistics file.
-    static func idOf(_ route: Route) -> String {
+    static func idOf(_ route: Route, setup: Setup? = nil) -> String {
         let l = route.loc
-        let parts: [String]
+        var parts: [String]
         if let wg = route.wg { parts = ["wg", wg.endpoint, wg.publicKey] }
         else if let ov = route.ovpn {
             parts = ["ovpn"] + ovpnServers(ov.config)
         } else if let ss = route.ss { parts = ["ss", ss.server, String(ss.port)] }
         else if let ts = route.tsExit { parts = ["ts", ts] }
         else { parts = [l.provider, l.countryCode ?? "", l.countryId.map(String.init) ?? "", l.cityId.map(String.init) ?? "", l.city ?? "", l.region ?? "", l.group ?? "", l.proto ?? "", l.pinned?.host ?? ""] }
+        if route.via != nil || route.viaNative {
+            parts += ["via", route.via ?? "", route.viaNative ? "1" : "0"]
+            if let entry = setup?.route(route.via) { parts.append(idOf(entry)) }
+        }
         let digest = SHA256.hash(data: Data(parts.joined(separator: "\u{0}").utf8))
         return route.id + "@" + digest.prefix(5).map { String(format: "%02x", $0) }.joined()
     }
@@ -228,7 +234,7 @@ nonisolated enum StatsMath {
         return remotes + [port, proto].compactMap { $0 }
     }
 
-    static func idOf(_ id: String, setup: Setup) -> String { setup.route(id).map(idOf) ?? id }
+    static func idOf(_ id: String, setup: Setup) -> String { setup.route(id).map { idOf($0, setup: setup) } ?? id }
     static func legacy(_ id: String) -> Bool { !id.contains("@") && id != home && id != DIRECT && !id.hasPrefix(tsNode) }
     static func routeId(_ id: String) -> String { String(id.split(separator: "@", maxSplits: 1, omittingEmptySubsequences: false)[0]) }
     /// What the Speed Test page tests for a Stats exit (`idOf`): a Tailscale node as it is, a route by the running
@@ -239,7 +245,7 @@ nonisolated enum StatsMath {
     }
 
     static func matchingRoute(_ id: String, setup: Setup) -> Route? {
-        setup.routes.first { idOf($0) == id }
+        setup.routes.first { idOf($0, setup: setup) == id }
     }
 
     static func historyRuns(_ rows: [TestResult]) -> [TestResult] {
@@ -525,7 +531,7 @@ nonisolated enum StatsMath {
         let stored = source.exits()
         var exits: [String: ExitInfo] = [:]
         // Each route's id is worked out once (it reads a whole OpenVPN config), not once per stored exit.
-        let byId = Dictionary(setup.routes.map { (idOf($0), $0) }, uniquingKeysWith: { first, _ in first })
+        let byId = Dictionary(setup.routes.map { (idOf($0, setup: setup), $0) }, uniquingKeysWith: { first, _ in first })
         for id in Set(stored.keys).union(byId.keys).union([DIRECT]) {
             if let r = byId[id] { exits[id] = ExitInfo(id: id, code: r.code, name: r.name, via: via(r), tone: .route(r.hue)) }
             else if id == DIRECT { exits[id] = ExitInfo(id: id, code: "··", name: "Direct", via: "outside the VPN", tone: .direct) }
@@ -561,7 +567,8 @@ nonisolated enum StatsMath {
         }
         let a = dayStartMs(from, tz: tz), b = dayStartMs(to + 1, tz: tz)
         var tests: [String: TestResult] = [:]
-        for t in source.tests() where t.exit != "all" && t.at >= a && t.at < b {
+        let retainedTests = source.tests().filter { $0.exit != "all" }
+        for t in retainedTests where t.at >= a && t.at < b {
             if let k = tests[t.exit], k.down >= t.down { continue }
             tests[t.exit] = t
         }
@@ -582,6 +589,7 @@ nonisolated enum StatsMath {
             total: byExit.values.reduce(Traffic(), +), columns: columns, labels: labels,
             selected: p == .day ? hourNow : Int(today - from),
             apps: sameTools(source.apps(from, to), home: homeFolder, routed: Set(setup.apps.keys)), peaks: peaks, dailyPeaks: daily, tests: tests,
+            testedExits: Set(retainedTests.map(\.exit)),
             week: week, weekMs: Int64(week.filter { $0 > 0 }.reduce(0, +) * 3_600_000), heat: heat, heatStart: heatStart)
     }
 }

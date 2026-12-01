@@ -5,12 +5,67 @@ let nordGroups: [(key: String?, label: String)] = [
     (nil, "Standard"), ("legacy_p2p", "P2P"), ("legacy_dedicated_ip", "Dedicated IP"), ("legacy_double_vpn", "Double VPN"), ("legacy_onion_over_vpn", "Onion"),
 ]
 
-/// Where a route leaves, in words: "NordVPN · P2P · Amsterdam · OpenVPN", or the kind of own server.
+/// The saved Via, if any, followed by the exit details or the kind of own server.
 /// `tcp`: the Automatic routes now on OpenVPN TCP (`VpnState.autoTcp`). `routes`: the setup's, to name a Via entry.
-func place(_ r: Route, _ live: [String: Server], tcp: [String] = [], routes: [Route] = []) -> String {
-    let base = placeOnly(r, live, tcp: tcp)
-    guard let v = r.via else { return base }
-    return base + " · via \(routes.first { $0.id == v }?.name ?? "a removed route")" + (r.viaNative ? ", one tunnel" : "")
+func place(_ r: Route, _ live: [String: Server], tcp: [String] = [], routes: [Route] = [], name: String? = nil) -> String {
+    let details = placeOnly(r, live, tcp: tcp)
+    guard r.via != nil || r.viaNative else { return details }
+    return RouteText.line(name ?? r.name, route: r, routes: routes) + " · " + details
+}
+
+nonisolated enum RouteText {
+    static func line(_ base: String, route: Route?, routes: [Route], compact: Bool = false) -> String {
+        guard let route else { return base }
+        guard let id = route.via else { return route.viaNative ? base + " · Via needs attention" : base }
+        guard let entry = routes.first(where: { $0.id == id }) else { return base + " · " + ViaField.removedTitle }
+        let code = entry.loc.countryCode?.nilIfEmpty?.uppercased()
+        let name = compact ? code ?? entry.name : entry.name
+        return base + " via \(name)" + (route.viaNative ? ", one tunnel" : "")
+    }
+}
+
+nonisolated struct ViaField {
+    static let straightTitle = "Straight to the server"
+    static let removedTitle = "Entry route removed"
+    private static let chooseAgain = "Choose another entry or choose \(straightTitle)"
+    let title: String
+    let problem: String?
+    let straight: Bool
+
+    init(_ choice: ViaChoice, setup: Setup, pending: Route?) {
+        straight = choice.entry == nil && !choice.native
+        if straight {
+            title = Self.straightTitle
+            problem = nil
+        } else if let id = choice.entry {
+            if let entry = setup.route(id) {
+                title = Self.entryLabel(entry, setup: setup, excluding: pending?.id) + (choice.native ? ", one tunnel" : "")
+                problem = Self.problem(choice, setup: setup, pending: pending)
+            } else {
+                title = Self.removedTitle
+                problem = Self.chooseAgain
+            }
+        } else {
+            title = "Choose an entry route"
+            problem = Self.problem(choice, setup: setup, pending: pending) ?? Self.chooseAgain
+        }
+    }
+
+    static func entryLabel(_ entry: Route, setup: Setup, excluding exitID: String?) -> String {
+        let label = setup.label(entry.id)
+        let matches = setup.routes.filter {
+            $0.id != entry.id && $0.id != exitID && $0.via == nil && $0.tsExit == nil && setup.label($0.id) == label
+        }
+        guard !matches.isEmpty else { return label }
+        let qualified = "\(label) · \(entry.source)"
+        return matches.contains { $0.source == entry.source } ? "\(qualified) · \(entry.id)" : qualified
+    }
+
+    static func problem(_ choice: ViaChoice, setup: Setup, pending: Route?) -> String? {
+        guard var pending, setup.route(pending.id) != nil else { return nil }
+        (pending.via, pending.viaNative) = (choice.entry, choice.native)
+        return setup.viaProblem(pending)
+    }
 }
 
 private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String]) -> String {
@@ -22,6 +77,7 @@ private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String]) -> S
 }
 
 
+#if !UNBRAID_TESTS
 /// Home access: the tailnet and home subnets, reached from every app.
 struct HomeRow: View {
     private let model = AppModel.shared
@@ -81,6 +137,8 @@ extension VpnState {
     /// The route's health now (`RouteHealth`); nil while not connected.
     func health(_ id: String) -> RouteHealth? { RouteHealth(id, phase: phase, silent: silent, blocked: blocked) }
 }
+
+#endif
 
 extension WgPeer {
     /// The endpoint's host for display: before the port's colon, an IPv6 address without its brackets.

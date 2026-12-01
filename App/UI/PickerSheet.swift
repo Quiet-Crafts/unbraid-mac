@@ -134,7 +134,7 @@ struct PickerSheet: View {
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(applying)
             Button(existingRoute != nil ? "Show \(picked ?? "…")" : "Use \(picked ?? "…")") { apply() }
-                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || viaProblem != nil)
+                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || viaField.problem != nil)
         }
         .frame(height: 620)
         .task(id: "\(provider?.id ?? "")\(group ?? "")") {
@@ -321,60 +321,53 @@ struct PickerSheet: View {
         return p
     }
 
-    /// `entry` as the pending route's Via, `native` as one tunnel: why it can't be used, or nil.
-    private func problem(_ entry: Route, native: Bool) -> String? {
-        guard var p = pending, let i = model.setup.routes.firstIndex(where: { $0.id == p.id }) else { return nil }
-        (p.via, p.viaNative) = (entry.id, native)
-        var s = model.setup
-        s.routes[i] = p
-        return s.viaProblem(p)
-    }
-
-    /// Why the chosen Via can't be used with the pending place, which then stops "Use".
-    private var viaProblem: String? {
-        guard let id = viaChoice.entry, let e = model.setup.route(id) else { return viaChoice.entry == nil ? nil : "This route goes through a route that no longer exists. Choose another Via" }
-        return problem(e, native: viaChoice.native)
-    }
-
-    private func label(_ r: Route) -> String { [r.name, r.source].joined(separator: " · ") }
+    private var viaField: ViaField { ViaField(viaChoice, setup: model.setup, pending: pending) }
 
     /// Whether this route can go through another at all: a WireGuard route (a provider's, or an own server's), or one that
     /// already has a Via, so it can be taken off.
     private var viaOffered: Bool {
         guard let p = pending else { return false }
-        return route?.via != nil || p.wg != nil || (!p.imported && p.loc.proto?.hasPrefix("openvpn") != true)
+        return viaChoice.entry != nil || viaChoice.native || route?.via != nil || route?.viaNative == true
+            || p.wg != nil || (!p.imported && p.loc.proto?.hasPrefix("openvpn") != true)
     }
 
     @ViewBuilder private var viaRow: some View {
         if viaOffered, let r = route {
-            let entries = model.setup.routes.filter { $0.id != r.id && $0.via == nil && $0.tsExit == nil }
-            let chosen = viaChoice.entry.flatMap { model.setup.route($0) }
+            let setup = model.setup
+            let pending = self.pending
+            let field = ViaField(viaChoice, setup: setup, pending: pending)
+            let entries = setup.routes.filter { $0.id != r.id && $0.via == nil && $0.tsExit == nil }
             let hops = pending.flatMap { p in p.imported ? nil : Providers.get(p.loc.provider).flatMap { $0.nativeHop ? $0 : nil } }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("Via").font(.callout).foregroundStyle(.secondary)
                     Menu {
-                        Button { viaChoice = ViaChoice(); viaTouched = true } label: { Label("None, straight to the server", systemImage: viaChoice.entry == nil ? "checkmark" : "") }
+                        Button { viaChoice = ViaChoice(); viaTouched = true } label: {
+                            Label(ViaField.straightTitle, systemImage: field.straight ? "checkmark" : "")
+                        }
                         ForEach(entries) { e in
-                            let why = problem(e, native: false)
-                            Button { viaChoice = ViaChoice(entry: e.id); viaTouched = true } label: {
-                                Label("\(label(e)): two tunnels", systemImage: viaChoice.entry == e.id && !viaChoice.native ? "checkmark" : "")
+                            let name = ViaField.entryLabel(e, setup: setup, excluding: r.id)
+                            let two = ViaChoice(entry: e.id)
+                            let one = ViaChoice(entry: e.id, native: true)
+                            let why = ViaField.problem(two, setup: setup, pending: pending)
+                            Button { viaChoice = two; viaTouched = true } label: {
+                                Label("\(name): two tunnels", systemImage: viaChoice == two ? "checkmark" : "")
                             }.disabled(why != nil)
-                                .help(why ?? "Two tunnels: \(e.name) sees this Mac's address, this server only its")
-                            if let hops, problem(e, native: true) == nil {
-                                Button { viaChoice = ViaChoice(entry: e.id, native: true); viaTouched = true } label: {
-                                    Label("\(label(e)), one tunnel", systemImage: viaChoice.entry == e.id && viaChoice.native ? "checkmark" : "")
+                                .help(why ?? "Two tunnels: \(name) sees this Mac's address, this server only its")
+                            if let hops, ViaField.problem(one, setup: setup, pending: pending) == nil {
+                                Button { viaChoice = one; viaTouched = true } label: {
+                                    Label("\(name), one tunnel", systemImage: viaChoice == one ? "checkmark" : "")
                                 }.help("\(hops.name)'s multi-hop: its server there forwards to this one. Faster, but your network can tell which server you leave from")
                             }
                         }
                     } label: {
-                        Text(chosen.map { label($0) + (viaChoice.native ? ", one tunnel" : "") } ?? "None, straight to the server")
-                    }.fixedSize().accessibilityLabel("Via")
+                        Text(field.title).foregroundStyle(field.problem == nil ? .primary : Ink.warningText).lineLimit(1)
+                    }.accessibilityLabel("Via").accessibilityValue(Text(field.title))
                     Spacer()
                 }
-                if let why = viaProblem {
-                    Text(why).font(.caption).foregroundStyle(Ink.failedText).fixedSize(horizontal: false, vertical: true)
-                } else if chosen != nil {
+                if let why = field.problem {
+                    Text(why).font(.caption).foregroundStyle(Ink.warningText).fixedSize(horizontal: false, vertical: true)
+                } else if !field.straight {
                     Text(viaChoice.native ? "One tunnel: your network sees which server you leave from." : "Two tunnels: the first route sees this Mac's address, this one only the first's. If the first isn't connected, this one waits instead of going straight.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }

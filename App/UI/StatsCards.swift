@@ -400,9 +400,20 @@ struct LiveCard: View {
                 .accessibilityLabel("Download over the last minute: \(Units.rate(Double(live.downNow))) now")
                 Text("Per route · now").overline()
                 ForEach(exits, id: \.self) { exit in
+                    let route = setup.route(exit)
+                    let historyID = StatsMath.idOf(exit, setup: setup)
+                    let saved = v.exits[historyID]
+                    let name = saved?.name ?? route?.name ?? exit
                     HStack(spacing: 12) {
-                        RouteDot(color: v.exits[StatsMath.idOf(exit, setup: model.vpn.running ?? model.setup)]?.color ?? Ink.dim)
-                        Text(v.exits[StatsMath.idOf(exit, setup: model.vpn.running ?? model.setup)]?.name ?? model.setup.route(exit)?.name ?? exit).lineLimit(1)
+                        RouteDot(color: saved?.color ?? Ink.dim)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(RouteText.line(name, route: route, routes: setup.routes, compact: true)).lineLimit(1)
+                                .truncationMode(.middle)
+                                .accessibilityLabel(RouteText.line(name, route: route, routes: setup.routes))
+                            if route?.via != nil, !v.testedExits.contains(historyID) {
+                                Text("No speed tests for this route yet").font(.caption).foregroundStyle(Ink.dim)
+                            }
+                        }
                         Spacer()
                         Text(Units.rate(Double(live.down[exit]?.last ?? 0))).font(.system(size: 12, design: .monospaced))
                     }

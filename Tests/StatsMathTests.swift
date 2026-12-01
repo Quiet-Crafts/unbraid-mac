@@ -788,6 +788,57 @@ final class StatsMathTests: XCTestCase {
         sqlite3_finalize(stmt)
     }
 
+    func testViaStartsItsOwnSpeedHistory() {
+        var setup = Setup()
+        let route = Route(id: "nl", loc: Location(countryCode: "NL", country: "Netherlands"))
+        setup.routes = [route, Route(id: "de", loc: Location(countryCode: "DE")), Route(id: "se")]
+        let straight = StatsMath.idOf(route)
+        XCTAssertEqual(straight, "nl@33ea2e286d")
+
+        setup.routes[0].via = "de"
+        let via = StatsMath.idOf("nl", setup: setup)
+        XCTAssertNotEqual(via, straight)
+        XCTAssertNil(StatsMath.speedTestExit(straight, running: setup))
+        XCTAssertEqual(StatsMath.speedTestExit(via, running: setup), "nl")
+        XCTAssertEqual(StatsMath.routeId(via), "nl")
+
+        let at = ms(2026, 10, 20, 9)
+        let now = Date(timeIntervalSince1970: Double(at) / 1000)
+        let earlier = TestResult(at: at, exit: straight, via: "", server: "", ip: "", down: 100, up: 20, idle: 5)
+        var source = StatsSource(exits: { [:] }, perDay: { _, _ in [:] }, perHour: { _ in [:] },
+                                 apps: { _, _ in [] }, peaks: { _, _ in [] }, tests: { [earlier] }, spans: { _, _ in [] })
+        let empty = StatsMath.view(.day, now: now, tz: utc, setup: setup, source: source)
+        XCTAssertNil(empty.tests[via])
+        XCTAssertEqual(empty.tests[straight], earlier)
+        var matched = earlier
+        matched.exit = via
+        source.tests = { [earlier, matched] }
+        XCTAssertEqual(StatsMath.view(.day, now: now, tz: utc, setup: setup, source: source).tests[via], matched)
+
+        matched.at = ms(2026, 10, 19, 9)
+        let today = StatsMath.view(.day, now: now, tz: utc, setup: setup, source: source)
+        XCTAssertNil(today.tests[via])
+        XCTAssertTrue(today.testedExits.contains(via))
+
+        setup.routes[1].loc.countryCode = "SE"
+        let rerouted = StatsMath.idOf("nl", setup: setup)
+        XCTAssertNotEqual(rerouted, via)
+        XCTAssertNil(StatsMath.speedTestExit(via, running: setup))
+        XCTAssertEqual(StatsMath.speedTestExit(rerouted, running: setup), "nl")
+        XCTAssertFalse(today.testedExits.contains(rerouted))
+        setup.routes[1].loc.countryCode = "DE"
+
+        setup.routes[0].viaNative = true
+        XCTAssertNotEqual(StatsMath.idOf("nl", setup: setup), via)
+        XCTAssertNil(StatsMath.speedTestExit(via, running: setup))
+        setup.routes[0].viaNative = false
+        setup.routes[0].via = "se"
+        XCTAssertNotEqual(StatsMath.idOf("nl", setup: setup), via)
+
+        setup.routes[0].via = nil
+        XCTAssertEqual(StatsMath.idOf("nl", setup: setup), straight)
+    }
+
     /// A route's week adds up every carrier it used: its current history, earlier ones and rows from before carriers.
     func testRouteIdFoldsEveryHistoryOfARoute() {
         let r = Route(id: "nl", loc: Location(provider: "mullvad", countryCode: "nl"))
