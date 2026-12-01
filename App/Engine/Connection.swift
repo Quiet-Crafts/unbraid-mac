@@ -102,6 +102,31 @@ final class Connection {
     #endif
     /// The setup the engine runs (not the one being edited): stats attribute traffic against it.
     var running: Setup? { committed?.input.setup }
+
+    /// Only a live, accepted configuration can be overriding an app's saved route.
+    private var proxyDisplayInput: Compiler.Input? {
+        guard state.phase == .on, state.runState.standIn == .none, let committed,
+              !committed.blocking, !committed.interim, !committed.held else { return nil }
+        return committed.input
+    }
+
+    func proxyOverrides(in saved: Setup) -> [String: String] {
+        AppsSort.proxyOverrideRoutes(proxyDisplayInput, in: saved)
+    }
+
+    func previewProxyApp(_ app: String, on route: String, in saved: Setup, makeDefault: Bool) -> String? {
+        guard var input = proxyDisplayInput else { return nil }
+        input.setup = saved
+        input.setup.setProxyApp(route, app, makeDefault: makeDefault)
+        input.siteDomain = .fromSetup
+        if input.apps[app]?.isEmpty != false {
+            // The preview only needs an installed path. The normal apply owns the catalogue's pattern updates.
+            guard let found = AppCatalog.shared.app(app), !found.missing, !found.path.isEmpty else { return nil }
+            input.apps[app] = [Compiler.pattern(forPath: found.path, ignoringCase: false)]
+        }
+        return AppsSort.proxyOverrideRoutes(input, in: saved, only: route)[app]
+    }
+
     /// Loopback port and password of the app's own way into each exit; nil until an engine runs with it.
     var probe: (port: Int, password: String)? { committed?.input.probe }
 

@@ -85,10 +85,11 @@ struct ProxyAppSheet: View {
     }
 
     var body: some View {
+        let setup = model.setup
         let q = query.trimmingCharacters(in: .whitespaces)
         let apps = model.apps.apps.filter { !$0.missing && AppSearch.matches(name: $0.name, id: $0.id, query: q) }
             .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        SheetFrame(title: "Which app runs this proxy?", subtitle: "This app will use Direct so it can connect without going through itself.") {
+        SheetFrame(title: "Which app runs this proxy?") {
             HStack {
                 TextField("Search Apps", text: $query).textFieldStyle(.roundedBorder)
                 Button("Choose Executable…", action: chooseExecutable).contentButton()
@@ -98,6 +99,14 @@ struct ProxyAppSheet: View {
                 // A program chosen with Choose Executable… (or hidden by the search) is named at the top, ticked.
                 if let c = chosen, !apps.contains(where: { $0.id == c }) { row(model.apps.app(c), name: model.appName(c), id: c) }
                 ForEach(apps) { row($0, name: $0.name, id: $0.id) }
+            }
+            if let chosen, let proxy = model.vpn.previewProxyApp(chosen, on: ask.id, in: setup, makeDefault: ask.makeDefault) {
+                let saved = setup.label(setup.routeOf(chosen))
+                Text("\(model.appName(chosen)) will connect directly while the \(proxy) route is active. Its saved route is \(saved).")
+                    .font(.caption).foregroundStyle(Ink.warningText)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Layout.gutter).padding(.bottom, 12)
             }
         } status: {
             Text(ask.makeDefault ? "Change it later with Change Proxy App… on the route's page." : chosen.map { model.appName($0) } ?? "").lineLimit(1)

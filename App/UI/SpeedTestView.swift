@@ -46,7 +46,7 @@ struct SpeedTestView: View {
                     preparation
                 } else if let picked {
                     content(options, picked)
-                } else if model.setup.prefs.testAllRoutes, (Connection.shared.running ?? model.setup).routes.count >= 2 {
+                } else if model.setup.prefs.testAllRoutes {
                     content(options, Choice(id: "all", name: "All", via: "", node: false, mark: Palette.direct, text: Palette.direct))
                 } else {
                     ContentUnavailableView("No VPN routes to test", systemImage: "gauge.with.dots.needle.33percent", description: Text("Move an app to a VPN route, or make one the default, to test its speed."))
@@ -246,13 +246,16 @@ struct SpeedTestView: View {
         let run = test.run, testing = test.testing
         // "All" unless a single exit's test is under way: that one keeps its own exit even when no other is left.
         let all = (chosen == "all" || options.isEmpty) && !(testing && run != nil)
+        let setup = Connection.shared.running ?? model.setup
+        let count = all ? setup.routes.count { selected.contains($0.id) } : 0
+        let selection = StatsMath.combinedSelection(selected: count, available: setup.routes.count)
         return ScrollView {
             VStack(spacing: Layout.gap) {
                 HStack(spacing: 16) {
                     Text("Route").foregroundStyle(Ink.dim)
                     GlassMenu(slash: c.mark, glass: false) {
                         Picker("Route", selection: Binding(get: { all ? "all" : c.id }, set: { chosen = $0; if $0 == "all" { selected = Set((Connection.shared.running ?? model.setup).activeRoutes.map(\.id)).intersection(Set(Connection.shared.tags.keys)) }; test.clear() })) {
-                            if model.setup.prefs.testAllRoutes && (Connection.shared.running ?? model.setup).routes.count >= 2 { Text("All").tag("all") }
+                            if model.setup.prefs.testAllRoutes && (options.isEmpty || setup.routes.count >= 2) { Text("All").tag("all") }
                             ForEach(options.filter { !$0.node }) { Text($0.name).tag($0.id) }
                             if options.contains(where: \.node) && options.contains(where: { !$0.node }) { Divider() }
                             ForEach(options.filter(\.node)) { Text("\($0.name) · Tailscale").tag($0.id) }
@@ -264,14 +267,14 @@ struct SpeedTestView: View {
                         Button("Cancel") { test.cancel() }.contentButton().controlSize(.large).keyboardShortcut(.cancelAction)
                     } else {
                         Button(run?.phase == .done || test.all?.phase == .done ? "Test Again" : "Start Test") { if all { beginAll() } else { start(c) } }
-                            .disabled(all && !(2...10).contains(selected.count))
+                            .disabled(all && !selection.canStart)
                             .contentButton(prominent: true).controlSize(.large).keyboardShortcut(.defaultAction)
                             .accessibilityLabel(all ? "Start speed test through the selected exits" : "Start speed test through \(c.name)")
                     }
                 }
 
                 if all {
-                    allContent(options)
+                    allContent(options, setup: setup, count: count, message: selection.message)
                 } else {
                 Reading(run: run, tint: c.mark)
 
@@ -311,18 +314,22 @@ struct SpeedTestView: View {
         }
     }
 
-    private func allContent(_ options: [Choice]) -> some View {
-        let setup = Connection.shared.running ?? model.setup
+    private func allContent(_ options: [Choice], setup: Setup, count: Int, message: String?) -> some View {
         let running = Set(setup.activeRoutes.map(\.id)).subtracting(setup.testing)
+        let countText = "\(count) selected"
+        let announcement = message.map { $0.hasPrefix(countText) ? $0 : "\(countText). \($0)" } ?? countText
         return VStack(alignment: .leading, spacing: 12) {
-            Text("Choose 2 to 10 exits").font(.heading)
-            ForEach(setup.routes) { route in
-                Toggle(isOn: Binding(get: { selected.contains(route.id) }, set: { if $0 { selected.insert(route.id) } else { selected.remove(route.id) } })) {
-                    VStack(alignment: .leading) {
-                        Text(route.name)
-                        if !running.contains(route.id) { Text("connects for the test").font(.system(size: 12)).foregroundStyle(Ink.dim) }
+            if !test.testing {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 6) {
+                        Text("Choose 2 to 10 exits").font(.heading)
+                        Text(countText).font(.caption).foregroundStyle(Ink.dim)
                     }
-                }.disabled(test.testing)
+                    if let message { Text(message).font(.caption).foregroundStyle(Ink.warningText) }
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityLabel("Choose 2 to 10 exits. \(announcement)")
+                .onChange(of: announcement, initial: true) { _, value in AccessibilityNotification.Announcement(value).post() }
             }
             if let all = test.all {
                 Card {
@@ -351,6 +358,14 @@ struct SpeedTestView: View {
                         }
                     }
                 }
+            }
+            ForEach(setup.routes) { route in
+                Toggle(isOn: Binding(get: { selected.contains(route.id) }, set: { if $0 { selected.insert(route.id) } else { selected.remove(route.id) } })) {
+                    VStack(alignment: .leading) {
+                        Text(route.name)
+                        if !running.contains(route.id) { Text("connects for the test").font(.system(size: 12)).foregroundStyle(Ink.dim) }
+                    }
+                }.disabled(test.testing)
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
     }

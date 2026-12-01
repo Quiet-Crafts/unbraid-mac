@@ -176,6 +176,14 @@ nonisolated enum StatsMath {
     static let tsNode = "ts:"
     static let testsKept = 100
 
+    static func combinedSelection(selected: Int, available: Int) -> (canStart: Bool, message: String?) {
+        if available < 2 { return (false, "Two exits are needed to compare.") }
+        if selected == 0 { return (false, "Select 2 more exits to start.") }
+        if selected == 1 { return (false, "Select 1 more exit to start.") }
+        if selected > 10 { return (false, "\(selected) selected. Deselect \(selected - 10) to start.") }
+        return (true, nil)
+    }
+
     /// What carried a route, for its history's label: the source, and an OpenVPN or Automatic protocol, whose history is apart
     /// ("AirVPN · OpenVPN TCP"). A route's own server shows its kind alone.
     static func via(_ r: Route) -> String {

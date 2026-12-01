@@ -6,6 +6,7 @@ nonisolated struct Row: Identifiable, Hashable, Sendable {
     let name: String
     let routeName: String
     let week: Int64
+    var proxyName: String? = nil
 }
 
 /// How the list is sorted: a column and a direction, names breaking ties, so apps with no data stay in A to Z order.
@@ -17,6 +18,22 @@ nonisolated struct AppsSort: Equatable {
     }
     /// The columns clicked, latest first: the earlier ones order what the latest leaves tied.
     var terms = [Term(key: .week, ascending: false)]
+
+    /// Proxy apps whose effective Direct route differs from their saved route.
+    static func proxyOverrideRoutes(_ input: Compiler.Input?, in saved: Setup, only routeID: String? = nil) -> [String: String] {
+        guard let input else { return [:] }
+        let blocked = input.blocked.union(Compiler.waitingProxies(input))
+        var overrides: [String: String] = [:]
+        for route in input.setup.activeRoutes(tailnet: input.websiteDomain) where !blocked.contains(route.id) {
+            guard routeID == nil || route.id == routeID,
+                  let app = route.socks5?.proxyApp, overrides[app] == nil,
+                  input.apps[app]?.isEmpty == false else { continue }
+            let savedRoute = saved.routeOf(app)
+            guard savedRoute == BLOCK || saved.route(savedRoute) != nil else { continue }
+            overrides[app] = route.name
+        }
+        return overrides
+    }
 
     func inOrder(_ a: Row, _ b: Row) -> Bool {
         for term in terms {

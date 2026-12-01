@@ -329,12 +329,13 @@ struct AppsView: View {
     /// The apps to list: this page's route, the search, system apps only when asked or routed, in the frozen order.
     private func shown(_ s: Setup) -> [Row] {
         let q = query.trimmingCharacters(in: .whitespaces)
+        let overrides = model.vpn.proxyOverrides(in: s)
         return model.apps.apps.filter { a in
             // One missing is listed only while it keeps a route of its own.
             (a.missing ? s.apps[a.id] != nil : filter.showSystem || !a.system || s.apps[a.id] != nil) && (route == nil || s.routeOf(a.id) == route)
                 && AppSearch.matches(name: a.name, id: a.id, query: q)
         }
-        .map { a in Row(id: a.id, name: a.name, routeName: s.label(s.routeOf(a.id)), week: rank[a.id] ?? 0) }
+        .map { a in Row(id: a.id, name: a.name, routeName: s.label(s.routeOf(a.id)), week: rank[a.id] ?? 0, proxyName: overrides[a.id]) }
         .sorted(by: filter.sort.inOrder)
     }
 

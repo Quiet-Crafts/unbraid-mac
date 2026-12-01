@@ -13,6 +13,67 @@ final class UiStateTests: XCTestCase {
         }
     }
 
+    func testProxyOverrideShowsOnlyAnActiveUnblockedProxy() {
+        let owner = "org.mozilla.firefox"
+        let proxy = Socks5Profile(name: "Office proxy", host: "127.0.0.1", port: 1080, item: "4E81C740-5D00-499E-B09D-1782DBA6BE80", proxyApp: owner)
+        let saved = Setup(routes: [Route(id: "nl", loc: .init(country: "Netherlands")), Route(id: "office", socks5: proxy)],
+                          apps: [owner: "nl", "office-client": "office"])
+        var input = Compiler.Input(setup: saved, links: [:], apps: [owner: ["firefox"]], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(AppsSort.proxyOverrideRoutes(input, in: saved), [owner: "Office proxy"])
+        XCTAssertEqual(Compiler.gated(input).setup.routeOf(owner), DIRECT)
+        XCTAssertEqual(saved.routeOf(owner), "nl")
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(nil, in: saved).isEmpty)
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: saved, only: "nl").isEmpty)
+
+        var block = saved
+        block.apps[owner] = BLOCK
+        input.setup = block
+        XCTAssertEqual(Compiler.gated(input).setup.routeOf(owner), DIRECT)
+        XCTAssertEqual(AppsSort.proxyOverrideRoutes(input, in: block), [owner: "Office proxy"])
+        XCTAssertEqual(AppsSort.proxyOverrideRoutes(input, in: block, only: "office"), [owner: "Office proxy"])
+        input.setup = saved
+
+        input.blocked = ["office"]
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: saved).isEmpty)
+        input.blocked = []
+        input.socks5 = nil
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: saved).isEmpty)
+        input.socks5 = [:]
+        input.setup.apps["office-client"] = nil
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: saved).isEmpty)
+        input.setup.setProxyApp("office", owner, makeDefault: true)
+        XCTAssertEqual(AppsSort.proxyOverrideRoutes(input, in: saved, only: "office"), [owner: "Office proxy"])
+        XCTAssertEqual(input.setup.routeOf(owner), "nl")
+
+        var direct = saved
+        direct.apps[owner] = DIRECT
+        input.setup = direct
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: direct).isEmpty)
+        input.setup = saved
+        input.apps = [:]
+        XCTAssertTrue(AppsSort.proxyOverrideRoutes(input, in: saved).isEmpty)
+    }
+
+    func testCombinedSpeedTestExplainsSelectionLimits() {
+        let over = StatsMath.combinedSelection(selected: 13, available: 13)
+        XCTAssertEqual(over.message, "13 selected. Deselect 3 to start.")
+        XCTAssertFalse(over.canStart)
+        XCTAssertEqual(StatsMath.combinedSelection(selected: 11, available: 13).message, "11 selected. Deselect 1 to start.")
+        XCTAssertEqual(StatsMath.combinedSelection(selected: 1, available: 13).message, "Select 1 more exit to start.")
+        XCTAssertFalse(StatsMath.combinedSelection(selected: 1, available: 13).canStart)
+        XCTAssertEqual(StatsMath.combinedSelection(selected: 0, available: 13).message, "Select 2 more exits to start.")
+        for available in 0...1 {
+            let tooFew = StatsMath.combinedSelection(selected: available, available: available)
+            XCTAssertEqual(tooFew.message, "Two exits are needed to compare.")
+            XCTAssertFalse(tooFew.canStart)
+        }
+        for count in 2...10 {
+            let ready = StatsMath.combinedSelection(selected: count, available: 13)
+            XCTAssertTrue(ready.canStart)
+            XCTAssertNil(ready.message)
+        }
+    }
+
     func testDarkSidebarWearsThePageColourAndLightKeepsItsGlass() {
         // Dark follows the page wash, light keeps its glass, and both respect the Sidebar setting.
         for (dark, solidity, pageWash, ground) in [
