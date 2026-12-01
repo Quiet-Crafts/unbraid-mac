@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 
 /// The Mac's emulator: the engine the app ships, run on the config `Compiler` makes from a realistic setup, with real
@@ -175,6 +176,109 @@ final class EngineSimTests: XCTestCase {
                 copy["rules"] = shape(inner, standingIn: standingIn).joined(separator: ";")
             }
             return (try? EngineSim.jsonText(copy)) ?? ""
+        }
+    }
+
+    // MARK: - A real tunnel
+
+    func testShadowsocksHopCarriesWireGuard() throws {
+        let override = ProcessInfo.processInfo.environment["UNBRAID_SING_BOX"].flatMap { $0.isEmpty ? nil : $0 }
+        guard override.map(FileManager.default.fileExists(atPath:)) != false,
+              let engine = try ProviderFixtures.engine() else {
+            throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh")
+        }
+        let target = try EngineSim.Target(requestPrefix: "GET /a0 HTTP/1.1\r\n")
+        let ports = EngineSim.freePorts(6)
+        guard ports.count == 6 else { throw Fail("no loopback ports for the WireGuard spike") }
+        let ssPort = ports[0], wgPort = ports[1], closedPort = ports[2]
+        let loopback = "127.0.0.1", serverIP = "192.0.2.1", clientIP = "192.0.2.2"
+        let innerPort = 51820, method = "aes-256-gcm", password = UUID().uuidString
+        let clientKey = Curve25519.KeyAgreement.PrivateKey(), serverKey = Curve25519.KeyAgreement.PrivateKey()
+        let logging: [String: Any] = ["level": "debug", "timestamp": false]
+
+        let server: [String: Any] = [
+            "log": logging,
+            "inbounds": [["type": "shadowsocks", "tag": "ss-in", "listen": loopback, "listen_port": ssPort,
+                          "method": method, "password": password, "network": "udp"]],
+            "endpoints": [["type": "wireguard", "tag": "wg-server", "address": ["\(serverIP)/32"], "mtu": 1280,
+                           "bind_interface": "lo0", "listen_port": wgPort,
+                           "private_key": serverKey.rawRepresentation.base64EncodedString(),
+                           "peers": [["public_key": clientKey.publicKey.rawRepresentation.base64EncodedString(),
+                                      "allowed_ips": ["\(clientIP)/32"]]]]],
+            "outbounds": [["type": "direct", "tag": "relay-loopback"]],
+            "route": ["rules": [
+                // The relay maps the fixed inner port to a free port, so another local service can own 51820.
+                ["inbound": "ss-in", "network": "udp", "ip_cidr": "\(loopback)/32", "port": innerPort,
+                 "action": "route", "outbound": "relay-loopback", "override_port": wgPort],
+                // sing-box presents the server endpoint's own tunnel address as loopback to its router.
+                ["inbound": "wg-server", "network": "tcp", "ip_cidr": "\(loopback)/32", "port": target.port,
+                 "action": "route", "outbound": "relay-loopback"],
+                ["action": "reject"],
+            ]],
+        ]
+        func client(_ port: Int, throughShadowsocks: Bool) -> [String: Any] {
+            var endpoint: [String: Any] = [
+                "type": "wireguard", "tag": "r-spike", "mtu": 1280, "address": ["\(clientIP)/32"],
+                "private_key": clientKey.rawRepresentation.base64EncodedString(),
+                "peers": [["public_key": serverKey.publicKey.rawRepresentation.base64EncodedString(),
+                           "address": loopback, "port": throughShadowsocks ? innerPort : closedPort,
+                           "allowed_ips": ["\(serverIP)/32"]]],
+            ]
+            var config: [String: Any] = [
+                "log": logging,
+                "inbounds": [["type": "mixed", "tag": "probe", "listen": loopback, "listen_port": port]],
+                "route": ["final": "r-spike"],
+            ]
+            if throughShadowsocks {
+                endpoint["detour"] = "ss-r-spike"
+                config["outbounds"] = [["type": "shadowsocks", "tag": "ss-r-spike", "server": loopback,
+                                        "server_port": ssPort, "method": method, "password": password, "network": "udp"]]
+            }
+            config["endpoints"] = [endpoint]
+            return config
+        }
+        func request(_ port: Int) -> (Int32, String) {
+            EngineSim.command("/usr/bin/curl", ["-sS", "--noproxy", "", "--max-time", "3", "-w", "\n%{http_code}",
+                                                "--proxy", "socks5://\(loopback):\(port)", "http://\(serverIP):\(target.port)/a0"])
+        }
+        func prove(_ sim: EngineSim, _ fragments: String...) throws {
+            let log = sim.logText()
+            let line = try XCTUnwrap(log.split(separator: "\n").first { line in fragments.allSatisfy { line.contains($0) } },
+                                     "Missing \(fragments.joined(separator: " / ")) in:\n\(EngineSim.tail(log))")
+            print("A0 \(line)")
+        }
+
+        let relay = try EngineSim.startUnmodified(server, engine: engine, target: target)
+        defer { relay.stop() }
+        let live = try EngineSim.startUnmodified(client(ports[3], throughShadowsocks: true), engine: engine, target: target)
+        defer { live.stop() }
+        let (status, response) = request(ports[3])
+        XCTAssertEqual(status, 0, "\(response)\n\(EngineSim.tail(live.logText()))\n\(EngineSim.tail(relay.logText()))")
+        XCTAssertEqual(response, "ok\n200")
+        XCTAssertEqual(target.hits, 1)
+        try prove(live, "endpoint/wireguard[r-spike]", "outbound connection to \(serverIP):\(target.port)")
+        try prove(live, "outbound/shadowsocks[ss-r-spike]: outbound packet connection to \(loopback):\(innerPort)")
+        try prove(relay, "inbound/shadowsocks[ss-in]: inbound packet connection to \(loopback):\(innerPort)")
+        try prove(live, "endpoint/wireguard[r-spike]", "received handshake response")
+        try prove(relay, "endpoint/wireguard[wg-server]: inbound connection to \(loopback):\(target.port)")
+        XCTAssertFalse(live.logText().contains("outbound/direct["))
+        live.stop()
+        relay.stop()
+
+        // Each control starts with fresh handshake state; the HTTP listener stays alive throughout.
+        for (port, detoured, control) in [(ports[4], true, "SS stopped"), (ports[5], false, "plain WG to closed port")] {
+            let probe = try EngineSim.startUnmodified(client(port, throughShadowsocks: detoured), engine: engine, target: target)
+            defer { probe.stop() }
+            let (status, response) = request(port)
+            XCTAssertGreaterThan(status, 0, control)
+            XCTAssertTrue(response.hasSuffix("\n000"), "\(control): \(response)")
+            XCTAssertEqual(target.hits, 1, control)
+            let log = probe.logText()
+            XCTAssertFalse(log.contains("outbound/direct["), control)
+            XCTAssertFalse(log.contains("received handshake response"), control)
+            XCTAssertEqual(log.contains("outbound/shadowsocks[ss-r-spike]"), detoured, control)
+            try prove(probe, "endpoint/wireguard[r-spike]", "sending handshake initiation")
+            print("A0 \(control): HTTP 000, curl exit \(status), target hits \(target.hits)")
         }
     }
 

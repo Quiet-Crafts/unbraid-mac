@@ -206,18 +206,33 @@ final class EngineSim {
                 responders.append(responder)
             }
             let target = try Target()
-            let dir = FileManager.default.temporaryDirectory.appending(path: "unbraid-engine-sim-\(UUID().uuidString)")
-            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
             do {
-                return try EngineSim(engine: engine, config: try jsonText(bindings.runnable(object)), dir: dir,
-                                     bindings: bindings, target: target, responders: responders)
+                return try launch(engine, config: jsonText(bindings.runnable(object)),
+                                  bindings: bindings, target: target, responders: responders)
             } catch {
-                try? FileManager.default.removeItem(at: dir)
                 guard taken(error) else { throw error }
                 refused = error
             }
         }
         throw refused ?? Fail("the engine didn't start")
+    }
+
+    /// Run a loopback fixture as written, keeping its real endpoints and outbounds.
+    static func startUnmodified(_ config: [String: Any], engine: URL, target: Target) throws -> EngineSim {
+        try launch(engine, config: jsonText(config), bindings: Bindings(), target: target, responders: [])
+    }
+
+    private static func launch(_ engine: URL, config: String, bindings: Bindings, target: Target,
+                               responders: [Responder]) throws -> EngineSim {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unbraid-engine-sim-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            return try EngineSim(engine: engine, config: config, dir: dir,
+                                 bindings: bindings, target: target, responders: responders)
+        } catch {
+            try? FileManager.default.removeItem(at: dir)
+            throw error
+        }
     }
 
     /// Whether an engine that didn't come up stopped because a loopback port it was given was taken in the meantime.
@@ -461,16 +476,30 @@ final class EngineSim {
         private let counter = Counter()
         let port: Int
 
-        init() throws {
+        convenience init() throws { try self.init(requestPrefix: nil) }
+
+        /// Match the HTTP request line before replying when a test needs to verify upload as well as download.
+        init(requestPrefix: String?) throws {
+            let expected = requestPrefix.map { Data($0.utf8) }
             let parameters = NWParameters.tcp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             listener = try NWListener(using: parameters)
             let counter = self.counter
             listener.newConnectionHandler = { connection in
                 connection.start(queue: .global())
-                counter.bump()
-                connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".utf8),
-                                completion: .contentProcessed { _ in connection.cancel() })
+                let reply: @Sendable () -> Void = {
+                    counter.bump()
+                    connection.send(content: Data("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".utf8),
+                                    completion: .contentProcessed { _ in connection.cancel() })
+                }
+                if let expected {
+                    connection.receive(minimumIncompleteLength: expected.count, maximumLength: expected.count) { data, _, _, _ in
+                        guard data == expected else { connection.cancel(); return }
+                        reply()
+                    }
+                } else {
+                    reply()
+                }
             }
             listener.start(queue: .global())
             var ready = 0
