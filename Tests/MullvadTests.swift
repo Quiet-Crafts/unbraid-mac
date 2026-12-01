@@ -170,7 +170,7 @@ final class MullvadTests: XCTestCase {
             _ = try await provider.signIn(["account": acct.account])
             _ = try await provider.signIn(["account": acct.account])
             let attempts = await calls.attempts.map { $0.components(separatedBy: "/").last }
-            XCTAssertEqual(attempts, retry ? ["dev-1"] : [])
+            XCTAssertEqual(attempts, retry ? ["dev-1", "dev-1"] : [])
         }
     }
 
@@ -213,8 +213,48 @@ final class MullvadTests: XCTestCase {
                 XCTAssertEqual(error.url, "https://mullvad.net/account/devices")
             }
             let events = await calls.events
-            XCTAssertEqual(events, ["release:dev-1", "register", "release:dev-1", "register"])
+            XCTAssertEqual(events, ["release:dev-1", "register", "release:dev-1"] + (remainsFull ? [] : ["register"]))
         }
+    }
+
+    func testFullAccountKeepsPendingDeviceAfterDeleteTimeout() async throws {
+        actor Calls {
+            var events: [String] = []
+            var deletes = 0
+
+            func register() -> Bool {
+                events.append("register")
+                return deletes == 3
+            }
+
+            func remove(_ path: String) throws -> Data {
+                events.append("release:" + String(path.split(separator: "/").last ?? ""))
+                deletes += 1
+                guard deletes == 3 else { throw URLError(.timedOut) }
+                return Data()
+            }
+        }
+        let calls = Calls()
+        var provider = Mullvad()
+        provider.post = { path, _, _ in
+            if path.hasSuffix("/auth/v1/token") { return (200, D(#"{"access_token":"test-token"}"#)) }
+            guard await calls.register() else { return (400, D(#"{"code":"MAX_DEVICES_REACHED"}"#)) }
+            return (201, D(#"{"id":"new-device","ipv4_address":"10.66.12.35/32"}"#))
+        }
+        provider.remove = { path, _ in try await calls.remove(path) }
+        provider.get = { _, _, _ in throw Fail("unexpected device list request") }
+        let released = await provider.signOut(JSON.encode(acct))
+        XCTAssertFalse(released)
+        do {
+            _ = try await provider.signIn(["account": acct.account])
+            XCTFail("The first sign-in should still see a full account")
+        } catch is AuthError {}
+        let afterTimeout = await calls.events
+        XCTAssertEqual(afterTimeout, ["release:dev-1", "register", "release:dev-1"])
+        let blob = try await provider.signIn(["account": acct.account])
+        XCTAssertEqual(try Mullvad.account(blob).deviceId, "new-device")
+        let afterRecovery = await calls.events
+        XCTAssertEqual(afterRecovery, afterTimeout + ["register", "release:dev-1", "register"])
     }
 
     func testPendingReleaseIsCancelledDuringRetryBackoff() async throws {

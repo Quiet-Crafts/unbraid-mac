@@ -108,6 +108,60 @@ final class KeySourcesTests: XCTestCase {
         XCTAssertEqual(recovered.server.host, pin.host)
     }
 
+    func testSurfsharkBlankPinStaysBlockedDuringListOutage() async throws {
+        let key = F.key
+        let healthy = #"{"country":"Netherlands","connectionName":"healthy.example","pubKey":"\#(key)"}"#
+        let blank = #"{"country":"Netherlands","connectionName":"blank.example","pubKey":" "}"#
+        var p = F.surfshark()
+        p.live = { Data("[\(blank),\(healthy)]".utf8) }
+        p.catalogue = { [] }
+        let account = try await p.signIn(["key": F.priv])
+        let pin = Location(provider: p.id, pinned: Server(name: "blank", host: "blank.example", ip: "198.51.100.1", publicKey: key, load: 0))
+        let repicked = Location(provider: p.id, pinned: Server(name: "healthy", host: "healthy.example", ip: "198.51.100.2", publicKey: key, load: 0))
+        func assertBlocked(_ provider: Surfshark, file: StaticString = #filePath, line: UInt = #line) async {
+            do {
+                _ = try await provider.connect(pin, account)
+                XCTFail("The old pin must stay blocked", file: file, line: line)
+            } catch { XCTAssertTrue(error is Catalog.UnusableKey, "\(error)", file: file, line: line) }
+        }
+        await assertBlocked(p)
+        p.live = { throw Fail("list outage") }
+        await assertBlocked(p)
+        let other = try await p.connect(repicked, account)
+        XCTAssertEqual(other.server.host, "healthy.example")
+
+        p.live = { Data("[\(healthy)]".utf8) }
+        _ = try await p.countries(account)
+        p.live = { throw Fail("list outage") }
+        await assertBlocked(p)
+
+        let usable = blank.replacingOccurrences(of: #""pubKey":" ""#, with: #""pubKey":"\#(key)""#)
+        p.live = { Data("[\(usable),\(healthy)]".utf8) }
+        let recovered = try await p.connect(pin, account)
+        XCTAssertEqual(recovered.server.host, "blank.example")
+    }
+
+    func testSurfsharkRestoresBlankKeyBlockFromItsSnapshot() async throws {
+        let key = F.key
+        let body = #"[{"country":"Netherlands","connectionName":"blank.example","pubKey":" "},{"country":"Netherlands","connectionName":"healthy.example","pubKey":"\#(key)"}]"#
+        let blankStore = Surfshark.Snapshot.memory()
+        var p = F.surfshark()
+        p.snapshot = Surfshark.Snapshot(load: { nil }, save: { _ in }, blankStore: blankStore)
+        p.live = { Data(body.utf8) }
+        let account = try await p.signIn(["key": F.priv])
+        _ = try await p.countries(account)
+        p.live = { Data(#"[{"country":"Netherlands","connectionName":"healthy.example","pubKey":"\#(key)"}]"#.utf8) }
+        _ = try await p.countries(account)
+        let cached = try XCTUnwrap(p.snapshot.read())
+        p.snapshot = Surfshark.Snapshot(load: { cached }, save: { _ in }, blankStore: blankStore)
+        p.live = { throw Fail("list outage") }
+        let server = Server(name: "blank", host: "blank.example", ip: "198.51.100.1", publicKey: key, load: 0)
+        do {
+            _ = try await p.connect(Location(provider: p.id, pinned: server), account)
+            XCTFail("The new provider instance must load the recorded block")
+        } catch { XCTAssertTrue(error is Catalog.UnusableKey, "\(error)") }
+    }
+
     func testSurfsharkDropsMalformedKeysBeforeKeepingList() throws {
         let body = Fixture.text("surfshark_clusters.json")
         let first = try XCTUnwrap(Surfshark.parse(F.data(body)).first)

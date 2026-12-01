@@ -381,11 +381,7 @@ final class Connection {
     private var pauseProbe: Task<Void, Never>?
     private var pauseAskAt: ContinuousClock.Instant?
 
-    /// The latest setup stamp the extension took (`noteSetup`); nil until it has, since launch.
-    private var notedStamp: String?
-    /// The apps that note named (`AppCatalog.fallbackKeys`), as they were when the extension took it: a scan that finds an
-    /// app it doesn't name makes the fallback stale under the same stamp, so it is published again.
-    private var notedApps: [String: [String]]?
+    private let setupNote = SetupNote()
     private var noting: Task<Void, Never>?
 
     /// Tells the extension the setup's latest stamp and its credential-free fallback (`Compiler.staleFallback`), one call
@@ -408,22 +404,11 @@ final class Connection {
                 }
                 let stamp = store.setupStamp, setup = store.setup
                 let apps = AppCatalog.shared.fallbackPatterns(for: AppCatalog.shared.fallbackKeys(setup))
-                // A scan that found an app the note doesn't name makes it stale although the setup hasn't changed: an
-                // unattended start would let that app out from the Mac's own address. Published again under the same
-                // stamp, which is the setup's (a new one would stop every sealed copy from starting).
-                guard stamp != notedStamp || apps != notedApps else { return }
-                let fallback: String
-                do {
-                    fallback = try Compiler.staleFallback(setup, selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath),
-                                                          apps: apps)
-                } catch {
-                    Log.error("setup stamp: no fallback built", error: error)
-                    fallback = ""
-                }
-                if await tunnel.noteSetup(stamp, fallback: fallback) {
+                let selfPattern = Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath)
+                guard let accepted = await setupNote.publish(stamp: stamp, setup: setup, apps: apps, selfPattern: selfPattern,
+                                                             send: tunnel.noteSetup) else { return }
+                if accepted {
                     Log.info("setup stamp: the extension has the latest")
-                    notedStamp = stamp
-                    notedApps = apps
                     failures = 0
                 } else {
                     failures += 1

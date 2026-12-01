@@ -1,5 +1,23 @@
 import Foundation
 
+@MainActor
+enum TailscaleServerChange {
+    enum Outcome { case applied, refused, superseded }
+
+    static func afterLogout(isCurrent: () -> Bool, refuses: () -> Bool, stop: () async -> Void,
+                            apply: () -> Bool, reconnect: (() async -> Void)?) async -> Outcome {
+        guard isCurrent() else { return .superseded }
+        guard !refuses() else { return .refused }
+        await stop()
+        guard isCurrent() else { return .superseded }
+        guard apply() else {
+            await reconnect?()
+            return .refused
+        }
+        return .applied
+    }
+}
+
 // Setup edits for signing out and removing routes: what goes and what stays when one provider, Tailscale, or everything
 // is signed out, or a route or saved server is removed.
 

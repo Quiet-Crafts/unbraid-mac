@@ -180,7 +180,7 @@ nonisolated struct Mullvad: Provider {
         let lock = NSLock()
         var generation = 0
         var device: (account: String, id: String)?
-        var tasks: [UUID: Task<Void, Never>] = [:]
+        var tasks: [UUID: Task<Bool, Never>] = [:]
     }
     private let pendingRelease = PendingRelease()
 
@@ -223,37 +223,44 @@ nonisolated struct Mullvad: Provider {
 
     /// With no current device, registration is at the limit and only the recorded device can be released.
     private func retryPendingRelease(_ account: String, _ token: String, keeping currentDevice: String?) async -> Bool {
-        let (old, generation) = pendingRelease.lock.withLock {
-            let result = (pendingRelease.device, pendingRelease.generation)
-            if currentDevice != nil || result.0?.account == account { pendingRelease.device = nil }
-            return result
-        }
+        let (old, generation) = pendingRelease.lock.withLock { (pendingRelease.device, pendingRelease.generation) }
         guard let old, old.account == account, !old.id.isEmpty else { return false }
+        // Called under the lock: a later sign-out or discard owns any replacement record.
+        func stillPending() -> Bool {
+            generation == pendingRelease.generation && pendingRelease.device?.account == old.account && pendingRelease.device?.id == old.id
+        }
         if let currentDevice {
-            guard !currentDevice.isEmpty, old.id != currentDevice,
-                  let data = try? await Self.retried("/accounts/v1/devices", bearer(token), { try await get($0, $1, true) }),
+            guard !currentDevice.isEmpty else { return false }
+            if currentDevice == old.id {
+                pendingRelease.lock.withLock { if stillPending() { pendingRelease.device = nil } }
+                return false
+            }
+            guard let data = try? await Self.retried("/accounts/v1/devices", bearer(token), { try await get($0, $1, true) }),
                   let devices = try? JSON.decode([DeviceReply].self, data, "Mullvad"),
-                  devices.contains(where: { $0.id == currentDevice }), devices.contains(where: { $0.id == old.id }) else { return false }
+                  devices.contains(where: { $0.id == currentDevice }) else { return false }
+            if !devices.contains(where: { $0.id == old.id }) {
+                pendingRelease.lock.withLock { if stillPending() { pendingRelease.device = nil } }
+                return false
+            }
         }
         let id = UUID()
-        let cleanup = pendingRelease.lock.withLock { () -> Task<Void, Never>? in
-            guard generation == pendingRelease.generation, !Task.isCancelled else { return nil }
-            let task = Task {
-                guard !Task.isCancelled else { return }
-                _ = await release(old.id, token)
-            }
+        let cleanup = pendingRelease.lock.withLock { () -> Task<Bool, Never>? in
+            guard stillPending(), pendingRelease.tasks.isEmpty, !Task.isCancelled else { return nil }
+            let task = Task { await release(old.id, token) }
             pendingRelease.tasks[id] = task
             return task
         }
         guard let cleanup else { return false }
-        await withTaskCancellationHandler {
+        let released = await withTaskCancellationHandler {
             await cleanup.value
         } onCancel: {
             cleanup.cancel()
         }
         return pendingRelease.lock.withLock {
             pendingRelease.tasks[id] = nil
-            return generation == pendingRelease.generation && !Task.isCancelled
+            guard released, stillPending() else { return false }
+            pendingRelease.device = nil
+            return !Task.isCancelled
         }
     }
 

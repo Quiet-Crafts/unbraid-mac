@@ -61,12 +61,19 @@ nonisolated struct Surfshark: KeyProvider {
         key == a.publicKey || snapshot.read().flatMap { try? Self.parse($0) }?.contains { $0.wgpubkey == key } == true
     }
 
+    func hasUnusableKey(_ sv: Server) -> Bool {
+        guard let host = Catalog.identity(sv.host) else { return false }
+        return snapshot.hasBlankKey(host)
+    }
+
+    func trustsServer(_ sv: Server, _ a: KeyAccount) -> Bool { !hasUnusableKey(sv) }
+
     @concurrent func entries(_ a: KeyAccount) async throws -> [Catalog.Entry] {
         do {
             let body = try await live()
             let all = try Self.parse(body)
             if !all.isEmpty {
-                if all.contains(where: { $0.wgpubkey != nil }) { snapshot.write(body) }
+                snapshot.recordKeys(all, body: body)
                 return all
             }
         } catch { /* Keep the last good provider list when its API is unavailable. */ }
@@ -160,22 +167,55 @@ nonisolated struct Surfshark: KeyProvider {
     /// the user can't plant a list of its own.
     final class Snapshot: Sendable {
         private let held = Mutex<Data?>(nil)
+        private let blankKeys = Mutex<Set<String>?>(nil)
+        private let blankStore: Snapshot?
         private let load: @Sendable () throws -> Data?
         private let save: @Sendable (Data) throws -> Void
-        init(load: @escaping @Sendable () throws -> Data?, save: @escaping @Sendable (Data) throws -> Void) {
-            self.load = load; self.save = save
+        init(load: @escaping @Sendable () throws -> Data?, save: @escaping @Sendable (Data) throws -> Void,
+             blankStore: Snapshot? = nil) {
+            self.load = load; self.save = save; self.blankStore = blankStore
         }
         func read() -> Data? { held.withLock { $0 ?? (try? load()) } }
         func write(_ body: Data) { held.withLock { $0 = body; try? save(body) } }
+
+        private func savedBlankKeys() -> Set<String> {
+            if let data = blankStore?.read(), let keys = try? JSONDecoder().decode(Set<String>.self, from: data) {
+                return keys
+            }
+            // Older copies can already contain live blank entries alongside the healthy ones.
+            let entries = read().flatMap { try? Surfshark.parse($0) } ?? []
+            return Set(entries.filter { $0.wgpubkey == nil }.compactMap { Catalog.identity($0.hostname) })
+        }
+
+        func hasBlankKey(_ host: String) -> Bool {
+            blankKeys.withLock { keys in
+                if keys == nil { keys = savedBlankKeys() }
+                return keys?.contains(host) == true
+            }
+        }
+
+        func recordKeys(_ all: [Catalog.Entry], body: Data) {
+            let missing = Set(all.filter { $0.wgpubkey == nil }.compactMap { Catalog.identity($0.hostname) })
+            let usable = Set(all.filter { $0.wgpubkey != nil }.compactMap { Catalog.identity($0.hostname) })
+            blankKeys.withLock { keys in
+                let previous = keys ?? savedBlankKeys()
+                let current = previous.union(missing).subtracting(usable)
+                keys = current
+                if current != previous, let data = try? JSONEncoder().encode(current) { blankStore?.write(data) }
+                if !usable.isEmpty { write(body) }
+            }
+        }
+
         static func memory(_ initial: Data? = nil) -> Snapshot { Snapshot(load: { initial }, save: { _ in }) }
         static func file(_ name: String = "servers-surfshark.bin") -> Snapshot {
             let dir = URL.applicationSupportDirectory.appending(path: "unbraid", directoryHint: .isDirectory)
             let vault = Sealed(dir: dir)
+            let blankStore = name == "servers-surfshark.bin" ? file("blank-keys-surfshark.bin") : nil
             return Snapshot(load: { vault.read(name) }, save: {
                 guard vault.write(name, $0) else { return }
                 // Earlier versions kept it in the clear; that copy is never read.
                 if name == "servers-surfshark.bin" { try? FileManager.default.removeItem(at: dir.appending(path: "servers-surfshark.json")) }
-            })
+            }, blankStore: blankStore)
         }
     }
 }

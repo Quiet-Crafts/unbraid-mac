@@ -111,6 +111,30 @@ final class SetupSignOutTests: XCTestCase {
     }
 
     /// Re-saving the same server is never refused, however it is spelled: one trailing "/" and the case are no change.
+    @MainActor
+    func testTailscaleRefusalKeepsOrRestoresVpn() async {
+        let old = "https://old.example"
+        let new = "https://new.example"
+        for (addedBeforeStop, wasOn, expected) in [(true, true, []), (false, true, ["stop", "connect"]),
+                                                   (false, false, ["stop"])] {
+            var setup = Setup()
+            setup.home.tsControlUrl = old
+            let exit = Route(id: "exit", loc: Location(provider: "tailscale"), tsExit: "node")
+            if addedBeforeStop { setup.routes.append(exit) }
+            var events: [String] = []
+            let outcome = await TailscaleServerChange.afterLogout(
+                isCurrent: { true },
+                refuses: { setup.refusesTailscaleServerChange(to: new) },
+                stop: { events.append("stop"); setup.routes.append(exit) },
+                apply: { setup.applyTailscaleCredentials(url: new, key: nil, pastedKey: false) },
+                reconnect: wasOn ? { events.append("connect"); XCTAssertEqual(setup.home.tsControlUrl, old) } : nil
+            )
+            XCTAssertEqual(outcome, .refused)
+            XCTAssertEqual(setup.home.tsControlUrl, old)
+            XCTAssertEqual(events, expected)
+        }
+    }
+
     func testTailscaleServerChangeToTheSameServerWithATrailingSlashIsAllowed() {
         var s = Setup(routes: [provider("main"), Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "main")
         s.home.tsControlUrl = "https://hs.example"

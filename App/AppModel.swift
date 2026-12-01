@@ -1011,22 +1011,34 @@ final class AppModel {
         identityEpoch += 1
         let epoch = identityEpoch
         let loggedOut = await leaveTailnet()
-        // Overtaken while leaving the tailnet: never stop the newer operation's connection.
-        guard epoch == identityEpoch else { return }
-        await vpn.disconnect()
-        // Overtaken (Sign Out of Everything, another change) while stopping: its values win.
-        guard epoch == identityEpoch else { return }
         if let credentials {
-            var applied = false
-            store.update { s in
-                applied = s.applyTailscaleCredentials(url: credentials.url, key: credentials.key, pastedKey: pastedKey != nil)
-            }
-            guard applied else { warn(Setup.refusedServerChange); return }
+            let outcome = await TailscaleServerChange.afterLogout(
+                isCurrent: { epoch == self.identityEpoch },
+                refuses: { self.setup.refusesTailscaleServerChange(to: credentials.url) },
+                stop: { await self.vpn.disconnect() },
+                apply: {
+                    var applied = false
+                    self.store.update { s in
+                        applied = s.applyTailscaleCredentials(url: credentials.url, key: credentials.key, pastedKey: pastedKey != nil)
+                    }
+                    return applied
+                },
+                reconnect: {
+                    if reconnect { await self.vpn.connect() }
+                }
+            )
+            guard epoch == identityEpoch else { return }
+            if outcome == .refused { warn(Setup.refusedServerChange) }
+            guard outcome == .applied else { return }
             tailscaleLeft(loggedOut)
             store.tsSuffix = nil
             store.tsTestNode = false
             if let pastedKey { clearClipboardAfterSave([pastedKey]) }
         } else {
+            // A newer identity operation can take over during logout or disconnect.
+            guard epoch == identityEpoch else { return }
+            await vpn.disconnect()
+            guard epoch == identityEpoch else { return }
             // The app's own copy goes whatever the extension does.
             store.update { $0.dropTailscale() }
             store.tsSuffix = nil

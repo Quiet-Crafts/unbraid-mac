@@ -35,6 +35,8 @@ nonisolated protocol KeyProvider: Provider {
     /// Whether this server may be dialled with its key, whatever list it came from. Providers that pin each host's key
     /// (Proton, from the bundled snapshot) refuse any other; checked on every path, new, pinned, kept or cached.
     func trustsServer(_ sv: Server, _ a: KeyAccount) -> Bool
+    /// Whether a live provider list has reported this server's key unusable and has yet to supply a usable one.
+    func hasUnusableKey(_ sv: Server) -> Bool
     /// The server key a tunnel uses: the list's, unless the provider takes it from the account.
     func peerKey(_ sv: Server, _ a: KeyAccount) -> String
     /// The servers of `all` that suit `loc`, best first, each complete enough to connect to. Providers whose list lacks
@@ -51,6 +53,7 @@ nonisolated extension KeyProvider {
     var presharedRequired: Bool { false }
     func trustsKey(_ key: String, _ a: KeyAccount) -> Bool { true }
     func trustsServer(_ sv: Server, _ a: KeyAccount) -> Bool { true }
+    func hasUnusableKey(_ sv: Server) -> Bool { false }
     func peerKey(_ sv: Server, _ a: KeyAccount) -> String { sv.publicKey }
     @concurrent func usable(_ all: [Catalog.Entry], _ loc: Location) async -> [Catalog.Entry] { Catalog.pick(all, loc) }
 
@@ -118,9 +121,11 @@ nonisolated extension KeyProvider {
         let all: [Catalog.Entry]
         let saved = Catalog.Entry.publicIPv4(p.ip) && trustsKey(peerKey(p, a), a) && trustsServer(p, a)
         do { all = try await entries() } catch let e where !(e is AuthError) {
+            if hasUnusableKey(p) { throw Catalog.UnusableKey(server: p.name) }
             if saved { return p }
             throw e
         }
+        if hasUnusableKey(p) { throw Catalog.UnusableKey(server: p.name) }
         // Only the bundled snapshot answered: it has nothing newer than a pin it still vouches for.
         if saved, all.contains(where: \.bundled) { return p }
         let host = Catalog.identity(p.host)

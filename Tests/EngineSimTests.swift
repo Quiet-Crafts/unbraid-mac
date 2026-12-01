@@ -390,20 +390,29 @@ final class EngineSimTests: XCTestCase {
         XCTAssertEqual(try sim.lan(gamma).outbound, "direct", "an app on Direct can reach this LAN address")
     }
 
-    func testRefreshedFallbackHoldsVpnDnsAndRemoteHomeButKeepsLan() throws {
+    @MainActor
+    func testRefreshedFallbackHoldsVpnDnsAndRemoteHomeButKeepsLan() async throws {
         var s = setup()
         s.home.wg = WgPeer(name: "Home", privateKey: "", address: [], publicKey: "", endpoint: "home.example:51820",
                            allowedIps: ["192.168.77.0/24"])
         var i = input(s)
         let stamp = "same-setup"
-        let before = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
-        // A rescan finds a different executable path for the same app id. Carry the updated payload through the
-        // format the extension consumes, with the original stamp.
+        let publisher = SetupNote()
+        var notes: [(stamp: String, fallback: String)] = []
+        func send(_ stamp: String, _ fallback: String) async -> Bool {
+            notes.append((stamp, fallback))
+            return true
+        }
+        _ = await publisher.publish(stamp: stamp, setup: s, apps: i.apps, selfPattern: i.selfPattern, send: send)
+        // A rescan finds a different executable path for the same app id without changing the saved setup.
         i.apps[alpha] = [Compiler.pattern(forPath: "/Applications/Relocated.app")]
-        let refreshed = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
-        let note = try XCTUnwrap(SetupStamp.encode(stamp: stamp, fallback: refreshed).flatMap(SetupStamp.decode))
+        _ = await publisher.publish(stamp: stamp, setup: s, apps: i.apps, selfPattern: i.selfPattern, send: send)
+        _ = await publisher.publish(stamp: stamp, setup: s, apps: i.apps, selfPattern: i.selfPattern, send: send)
+        XCTAssertEqual(notes.map(\.stamp), [stamp, stamp])
+        let published = try XCTUnwrap(notes.dropFirst().first)
+        let note = try XCTUnwrap(SetupStamp.encode(stamp: published.stamp, fallback: published.fallback).flatMap(SetupStamp.decode))
         XCTAssertEqual(note.stamp, stamp)
-        XCTAssertNotEqual(note.fallback, before)
+        XCTAssertNotEqual(note.fallback, notes.first?.fallback)
 
         let home = "127.0.0.10"
         let standIns = ["192.168.0.0/16": [EngineSim.Bindings.lanCidr, "\(home)/32"],

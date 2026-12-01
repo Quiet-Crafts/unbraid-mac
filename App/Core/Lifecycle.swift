@@ -1,6 +1,30 @@
 import Foundation
 import Synchronization
 
+/// The latest fallback the extension accepted. An app rescan can change it under the same setup stamp.
+@MainActor
+final class SetupNote {
+    private var notedStamp: String?
+    private var notedApps: [String: [String]]?
+
+    /// Nil when already current, false when the extension did not accept the note.
+    func publish(stamp: String, setup: Setup, apps: [String: [String]], selfPattern: String,
+                 send: (String, String) async -> Bool) async -> Bool? {
+        guard stamp != notedStamp || apps != notedApps else { return nil }
+        let fallback: String
+        do {
+            fallback = try Compiler.staleFallback(setup, selfPattern: selfPattern, apps: apps)
+        } catch {
+            Log.error("setup stamp: no fallback built", error: error)
+            fallback = ""
+        }
+        guard await send(stamp, fallback) else { return false }
+        notedStamp = stamp
+        notedApps = apps
+        return true
+    }
+}
+
 /// The engine said no to a configuration (the compiler couldn't build it, or the engine rejected it): asking again with
 /// the same inputs gets the same answer, so it is retried only once they change.
 nonisolated struct Refused: LocalizedError {
