@@ -40,7 +40,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         /// The Mac is going to sleep (true) or woke (false).
         case sleep(Bool)
         case connected(Bool)
-        case rules(NetworkRules)
+        case rules(NetworkRules, renaming: ProfileRename? = nil)
         /// The names of the saved profiles, sent before the rules: they tell a rename from a rule set to another profile.
         case profiles([String])
         /// A profile was chosen by hand (the menu bar, the window, Control Center, Shortcuts).
@@ -54,6 +54,11 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         case busy(Bool)
         /// The time asked for has passed.
         case timer
+    }
+
+    struct ProfileRename: Equatable, Sendable {
+        let old: String
+        let new: String
     }
 
     enum Action: Equatable, Sendable {
@@ -104,6 +109,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
     private(set) var resolved: String?
     /// What was last decided on for this network (nil after an arrival: nothing yet).
     private(set) var acted: AutoSwitch.Acted?
+    private var retryOnProfiles = false
     /// Counts decisions and hand picks: a report of a switch not made is about the decision it names only.
     private(set) var generation = 0
     /// A profile was picked by hand on this network: nothing is decided here until the Mac leaves it.
@@ -124,6 +130,36 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
 
     mutating func handle(_ event: Event, now: Instant = .now) -> Action { handle([event], now: now) }
 
+    mutating func refused(_ g: Int) {
+        if g == generation, acted != nil, !picked { retryOnProfiles = true }
+    }
+
+    static func hasSavedProfile(_ setup: Setup) -> Bool {
+        setup.profiles.contains { $0.name == setup.profile }
+    }
+
+    func wantsSwitch(_ name: String, on mark: String, generation: Int, storedRules: NetworkRules,
+                     setup: Setup, now: Instant = .now) -> Bool {
+        // A rules edit can change the network's identity before the watcher sees it.
+        self.generation == generation && rules == storedRules && here(at: now) == mark && rules.profile(on: mark) == name
+            && Self.hasSavedProfile(setup)
+    }
+
+    /// Save a copy and report whether it replaced a saved selection.
+    static func saveAs(_ name: String, in setup: inout Setup) -> Bool {
+        let previous = setup.profile
+        let wasSaved = hasSavedProfile(setup)
+        setup.saveAs(name)
+        return wasSaved && setup.profile != previous
+    }
+
+    /// Cancel an owed retry before the profile list changes. The caller records the hand pick in the same update.
+    mutating func prepareSaveAsPick(waitingForSwitch: Bool) -> Bool {
+        guard waitingForSwitch || retryOnProfiles else { return false }
+        retryOnProfiles = false
+        return true
+    }
+
     /// Several things that changed together, taken in before anything is decided: a switch never starts on a state
     /// half taken in (connected, but not yet seen as busy).
     mutating func handle(_ events: [Event], now: Instant = .now) -> Action {
@@ -134,14 +170,19 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
                 asleep = s
                 if s, offlineAt != nil { slept = true }
             case .connected(let c): if c != connected { connected = c; since = now }
-            case .rules(let r):
+            case .rules(let r, let rename):
+                if let rename {
+                    // Compare any other edits with the rules as they would be after the rename alone.
+                    rules.renamed(rename.old, to: rename.new)
+                    if acted?.profile == rename.old { acted?.profile = rename.new }
+                }
                 guard r != rules else { break }
                 // A rename of the profile what was decided names: the decision follows the new name.
                 if let a = acted, let old = a.profile, let new = r.profile(on: a.mark), old != new,
                    !profiles.contains(old), profiles.contains(new) {
                     var renamed = rules
                     renamed.renamed(old, to: new)
-                    if renamed == r { acted?.profile = new }
+                    if renamed == r { acted?.profile = new; rules = r; break }
                 }
                 // Otherwise only a new profile for this network is a change here, and it applies over a hand pick
                 // (while the network is still being read, any change might be one).
@@ -150,19 +191,23 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
                 } else { picked = false }
                 rules = r
             case .pickedByHand:
+                retryOnProfiles = false
                 generation += 1
                 picked = reading != .offline
                 if let here = here(at: now) { acted = AutoSwitch.Acted(mark: here, rules: rules) }
             case .replaced:
+                retryOnProfiles = false
                 generation += 1
                 acted = nil
                 picked = false
                 since = now
             case .unapplied(let g):
                 // Owed again, after the settle time, unless something newer was decided or picked meanwhile.
-                if g == generation, acted != nil { acted = nil; since = now }
+                if g == generation, acted != nil { acted = nil; retryOnProfiles = false; since = now }
             case .busy(let b): busy = b
-            case .profiles(let p): profiles = p
+            case .profiles(let p):
+                if p != profiles, retryOnProfiles { acted = nil; retryOnProfiles = false }
+                profiles = p
             case .timer: break
             }
         }
@@ -193,6 +238,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         offlineAt = nil; slept = false
         let (interface, router) = Place.split(p)
         if !same {
+            retryOnProfiles = false
             acted = nil; picked = false; read = false; resolved = nil
             place = Place(interface: interface, router: router)
         } else if let router { place?.router = router }
@@ -235,6 +281,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         let decided = AutoSwitch.Acted(mark: here, rules: rules), was = acted
         acted = decided
         guard was != decided else { return .nothing }
+        retryOnProfiles = false
         generation += 1
         return .decide(mark: here, acted: was)
     }

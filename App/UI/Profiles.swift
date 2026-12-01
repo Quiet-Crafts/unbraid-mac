@@ -57,8 +57,12 @@ private struct SaveProfileSheet: View {
             }.padding(.horizontal, Layout.gutter).padding(.bottom, Layout.inset)
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
-            Button("Save") { model.store.update { $0.saveAs(name) }; dismiss() }
-                .disabled(model.setup.profileName(name) == nil).keyboardShortcut(.defaultAction).contentButton(prominent: true)
+            Button("Save") {
+                var picked = false
+                model.store.update { picked = AutoSwitchRun.saveAs(name, in: &$0) }
+                if picked { model.autoSwitch.savedAsFromSavedProfile() }
+                dismiss()
+            }.disabled(model.setup.profileName(name) == nil).keyboardShortcut(.defaultAction).contentButton(prominent: true)
         }
     }
 }
@@ -125,7 +129,10 @@ struct ManageProfilesSheet: View {
                 guard let old = rename, let new = model.setup.profileName(name, except: old) else { return }
                 model.store.update { $0.rename(old, new) }
                 // The networks that switch to it follow it.
-                if model.setup.profiles.contains(where: { $0.name == new }) { model.store.updateNetworks { $0.renamed(old, to: new) } }
+                if model.setup.profiles.contains(where: { $0.name == new }) {
+                    model.store.updateNetworks { $0.renamed(old, to: new) }
+                    model.autoSwitch.profileRenamed(old, to: new)
+                }
             }.disabled(model.setup.profileName(name, except: rename) == nil)
             Button("Cancel", role: .cancel) {}
         }

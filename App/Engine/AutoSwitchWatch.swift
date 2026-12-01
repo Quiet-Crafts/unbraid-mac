@@ -34,9 +34,9 @@ final class AutoSwitchWatch {
     /// Set while this watcher's own switch is being asked for: not a profile picked by hand.
     @ObservationIgnored private var switching = false
     /// The profile this watcher switched to, until the switch is through or refused.
-    @ObservationIgnored private var own: (name: String, generation: Int)?
+    @ObservationIgnored private var own: (name: String, generation: Int, mark: String, submitted: Bool)?
     /// What was said, and on which network and rules: each only once.
-    @ObservationIgnored private var told: [(AutoSwitch.Acted?, String)] = []
+    @ObservationIgnored private var told: [(String, String)] = []
 
     func start(_ model: AppModel) {
         self.model = model
@@ -76,16 +76,27 @@ final class AutoSwitchWatch {
     func pickedByHand() {
         guard !switching else { return }
         own = nil
-        apply(run.handle(.pickedByHand))
+        reconcile([.pickedByHand])
+    }
+
+    func savedAsFromSavedProfile() {
+        guard !switching, let m = model else { return }
+        // The rollback may already be visible even if the observer hasn't processed it yet.
+        follow(m)
+        if run.prepareSaveAsPick(waitingForSwitch: own?.submitted == false) { pickedByHand() }
+    }
+
+    func profileRenamed(_ old: String, to new: String) {
+        reconcile(renaming: .init(old: old, new: new))
     }
 
     /// The setup was replaced (a restore): any switch still waiting is dropped and the network's rule is applied again.
     func replaced() {
         own = nil
-        apply(run.handle(.replaced))
+        reconcile([.replaced])
     }
 
-    private func reconcile() {
+    private func reconcile(_ events: [AutoSwitchRun.Event] = [], renaming: AutoSwitchRun.ProfileRename? = nil) {
         guard let m = model else { return }
         let store = m.store
         // A rule never names a profile that isn't there (a restore, a file from another version). Not from a stand-in,
@@ -97,8 +108,8 @@ final class AutoSwitchWatch {
         follow(m)
         // Busy also while a change waits for the user's answer about a provider's limit: a switch now would take that
         // question away with the change it was about.
-        apply(run.handle([.connected(m.vpn.state.phase == .on), .profiles(profiles), .rules(store.networks),
-                          .busy(store.setupStandIn || m.setup.pendingSwitch != nil || m.limitAsk != nil)]))
+        apply(run.handle([.connected(m.vpn.state.phase == .on), .profiles(profiles), .rules(store.networks, renaming: renaming),
+                          .busy(own != nil || store.setupStandIn || m.setup.pendingSwitch != nil || m.limitAsk != nil)] + events))
     }
 
     private func readLimits(_ accounts: [String: String]) {
@@ -175,7 +186,9 @@ final class AutoSwitchWatch {
         switch step {
         case .none: break
         case .to(let name): make(name, for: mark)
-        case .blocked(let why): tell(why, inWindow: true)
+        case .blocked(let why):
+            run.refused(run.generation)
+            tell(why, on: mark, inWindow: true)
         }
     }
 
@@ -184,20 +197,21 @@ final class AutoSwitchWatch {
     private func make(_ name: String, for mark: String) {
         guard let m = model else { return }
         let decided = run.generation
-        own = (name, decided)
+        own = (name, decided, mark, false)
+        _ = run.handle(.busy(true))
         switching = true
         m.switchProfile(name, wanted: { [weak self, weak m] in
             // Still this decision (no hand pick or newer decision since), connected, the user's own setup, on that
             // network, and what its rule names.
-            guard let self, let m, self.run.generation == decided else { return false }
-            return m.vpn.state.phase == .on && !m.store.setupStandIn && self.run.here(at: .now) == mark
-                && m.store.networks.profile(on: mark) == name
+            guard let self, let m, m.vpn.state.phase == .on, !m.store.setupStandIn else { return false }
+            return self.run.wantsSwitch(name, on: mark, generation: decided, storedRules: m.store.networks, setup: m.setup)
         }, finished: { [weak self] made in
             // Not made (the connection or the network changed while it waited): owed again once they settle. Only for
             // the request that still owns the switch: not after a hand pick, nor an older request's late completion.
-            guard !made, let self, self.own?.generation == decided else { return }
+            guard let self, self.own?.generation == decided else { return }
+            if made { self.own?.submitted = true; self.reconcile(); return }
             self.own = nil
-            self.apply(self.run.handle(.unapplied(decided)))
+            self.reconcile([.unapplied(decided)])
         })
         switching = false
     }
@@ -205,17 +219,18 @@ final class AutoSwitchWatch {
     /// The engine refused this watcher's switch: the rollback has put back what it still runs (the window says so too).
     /// The network stays decided, so it isn't tried again in a loop.
     private func follow(_ m: AppModel) {
-        guard let name = own?.name else { return }
+        guard let own, own.submitted else { return }
+        let name = own.name
         if m.refusedProfile == name {
-            own = nil
-            tell("Couldn't switch to \(name). \(m.setup.profile ?? "Your previous setup") is still in use.", inWindow: false)
-        } else if m.setup.pendingSwitch == nil, m.setup.profile == name { own = nil }
+            self.own = nil
+            run.refused(own.generation)
+            tell("Couldn't switch to \(name). \(m.setup.profile ?? "Your previous setup") is still in use.", on: own.mark, inWindow: false)
+        } else if m.setup.pendingSwitch == nil { self.own = nil }
     }
 
     /// One notification, and the same in the window, whether or not the notification shows (a refusal already shows
     /// there).
-    private func tell(_ text: String, inWindow: Bool) {
-        let key = run.acted
+    private func tell(_ text: String, on key: String, inWindow: Bool) {
         guard !told.contains(where: { $0.0 == key && $0.1 == text }) else { return }
         told = Array((told + [(key, text)]).suffix(20))
         Notifier.post(title: "Profile not switched", body: text)

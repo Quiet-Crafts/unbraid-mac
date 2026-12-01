@@ -265,7 +265,189 @@ final class AutoSwitchRunTests: XCTestCase {
         XCTAssertEqual(drive(&run, [(210, [on("b,c", Self.office)]), (230, [.unapplied(decided)])], until: 300), ["b,c"])
     }
 
+    func testRefusedSwitchIsRetriedOnceWhenProfileListChanges() {
+        var run = settled()
+        run.refused(run.generation)
+        XCTAssertEqual(run.handle([.profiles(names), .busy(false), .timer], now: at(20)), .nothing)
+
+        let updated = names + ["Previous"]
+        XCTAssertEqual(run.handle([.profiles(updated), .busy(true)], now: at(21)), .nothing)
+        XCTAssertEqual(run.handle(.busy(false), now: at(22)), .decide(mark: "a,b", acted: nil))
+        run.refused(run.generation)
+        XCTAssertEqual(run.handle([.profiles(updated), .timer], now: at(30)), .nothing)
+
+        let retry = run.generation
+        _ = run.handle(.pickedByHand, now: at(31))
+        run.refused(retry)
+        XCTAssertEqual(run.handle(.profiles(updated + ["Other"]), now: at(40)), .nothing)
+        XCTAssertTrue(run.picked)
+    }
+
+    func testDeletingTheInUseProfileWhileSwitchWaitsPreservesRoutes() {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.saveAs("Home")
+        setup.apps["example.app"] = BLOCK
+        setup.saveAs("Travel")
+        XCTAssertTrue(Run.hasSavedProfile(setup))
+
+        setup.forget("Travel")
+        XCTAssertFalse(Run.hasSavedProfile(setup))
+        if Run.hasSavedProfile(setup) { setup.use("Home") }
+        XCTAssertNil(setup.profile)
+        XCTAssertEqual(setup.apps["example.app"], BLOCK)
+
+        setup.saveAs("Previous")
+        XCTAssertTrue(Run.hasSavedProfile(setup))
+    }
+
+    func testStaleHomeCompletionReconcilesBusyAndLetsOfficeSettle() {
+        var run = settled()
+        let home = run.generation
+        _ = run.handle(.busy(true), now: at(6))
+        var changed = run.rules
+        changed.known[0].profile = "Office"
+        let updated = ["Home", "Work", "Office"]
+        XCTAssertEqual(run.handle([.profiles(updated), .rules(changed)], now: at(7)), .wait(at(12)))
+        XCTAssertEqual(run.handle(.timer, now: at(12)), .nothing)
+
+        XCTAssertEqual(run.handle([.connected(true), .profiles(updated), .rules(changed), .busy(false), .unapplied(home)],
+                                  now: at(13)), .wait(at(18)))
+        XCTAssertFalse(run.busy)
+        XCTAssertEqual(run.handle(.timer, now: at(18)), .decide(mark: "a,b", acted: nil))
+        XCTAssertEqual(run.acted?.profile, "Office")
+    }
+
+    func testSavingAsWorkAfterACompletedSwitchKeepsWorkSelected() {
+        var run = settled()
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.saveAs("Home")
+        setup.saveAs("Travel")
+        setup.use("Home")
+        setup.saveAs("Work")
+
+        let action = run.handle(.profiles(setup.profiles.map(\.name)), now: at(10))
+        XCTAssertEqual(action, .nothing)
+        if case .decide(let mark, let acted) = action,
+           case .to(let name) = AutoSwitch.decide(setup, rules: rules, mark: mark, acted: acted, over: { _ in false }) {
+            setup.use(name)
+        }
+        XCTAssertEqual(setup.profile, "Work")
+    }
+
+    func testSavingAsAfterARefusedSwitchKeepsTheNewProfileSelected() throws {
+        var run = settled()
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        for name in names { setup.saveAs(name) }
+        let travel = setup
+        XCTAssertTrue(setup.beginProfileSwitch("Home", id: UUID(), running: travel, engine: "engine"))
+        let pending = try XCTUnwrap(setup.pendingSwitch)
+        pending.rollback(&setup, fallback: travel)
+        setup.pendingSwitch = nil
+        XCTAssertEqual(setup.profile, "Travel")
+        run.refused(run.generation)
+
+        let savedFromProfile = Run.saveAs("Studio", in: &setup)
+        XCTAssertTrue(savedFromProfile)
+        XCTAssertEqual(setup.profile, "Studio")
+        // The watcher has already cleared ownership of the refused switch.
+        var events: [Run.Event] = [.profiles(setup.profiles.map(\.name))]
+        if savedFromProfile, run.prepareSaveAsPick(waitingForSwitch: false) { events.append(.pickedByHand) }
+        XCTAssertEqual(run.handle(events, now: at(7)), .nothing, "Saving Studio must not retry the switch to Home")
+        XCTAssertTrue(run.picked)
+    }
+
+    func testSavingUnnamedRoutesKeepsTheAutomaticRetry() {
+        var run = settled()
+        let stored = run.rules
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        for name in names { setup.saveAs(name) }
+        setup.profile = nil
+        guard case .blocked = AutoSwitch.decide(setup, rules: stored, mark: "a,b", acted: nil, over: { _ in false }) else {
+            return XCTFail("The automatic switch must wait for unnamed routes to be saved")
+        }
+        run.refused(run.generation)
+
+        XCTAssertFalse(Run.saveAs("Studio", in: &setup))
+        XCTAssertEqual(setup.profile, "Studio")
+        guard case let .decide(mark, acted) = run.handle(.profiles(setup.profiles.map(\.name)), now: at(7)) else {
+            return XCTFail("Saving the unnamed routes must allow the retry")
+        }
+        guard case .to("Home") = AutoSwitch.decide(setup, rules: stored, mark: mark, acted: acted, over: { _ in false }) else {
+            return XCTFail("The retry must select Home")
+        }
+        XCTAssertTrue(run.wantsSwitch("Home", on: mark, generation: run.generation, storedRules: stored, setup: setup, now: at(7)))
+    }
+
+    func testForgettingASharedNetworkRejectsTheReplyBeforeReconciliation() {
+        var stored = rules
+        stored.elsewhere = "Home"
+        var run = Run(rules: stored, now: t0)
+        _ = run.handle([.profiles(names), .connected(true), on("a,b")], now: t0)
+        XCTAssertEqual(run.handle(.timer, now: at(5)), .decide(mark: "a,b", acted: nil))
+        let generation = run.generation
+        _ = run.handle([.busy(true), on("b")], now: at(6))
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.saveAs("Home")
+        setup.saveAs("Travel")
+        XCTAssertTrue(run.wantsSwitch("Home", on: "a,b", generation: generation, storedRules: stored, setup: setup, now: at(7)))
+
+        stored.forget(network: "a,b")
+        XCTAssertEqual(stored.profile(on: "a,b"), "Home", "The former mark now picks the fallback")
+        XCTAssertFalse(run.wantsSwitch("Home", on: "a,b", generation: generation, storedRules: stored, setup: setup, now: at(7)))
+        XCTAssertEqual(run.handle([.rules(stored), .busy(false), .unapplied(generation)], now: at(7)), .wait(at(12)))
+        XCTAssertEqual(run.handle(.timer, now: at(12)), .decide(mark: "b,c", acted: nil))
+        XCTAssertEqual(run.acted?.profile, "Work")
+    }
+
+    func testSavingAsFromASavedProfileSupersedesAWaitingSwitch() {
+        var run = settled()
+        let stored = run.rules
+        let generation = run.generation
+        _ = run.handle(.busy(true), now: at(6))
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        XCTAssertFalse(Run.saveAs("Home", in: &setup), "Saving unnamed routes does not count as a hand pick")
+        setup.saveAs("Travel")
+        XCTAssertFalse(Run.saveAs("Home", in: &setup), "A rejected save does not count as a hand pick")
+        XCTAssertTrue(run.wantsSwitch("Home", on: "a,b", generation: generation, storedRules: stored, setup: setup, now: at(7)))
+
+        let picked = Run.saveAs("Work", in: &setup)
+        XCTAssertEqual(setup.profile, "Work")
+        if picked { _ = run.handle([.profiles(setup.profiles.map(\.name)), .busy(false), .pickedByHand], now: at(7)) }
+        XCTAssertFalse(run.wantsSwitch("Home", on: "a,b", generation: generation, storedRules: stored, setup: setup, now: at(8)))
+        XCTAssertTrue(run.picked)
+    }
+
     // MARK: Hand picks and rules
+
+    func testExplicitRenameKeepsAHandPickBeforeTheFirstFingerprint() {
+        var run = Run(rules: rules, now: t0)
+        _ = run.handle([.profiles(names), .connected(true), pending()], now: t0)
+        _ = run.handle(.pickedByHand, now: at(1))
+        XCTAssertNil(run.acted)
+
+        var renamed = run.rules
+        renamed.renamed("Home", to: "House")
+        XCTAssertEqual(drive(&run, [(2, [.profiles(["House", "Work", "Travel"]),
+                                         .rules(renamed, renaming: .init(old: "Home", new: "House"))]),
+                                    (3, [on("a,b")])], until: 10), [])
+        XCTAssertTrue(run.picked)
+        XCTAssertEqual(run.acted?.profile, "House")
+    }
+
+    func testManualPickSurvivesLateReplyAndProfileRenames() {
+        var run = settled()
+        let automatic = run.generation
+        _ = run.handle(.pickedByHand, now: at(6))
+
+        var renamed = run.rules
+        renamed.renamed("Home", to: "House")
+        _ = run.handle([.profiles(["House", "Work", "Travel"]), .rules(renamed)], now: at(7))
+        _ = run.handle(.unapplied(automatic), now: at(8))
+        renamed.renamed("Work", to: "Office")
+        XCTAssertEqual(run.handle([.profiles(["House", "Office", "Travel"]), .rules(renamed)], now: at(12)), .nothing)
+        XCTAssertTrue(run.picked, "Renaming the automatic target must preserve the hand pick")
+        XCTAssertEqual(run.acted?.profile, "House")
+    }
 
     func testAHandPickStaysUntilTheNetworkOrItsRuleChanges() {
         var run = settled()
