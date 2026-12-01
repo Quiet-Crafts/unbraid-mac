@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The engine said no to a configuration (the compiler couldn't build it, or the engine rejected it): asking again with
 /// the same inputs gets the same answer, so it is retried only once they change.
@@ -297,6 +298,12 @@ nonisolated enum Lifecycle {
         if owed { return .disarm }
         return engine.durable != nil ? .keep : .disarm
     }
+
+    /// Whether the stop that ended a pause must turn Connect on Demand off first (`Connection.teardown`): the copy sealed
+    /// before the pause is still there to start, and macOS starting it brings the whole VPN back as if the pause had never
+    /// been. Never the user's revocation, which drops that copy itself, and never when another user's engine is what
+    /// stopped (theirs to leave alone, `stop` false).
+    static func pauseEndDisarms(_ endedPause: Bool, revoke: Bool, stop: Bool) -> Bool { endedPause && !revoke && stop }
 
     /// Why a running tunnel a takeover couldn't take over is turned off for good (stopped, on-demand off, sealed copy
     /// dropped): its account was signed out or replaced, its provider no longer vouches for a server, or nothing says which
@@ -1082,15 +1089,28 @@ nonisolated struct HealthSchedule {
     }
 }
 
-/// A timed pause uses elapsed time on the same boot and its wall deadline after a restart.
+/// A timed pause uses elapsed time on the same boot and its wall deadline after a restart, never further off than the
+/// length it asked for: a clock set back after a reboot can't stretch it.
 nonisolated struct PauseDeadline: Sendable {
     var wall: Date
     var uptime: TimeInterval?
     var boot: String?
+    /// When the pause started: what it asked for is `wall - since`. Nil: not known, so no ceiling (as it always was).
+    var since: Date?
+
+    /// The one deadline this pause got on this boot, monotonic: the first read after a restart fixes it, every later poll
+    /// counts down from it (a clock three hours behind otherwise holds a ten-minute pause for three hours). Memory only.
+    private static let fixed = Mutex<(wall: Date, since: Date?, at: TimeInterval)?>(nil)
 
     func remaining(wallNow: Date, uptimeNow: TimeInterval?, bootNow: String?) -> TimeInterval {
         if let uptime, let boot, let uptimeNow, boot == bootNow { return max(0, uptime - uptimeNow) }
-        return max(0, wall.timeIntervalSince(wallNow))
+        let left = max(0, wall.timeIntervalSince(wallNow)), asked = since.map { max(0, wall.timeIntervalSince($0)) } ?? .infinity
+        guard let uptimeNow else { return min(left, asked) }
+        let at = PauseDeadline.fixed.withLock { fixed in
+            let at = min(fixed.flatMap { $0.wall == wall && $0.since == since ? $0.at : nil } ?? .infinity, uptimeNow + min(left, asked))
+            fixed = (wall, since, at); return at
+        }
+        return max(0, at - uptimeNow)
     }
 }
 

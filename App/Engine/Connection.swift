@@ -1119,7 +1119,7 @@ final class Connection {
                 } catch is CancellationError {} catch {
                     // A failed reload can close the old engine. Reported, and the pause ends with it (`teardown`).
                     guard g == generation else { return }
-                    await teardown(error: message(error, "Could not update blocked apps"), g)
+                    await teardown(error: message(error, "Could not update blocked apps"), endedPause: true, g)
                 }
             }
         } catch is CancellationError {} catch { state.error = message(error, "Could not update blocked apps") }
@@ -2495,7 +2495,8 @@ final class Connection {
     /// is what shows, so nothing resumes at its deadline or pauses again at the next launch, and a tunnel Connect on
     /// Demand starts again is taken over.
     /// [stop] false: another user's engine runs now, theirs to stop; only this app's state of it ends.
-    private func teardown(error: String?, revoke: Bool = false, stop: Bool = true, _ g: Int? = nil) async {
+    /// [endedPause]: a pause was what this stop ended, so Connect on Demand goes off with it (`offLater`).
+    private func teardown(error: String?, revoke: Bool = false, stop: Bool = true, endedPause: Bool = false, _ g: Int? = nil) async {
         // Overtaken: the newer operation owns the tunnel too. A revocation still stops and drops the seal (inside the
         // queue no newer engine runs yet, and a signed-out account must not keep running).
         if let g, g != generation, !revoke { return }
@@ -2503,6 +2504,9 @@ final class Connection {
         outside.operation()
         // A revoked login's credentials leave the sealed copy too: anyone could start that. Owed before anything suspends.
         if revoke { Running.owe("", true); owedDrops.insert(""); owedNames[""] = ""; owedRequests["", default: 0] += 1 }
+        // A pause ending with this stop: Connect on Demand goes off, and is saved, before the tunnel stops, or macOS starts
+        // the copy sealed before the pause in between (`Lifecycle.pauseEndDisarms`). An Off that can't be saved stays owed.
+        if Lifecycle.pauseEndDisarms(endedPause, revoke: revoke, stop: stop) { offLater(); await disarmOnDemand(user: true) }
         if stop { _ = try? await tunnel.stop(userInitiated: revoke) }
         if revoke { await dropSeal("") }
         if let g, g != generation { return }
@@ -2537,7 +2541,8 @@ final class Connection {
     }
 
     private nonisolated static func remaining(_ pause: (until: Date?, since: Date, uptime: TimeInterval?, boot: String?), until: Date) -> TimeInterval {
-        PauseDeadline(wall: until, uptime: pause.uptime, boot: pause.boot).remaining(wallNow: .now, uptimeNow: uptime(), bootNow: bootID())
+        let deadline = PauseDeadline(wall: until, uptime: pause.uptime, boot: pause.boot, since: pause.since)
+        return deadline.remaining(wallNow: .now, uptimeNow: uptime(), bootNow: bootID())
     }
 
     /// [growing]: a failed resume of an expired pause (each attempt asks the providers and may apply the paused engine
@@ -2658,7 +2663,7 @@ final class Connection {
                     // (macOS's last disconnect error) arrives just after the status, so it is waited for, briefly.
                     let error = await tunnel.disconnectError()
                     guard g == generation else { return }
-                    return await teardown(error: error ?? "The VPN was turned off by macOS", g)
+                    return await teardown(error: error ?? "The VPN was turned off by macOS", endedPause: state.phase == .paused, g)
                 case .superseded: return
                 case .none: break
                 }
@@ -3471,6 +3476,9 @@ final class Connection {
             if adopting, !locked, adoptWake == nil, revocation(record) != nil { wakeAdoption(after: Self.probe, g) }
             return
         }
+        // A tunnel that comes up while the Off an ended pause owes isn't saved yet (`offWanted`) is what macOS started from
+        // the copy sealed before that pause: never taken over, or the pause ends as the whole VPN again.
+        guard !offWanted else { return }
         adopting = true
         if locked {
             // Not a failure: no error, no notification, no retry used up. Disconnect works meanwhile.

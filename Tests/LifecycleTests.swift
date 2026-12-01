@@ -836,6 +836,8 @@ final class OnDemandHoldTests: XCTestCase {
         // Running, but nothing sealed to start once it stops.
         XCTAssertEqual(Lifecycle.onDemandHold(engine: E(running: "r", durable: nil, foreign: false), owed: false), .disarm)
         XCTAssertEqual(Lifecycle.onDemandHold(engine: nil, owed: false), .disarm)
+        // What an ended pause owes (H4): the copy sealed before the pause is still there to start, and must not be.
+        XCTAssertEqual(Lifecycle.onDemandHold(engine: E(running: nil, durable: "d", foreign: false, startable: true), owed: true), .disarm)
     }
 
     /// A drop a sign-out still owes: off, even with a copy of this user's (it may hold the signed-out account).
@@ -851,6 +853,19 @@ final class OnDemandHoldTests: XCTestCase {
         XCTAssertEqual(Lifecycle.onDemandHold(engine: E(running: nil, durable: nil, foreign: false, startable: true), owed: false), .leave)
         // Another user's copy holds no drop this user owes.
         XCTAssertEqual(Lifecycle.onDemandHold(engine: E(running: nil, durable: nil, foreign: false, startable: true), owed: true), .leave)
+    }
+}
+
+final class PauseEndDisarmTests: XCTestCase {
+    /// The stop that ended a pause turns Connect on Demand off before anything of it is left (`teardown`): the copy sealed
+    /// before the pause is otherwise what macOS starts, as a full VPN. A revocation drops that copy itself, and another
+    /// user's engine that stopped is theirs to leave alone.
+    func testAnEndedPauseTakesConnectOnDemandOffButNeverARevocation() {
+        XCTAssertTrue(Lifecycle.pauseEndDisarms(true, revoke: false, stop: true))
+        XCTAssertFalse(Lifecycle.pauseEndDisarms(false, revoke: false, stop: true), "the ordinary teardowns owe nothing")
+        XCTAssertFalse(Lifecycle.pauseEndDisarms(true, revoke: true, stop: true), "a revocation drops the sealed copy itself")
+        XCTAssertFalse(Lifecycle.pauseEndDisarms(true, revoke: false, stop: false), "another user's engine runs: theirs")
+        XCTAssertFalse(Lifecycle.pauseEndDisarms(false, revoke: true, stop: false))
     }
 }
 
@@ -1877,6 +1892,37 @@ final class PauseDeadlineTests: XCTestCase {
         XCTAssertEqual(d.remaining(wallNow: wall.addingTimeInterval(-20), uptimeNow: 490, bootNow: "boot-a"), 10)
         XCTAssertEqual(d.remaining(wallNow: wall.addingTimeInterval(-20), uptimeNow: 5, bootNow: "boot-b"), 20)
         XCTAssertEqual(d.remaining(wallNow: wall.addingTimeInterval(-20), uptimeNow: nil, bootNow: nil), 20)
+    }
+
+    /// After a reboot the deadline is the wall deadline, but never further off than the length the pause asked for: a
+    /// clock set back can't stretch a pause, and a correct clock reads exactly as it does today.
+    func testARebootNeverStretchesAPauseBeyondTheLengthItAskedFor() {
+        let start = Date(timeIntervalSince1970: 1000)
+        let d = PauseDeadline(wall: start.addingTimeInterval(600), uptime: 500, boot: "boot-a", since: start)
+        // Three hours of clock error: the ten minutes that were asked for, not three hours ten.
+        XCTAssertEqual(d.remaining(wallNow: start.addingTimeInterval(-3 * 3600), uptimeNow: 5, bootNow: "boot-b"), 600)
+        // No boot id to compare (the same clamp, the same ceiling).
+        XCTAssertEqual(d.remaining(wallNow: start.addingTimeInterval(-3 * 3600), uptimeNow: nil, bootNow: nil), 600)
+        // A clock only a minute behind: still the length asked for, never more.
+        XCTAssertEqual(d.remaining(wallNow: start.addingTimeInterval(-60), uptimeNow: 5, bootNow: "boot-b"), 600)
+        // The wall deadline nearer than that wins, as it always did.
+        XCTAssertEqual(d.remaining(wallNow: start.addingTimeInterval(540), uptimeNow: 5, bootNow: "boot-b"), 60)
+        // The same boot: elapsed time, whatever the clock says (the clamp is the other branch's).
+        XCTAssertEqual(d.remaining(wallNow: start.addingTimeInterval(-3 * 3600), uptimeNow: 495, bootNow: "boot-a"), 5)
+        // A record whose start isn't known keeps today's answer: no ceiling to put on it.
+        let unknown = PauseDeadline(wall: start.addingTimeInterval(600), uptime: 500, boot: "boot-a")
+        XCTAssertEqual(unknown.remaining(wallNow: start.addingTimeInterval(-3 * 3600), uptimeNow: 5, bootNow: "boot-b"), 600 + 3 * 3600)
+    }
+
+    /// One deadline per boot: the first poll after the restart fixes it, the ones after count down from that, so a clock
+    /// three hours behind can't cap the ten minutes asked for all over again at every poll.
+    func testEveryPollCountsDownFromTheOneDeadlineTheRestartFixed() {
+        let start = Date(timeIntervalSince1970: 3000)
+        let d = PauseDeadline(wall: start.addingTimeInterval(600), uptime: 500, boot: "boot-a", since: start)
+        let behind = start.addingTimeInterval(-3 * 3600)
+        XCTAssertEqual(d.remaining(wallNow: behind, uptimeNow: 10, bootNow: "boot-b"), 600)
+        XCTAssertEqual(d.remaining(wallNow: behind, uptimeNow: 310, bootNow: "boot-b"), 300)
+        XCTAssertEqual(d.remaining(wallNow: behind, uptimeNow: 610, bootNow: "boot-b"), 0)
     }
 }
 
