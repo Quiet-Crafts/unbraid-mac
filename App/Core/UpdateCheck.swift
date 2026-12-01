@@ -65,7 +65,8 @@ nonisolated enum UpdateCheck {
         /// The user saw the notice that checks are on (or changed the setting), so it isn't shown again.
         var asked = false
         var lastAttempt: Date?
-        /// The last attempt got no valid answer: the next one comes an hour later instead of a day.
+        /// The last attempt got no valid answer, or never finished (the app was quit mid-check): the next one comes
+        /// an hour later instead of a day.
         var failed = false
         /// The newest version the last valid answer named.
         var latest: String?
@@ -293,9 +294,9 @@ final class Updates {
     /// Check Now: one request the user asked for, whatever the setting; its result shows in Settings.
     func checkNow() async { await check(user: true, force: true) }
 
-    /// One attempt at a time: a second caller waits for the running one. The attempt is recorded before the request,
-    /// so a crash or quit mid-check still counts. An automatic check sends nothing once the user turned checks off,
-    /// and one whose answer arrives after that records nothing.
+    /// One attempt at a time: a second caller waits for the running one. The attempt is recorded as a failed one before
+    /// the request, so a crash or quit mid-check is retried an hour later. An automatic check sends nothing once the user
+    /// turned checks off, and one whose answer arrives after that records nothing.
     func check(user: Bool, force: Bool = false) async {
         if let running = current {
             await running.value
@@ -317,7 +318,7 @@ final class Updates {
             }
             guard user || state.enabled else { return }
             checking = true
-            change { $0.lastAttempt = now() }
+            change { $0.lastAttempt = now(); $0.failed = true }
             let answer = await fetch().flatMap(UpdateCheck.parse)
             if !user && !state.enabled { return }
             change { $0 = UpdateCheck.record($0, answer: answer) }

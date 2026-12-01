@@ -160,6 +160,7 @@ struct SearchField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSearchField {
         let f = NSSearchField()
         f.placeholderString = prompt
+        f.setAccessibilityLabel(prompt)
         f.sendsSearchStringImmediately = true
         f.delegate = context.coordinator
         // The clear button and Escape empty the field without a text-change notification; they send the action.

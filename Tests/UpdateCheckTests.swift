@@ -341,8 +341,30 @@ final class UpdatesTests: XCTestCase {
         u.setEnabled(false)
         await settle(u)
         XCTAssertNil(u.state.latest)
-        XCTAssertFalse(u.state.failed)
+        XCTAssertTrue(u.state.failed, "the attempt was recorded as failed before the answer was dropped, so it counts")
         XCTAssertFalse(u.showNotice)
+    }
+
+    /// A quit or a crash inside a check costs an hour, not a day: the attempt is saved as a failed one, so the next
+    /// check is due on the short interval (`UpdateText.setting` promises it). Here the fetch never answers, so the
+    /// test can quit and relaunch from the same defaults while the check is still in flight.
+    func testAnInterruptedCheckIsRetriedOnTheShortInterval() async throws {
+        let gate = Mutex<CheckedContinuation<Data?, Never>?>(nil)
+        let u = Updates(defaults: defaults, installed: UpdateCheck.Version("1.1.0"), now: { [unowned self] in clock }, fetch: {
+            await withCheckedContinuation { c in gate.withLock { $0 = c } }
+        })
+        u.answer(true)
+        for _ in 0..<200 where gate.withLock({ $0 }) == nil { try? await Task.sleep(for: .milliseconds(10)) }
+        // Mid-flight, as if the app were quit here and opened again: what a relaunch reads is what survived.
+        let relaunched = Updates(defaults: defaults, installed: UpdateCheck.Version("1.1.0"), now: { [unowned self] in clock }, fetch: { nil })
+        var pending: CheckedContinuation<Data?, Never>?
+        gate.withLock { c in pending = c; c = nil }
+        pending?.resume(returning: nil)
+        await settle(u)
+        XCTAssertTrue(relaunched.state.failed, "an attempt that never finished is a failed one")
+        let last = try XCTUnwrap(relaunched.state.lastAttempt)
+        XCTAssertTrue(UpdateCheck.due(relaunched.state, now: last.addingTimeInterval(3600)), "retried after an hour")
+        XCTAssertFalse(UpdateCheck.due(relaunched.state, now: last.addingTimeInterval(3599)), "not before")
     }
 
     func testOverlappingChecksAllFinishWithOneRequestEach() async {

@@ -75,6 +75,7 @@ nonisolated struct ProfileQuery: EntityQuery {
 
 struct SwitchProfileIntent: AppIntent {
     static let title: LocalizedStringResource = "Switch Profile"
+    static let isDiscoverable = false
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
     @Parameter(title: "Profile") var profile: ProfileEntity
     init() {}
