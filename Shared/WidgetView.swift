@@ -137,23 +137,26 @@ struct WidgetView: View {
         Row(id: id, name: name, color: color, note: Snapshot.count(apps: apps, sites: sites), short: sites == 0 ? nil : "\(apps) · \(sites)", ok: ok)
     }
 
-    /// The default route first (Direct when that is the default), then the others with apps or websites, then Direct
+    /// The default route first (Direct when that is the default), then the others — every route the count uses, so one
+    /// held only as another's Via entry or for a speed test is listed with the apps it carries of its own — then Direct
     /// and Blocked when they hold any: five rows at most. Connected, each VPN route has a dot: green working, red not.
     private var routes: some View {
-        let def = s.routes.filter(\.isDefault), other = s.routes.filter { !$0.isDefault && $0.apps + ($0.sites ?? 0) > 0 }
         let directDefault = s.defaultRoute == "direct"
         let direct = (s.direct, s.directSites ?? 0), blocked = (s.blocked, s.blockedSites ?? 0)
+        // Direct and Blocked take a row when they carry anything (Direct's own when it is the default): the routes share
+        // what is left of the five.
+        let taken = (directDefault || direct.0 + direct.1 > 0 ? 1 : 0) + (blocked.0 + blocked.1 > 0 ? 1 : 0)
         var rows: [Row] = directDefault ? [Row(id: "direct", name: "Direct", color: Palette.direct, note: "Default")] : []
-        rows += (def + other).map {
-            let ok = health == nil ? nil : $0.ok
-            return $0.isDefault ? Row(id: $0.id, name: $0.name, color: Palette.mark($0.hue), note: "Default", ok: ok)
-                : Self.row($0.id, $0.name, Palette.mark($0.hue), apps: $0.apps, sites: $0.sites ?? 0, ok: ok)
+        rows += Snapshot.rows(s.routes, cap: 5 - taken).map { r in
+            let ok = health == nil ? nil : r.ok
+            return r.isDefault ? Row(id: r.id, name: r.name, color: Palette.mark(r.hue), note: "Default", ok: ok)
+                : Self.row(r.id, r.name, Palette.mark(r.hue), apps: r.apps, sites: r.sites ?? 0, ok: ok)
         }
         if direct.0 + direct.1 > 0, !directDefault { rows.append(Self.row("direct", "Direct", Palette.direct, apps: direct.0, sites: direct.1)) }
         if blocked.0 + blocked.1 > 0 { rows.append(Self.row("block", "Blocked", Palette.block, apps: blocked.0, sites: blocked.1)) }
-        let shown = rows.prefix(5), dots = shown.contains { $0.ok != nil }
+        let dots = rows.contains { $0.ok != nil }
         return VStack(alignment: .leading, spacing: 0) {
-            ForEach(shown, id: \.id) { r in
+            ForEach(rows, id: \.id) { r in
                 let down = r.ok == false
                 HStack(spacing: 8) {
                     Slash(color: r.color, height: 13).widgetAccentable()

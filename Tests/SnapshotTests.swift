@@ -469,6 +469,72 @@ final class SnapshotTests: XCTestCase {
         XCTAssertEqual(s.unchecked, 0)
     }
 
+    /// A route in use only as another's Via entry, or only because a speed test picked it, opens its tunnel too: the
+    /// count uses it, so the widget's list has to hold it as well, with the apps it carries of its own (none), the
+    /// default first.
+    func testEveryCountedRouteIsAListedRow() {
+        let home = Snapshot.Route(id: "home", name: "Home server", code: "WG", hue: 0, apps: 2, isDefault: true, ok: true)
+        let via = Snapshot.Route(id: "nl", name: "Netherlands", code: "NV", hue: 1, apps: 0, isDefault: false, ok: true)
+        let s = Snapshot(phase: .on, exits: 2, routes: [via, home])
+        XCTAssertTrue(s.health! == (2, 2), "both tunnels count")
+        let listed = Snapshot.rows(s.routes, cap: 5)
+        XCTAssertEqual(listed.map(\.id), ["home", "nl"], "the default first, then the route only a Via entry uses")
+        XCTAssertEqual(listed.count, s.health?.total ?? 0, "every route the count uses is a row")
+        XCTAssertEqual(listed.last?.apps, 0, "it carries no app of its own, and says so rather than vanish")
+        // Off, paused or connecting: no count, and the list is still every route the snapshot carries.
+        var off = s
+        off.phase = .off
+        XCTAssertNil(off.health)
+        XCTAssertEqual(Snapshot.rows(off.routes, cap: 5).map(\.id), ["home", "nl"])
+    }
+
+    /// Five rows at most, and a route that stops answering keeps a place over one that works: the count says how many
+    /// aren't answering, so the cap may never be what hides them. The default keeps its own place.
+    func testTheWidgetListsAtMostFiveRoutesAndNeverHidesOneThatIsNotAnswering() {
+        func r(_ i: Int, _ ok: Bool?) -> Snapshot.Route {
+            Snapshot.Route(id: "r\(i)", name: "R\(i)", code: "R", hue: i, apps: i == 0 ? 0 : 1, isDefault: i == 0, ok: ok)
+        }
+        let routes = [r(0, true), r(1, true), r(2, true), r(3, true), r(4, true), r(5, true), r(6, false)]
+        let five = Snapshot.rows(routes, cap: 5)
+        XCTAssertEqual(five.count, 5)
+        XCTAssertEqual(five.first?.id, "r0", "the default is never the one cut")
+        XCTAssertTrue(five.contains { $0.id == "r6" }, "a route not answering is shown, not cut by the cap")
+        XCTAssertEqual(Snapshot.rows(routes, cap: 3).map(\.id), ["r0", "r6", "r1"])
+        // Nothing to cut, nothing moves; nothing to draw, no rows.
+        XCTAssertEqual(Snapshot.rows([r(1, nil), r(0, nil)], cap: 5).map(\.id), ["r0", "r1"])
+        XCTAssertEqual(Snapshot.rows([], cap: 5), [])
+        XCTAssertEqual(Snapshot.rows(routes, cap: 0), [])
+    }
+
+    /// A route in use only as another's Via entry carries no app of its own, so it goes after the routes that do: listed
+    /// before them, as the snapshot may carry it, it used to take the last row and leave the app's route out. Paused or
+    /// with nothing checked yet the widget has no dot to sort by, and the order is the same.
+    func testTheCappedListKeepsTheRoutesThatCarryAppsOverAViaOnlyOne() {
+        func via(_ i: Int, _ ok: Bool? = true) -> Snapshot.Route {
+            Snapshot.Route(id: "v\(i)", name: "V\(i)", code: "NV", hue: i, apps: 0, isDefault: false, ok: ok)
+        }
+        func app(_ i: Int, _ ok: Bool? = true) -> Snapshot.Route {
+            Snapshot.Route(id: "a\(i)", name: "A\(i)", code: "WG", hue: i, apps: 1, isDefault: false, ok: ok)
+        }
+        // Two rows, four routes, the Via-only ones first in the snapshot: they go to the routes that carry an app.
+        XCTAssertEqual(Snapshot.rows([via(0), via(1), app(0), app(1)], cap: 2).map(\.id), ["a0", "a1"])
+        XCTAssertEqual(Snapshot.rows([via(0), app(0), via(1), app(1)], cap: 2).map(\.id), ["a0", "a1"], "position changes nothing")
+        // Not connected or not checked yet: no dot, and still the app's route that is listed.
+        XCTAssertEqual(Snapshot.rows([via(0, nil), app(0, nil), via(1, nil), app(1, nil)], cap: 2).map(\.id), ["a0", "a1"])
+        // A route not answering comes before both, even carrying nothing: the line under the count names it.
+        XCTAssertEqual(Snapshot.rows([via(0), app(0), via(1, false), app(1)], cap: 2).map(\.id), ["v1", "a0"])
+        // A website of its own keeps a route's place as an app does.
+        var site = via(0)
+        site.sites = 1
+        XCTAssertEqual(Snapshot.rows([via(1), site], cap: 1).map(\.id), ["v0"])
+        // The default is first whatever it carries.
+        var home = via(0)
+        home.isDefault = true
+        XCTAssertEqual(Snapshot.rows([app(0), home, app(1)], cap: 3).map(\.id), ["v0", "a0", "a1"])
+        // Room for every route: nothing is cut, and the same order holds.
+        XCTAssertEqual(Snapshot.rows([via(0), app(0)], cap: 5).map(\.id), ["a0", "v0"])
+    }
+
     /// View Route's link opens a route's page only for a route the setup has; anything else only opens the window.
     func testRouteLinkParsing() {
         let ids = ["nl", "r3"]

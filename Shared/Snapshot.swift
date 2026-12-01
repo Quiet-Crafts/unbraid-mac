@@ -96,6 +96,21 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
     /// Routes listed while connected whose health isn't known, which the count leaves out.
     var unchecked: Int { phase == .on ? routes.filter { $0.ok == nil }.count : 0 }
 
+    /// The routes under the count, at most `cap`: the default first, then the routes that don't answer, then the ones
+    /// that carry apps or websites, then the routes that carry nothing of their own (in use only as another's Via entry,
+    /// or only because a speed test picked it). Every route the count uses is here, and the order is what keeps the cap
+    /// from hiding a route that matters: the ones that don't answer come so early that the count never names one the cap
+    /// cut, and a Via-only route never takes the last place from a route an app is assigned to. Routes of the same rank
+    /// keep the order the snapshot carries them in.
+    static func rows(_ routes: [Route], cap: Int) -> [Route] {
+        guard cap > 0 else { return [] }
+        func rank(_ r: Route) -> Int { r.ok == false ? 0 : r.apps + (r.sites ?? 0) > 0 ? 1 : 2 }
+        // Ranked, then by position: Swift's sort isn't stable, so the index is the tiebreak.
+        let others = routes.filter { !$0.isDefault }.enumerated()
+            .sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+        return Array((routes.filter(\.isDefault) + others).prefix(cap))
+    }
+
     /// The profile in use and Tailscale, under the status: "Home · Tailscale on". Nil when there is neither.
     var statusLine: String? {
         let line = [profile, tailscale].compactMap { $0 }.joined(separator: " · ")
