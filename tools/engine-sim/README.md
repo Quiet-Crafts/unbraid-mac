@@ -31,11 +31,9 @@ The tests are `Tests/EngineSimTests.swift` (the scenarios) and `Tests/EngineSim.
 variants. They are evidence that those routes are what the config says; they say nothing about a setup, an app or a
 country they don't name.
 
-**Two of them pass on a known defect.** `testKnownDefectTheStaleSealFallbackSendsAVpnAppsTrafficDirectUntilB06` asserts
-today's leak (H3: a stale seal sends an app that was on a VPN out from this Mac's address) and
-`testKnownDefectAnAppsIpv6EntersItsTunnelUntilB07` asserts that an app's IPv6 enters a tunnel that carries IPv4 only
-instead of being refused (the audit's M11). Both flip when those batches land. A green run means the defects are still
-what the config does — not that routing is right.
+**One of them passes on a known defect.** `testKnownDefectAnAppsIpv6EntersItsTunnelUntilB07` asserts that an app's IPv6
+enters a tunnel that carries IPv4 only instead of being refused (the audit's M11). It flips when B07 lands. A green run
+means the defect is still what the config does — not that routing is right.
 
 ## What it does with the compiled config
 

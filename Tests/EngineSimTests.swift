@@ -3,8 +3,8 @@ import XCTest
 /// The Mac's emulator: the engine the app ships, run on the config `Compiler` makes from a realistic setup, with real
 /// traffic sent through it — `curl` for connections, `dig` for lookups — and the engine's own log read back to say where
 /// each one went. Every dial is to this Mac's loopback, and nothing of the owner's is touched; the helper that does the
-/// work is `EngineSim`, and `tools/engine-sim/README.md` says what this cannot cover. Two tests here pass on a known
-/// defect of the config and are named so: a green run is not a claim that routing is right.
+/// work is `EngineSim`, and `tools/engine-sim/README.md` says what this cannot cover. One test here passes on a known
+/// defect of the config and is named so: a green run is not a claim that routing is right.
 final class EngineSimTests: XCTestCase {
     private let alpha = "com.example.alpha", beta = "com.example.beta", gamma = "com.example.gamma"
     private let delta = "com.example.delta", omega = "com.example.omega"
@@ -329,21 +329,30 @@ final class EngineSimTests: XCTestCase {
         XCTAssertEqual(itself.outbound, "direct", itself.described)
     }
 
-    /// **Documents a known defect; flips when batch B06 (H3) lands.** This test asserts today's behaviour, which is wrong:
-    /// a copy sealed before this setting existed runs `Compiler.staleFallback`, which keeps the blocks but has no route at
-    /// all, so an app that was on a VPN leaves Direct — from this Mac's own address. When B06 lands this test must expect a
-    /// refusal. A green run here is not a claim that routing is right.
-    func testKnownDefectTheStaleSealFallbackSendsAVpnAppsTrafficDirectUntilB06() throws {
+    /// **Batch B06 (the audit's H3).** A copy sealed before the route setting existed runs `Compiler.staleFallback`, which
+    /// keeps the blocks but has no route at all: an app that was on a VPN is held offline there rather than leaving Direct
+    /// from this Mac's own address — one on a route of its own and one that merely follows a VPN default alike — while an
+    /// app set to Direct still goes out as it did.
+    func testTheStaleSealFallbackHoldsAVpnAppOffline() throws {
         let s = setup()
         let i = input(s)
         let sim = try EngineSim.start(config: try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps), input: i)
         defer { sim.stop() }
-        let (went, code) = try sim.connect("alpha.test", as: alpha, address: try sim.standIn("alpha.test", as: alpha))
-        XCTAssertEqual(went.outbound, "direct", "today an app that was on a VPN leaves this Mac's address: \(went.described)")
-        XCTAssertEqual(code, "200", "and the traffic really reaches the target that way: \(went.described)")
-        // What the fallback does keep, and must keep after B06 too: a blocked app stays refused.
+        // An app on a VPN route of its own is refused, and nothing reaches a target through it.
+        let (routed, routedCode) = try sim.connect(nowhere, as: alpha)
+        XCTAssertFalse(routed.refusedBy.isEmpty, "an app that was on a VPN is held offline: \(routed.described)")
+        XCTAssertEqual(routed.outbound, "")
+        XCTAssertEqual(routedCode, "000", routed.described)
+        // So is an app with no route of its own, which only follows a VPN default.
+        let (follower, followerCode) = try sim.connect(nowhere, as: omega)
+        XCTAssertFalse(follower.refusedBy.isEmpty, "an app that only followed a VPN default is held offline too: \(follower.described)")
+        XCTAssertEqual(followerCode, "000", follower.described)
+        // What the fallback keeps: a Block app stays refused, and an app set to Direct goes out as it did.
         let (blocked, _) = try sim.connect(nowhere, as: beta)
         XCTAssertFalse(blocked.refusedBy.isEmpty, "a Block app stays blocked: \(blocked.described)")
+        let (direct, directCode) = try sim.connect("gamma.test", as: gamma, address: try sim.standIn("gamma.test", as: gamma))
+        XCTAssertEqual(direct.outbound, "direct", "an app set to Direct still leaves by its own way: \(direct.described)")
+        XCTAssertEqual(directCode, "200", direct.described)
     }
 
     func testAPauseConfigKeepsBlockedAppsBlocked() throws {
