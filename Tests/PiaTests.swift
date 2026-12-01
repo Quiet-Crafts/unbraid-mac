@@ -213,6 +213,60 @@ final class PiaTests: XCTestCase {
         }
     }
 
+    func testHttp400And403AndNonOKAddKeyRefreshOnce() async throws {
+        let freshReply = Fixture.data("pia_addkey.json")
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let pin = Server(name: "amsterdam", host: "nl1", ip: "1.1.1.1", publicKey: "", load: 0)
+        for code in [400, 403, 200] {
+            let a = Pia.Account(username: "refresh-status-\(code)", password: "pw", token: "old", tokenTime: now,
+                                privateKey: "k", publicKey: "p")
+            let asked = CallLog()
+            var p = Pia()
+            p.catalogue = { [] }
+            p.tokenRequest = { _, _ in await asked.add("refresh"); return "fresh" }
+            p.addKeyRequest = { _, token, _ in
+                await asked.add(token)
+                guard token == "old" else { return try Pia.parseAddKey(freshReply) }
+                try Http.check(code, credentials: true)
+                return try Pia.parseAddKey(D(#"{"status":"ERROR","message":"Login failed"}"#))
+            }
+            let blob = JSON.encode(a)
+            let link = try await p.connect(Location(provider: "pia", pinned: pin), blob)
+            _ = await p.signOut(blob)
+            let calls = await asked.tokens
+            XCTAssertEqual(calls, ["old", "refresh", "fresh"], "addKey status \(code)")
+            XCTAssertEqual(link.server.host, pin.host)
+        }
+    }
+
+    func testFirstAddKeyOutageDoesNotRefreshOrBlockAnotherPin() async throws {
+        let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let a = Pia.Account(username: "outage-siblings", password: "pw", token: "old", tokenTime: now,
+                            privateKey: "k", publicKey: "p")
+        let reply = Fixture.data("pia_addkey.json")
+        let asked = CallLog()
+        var p = Pia()
+        p.catalogue = { [] }
+        p.tokenRequest = { _, _ in await asked.add("refresh"); return "fresh" }
+        p.addKeyRequest = { server, token, _ in
+            await asked.add("\(server.cn):\(token)")
+            if server.cn == "offline" { throw URLError(.notConnectedToInternet) }
+            return try Pia.parseAddKey(reply)
+        }
+        let offline = Route(id: "offline", loc: Location(provider: "pia",
+            pinned: Server(name: "offline", host: "offline", ip: "1.1.1.1", publicKey: "", load: 0)))
+        let healthy = Route(id: "healthy", loc: Location(provider: "pia",
+            pinned: Server(name: "healthy", host: "healthy", ip: "8.8.8.8", publicKey: "", load: 0)))
+        let setup = Setup(routes: [offline, healthy], defaultRoute: offline.id, apps: ["app.healthy": healthy.id])
+        let result = try await LinkPicker.pick(setup, keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["pia": JSON.encode(a)], last: [:]) { _ in p }
+        if case .unreachable = result.blocked[offline.id] {} else { XCTFail("Expected a retryable outage") }
+        XCTAssertNil(result.blocked[healthy.id])
+        XCTAssertEqual(result.links[healthy.id]?.server.host, "healthy")
+        let calls = await asked.tokens
+        XCTAssertEqual(calls.sorted(), ["healthy:old", "offline:old"])
+    }
+
     func testAccountBlobRoundTrips() throws {
         let a = Pia.Account(username: "p1234567", password: "pw", token: "tok", tokenTime: 1, privateKey: "k1", publicKey: "k2")
         XCTAssertEqual(try Pia.account(JSON.encode(a)), a)

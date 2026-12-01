@@ -103,6 +103,42 @@ final class MullvadTests: XCTestCase {
         XCTAssertEqual(reads, 3)
     }
 
+    func testOwnedReplacementListCanDisqualifyTheOtherRouteOnTheFinalPass() async throws {
+        actor Catalogue {
+            var reads = 0
+            let lists: [Mullvad.RelayList]
+            init(_ lists: [Mullvad.RelayList]) { self.lists = lists }
+            func next() throws -> Mullvad.RelayList {
+                guard reads < lists.count else { throw Fail("Unexpected extra relay list request") }
+                defer { reads += 1 }
+                return lists[reads]
+            }
+        }
+        let a = try XCTUnwrap(list.usable.first { $0.location == "nl-ams" })
+        let b = try XCTUnwrap(list.usable.first { $0.location == "se-got" })
+        let c = try XCTUnwrap(list.usable.first { $0.location == "nl-ams" && $0.hostname != a.hostname })
+        func owned(_ r: Mullvad.Relay) -> Mullvad.Relay {
+            .init(hostname: r.hostname, location: r.location, ip: r.ip, publicKey: r.publicKey, owned: true)
+        }
+        let lists = Catalogue([[a], [b], [c]].map { relays in
+            .init(locations: list.locations, wireguard: .init(relays: relays.map(owned)))
+        })
+        var provider = Mullvad()
+        provider.catalogue = { try await lists.next() }
+        defer { Mullvad.owned.reset() }
+        let nl = Route(id: "nl", loc: Location(provider: "mullvad", countryCode: "NL"))
+        let se = Route(id: "se", loc: Location(provider: "mullvad", countryCode: "SE"))
+        var setup = Setup(routes: [nl, se], defaultRoute: nl.id, apps: ["app.se": se.id])
+        setup.opts["mullvad"] = ["owned": "on"]
+        let result = try await LinkPicker.pick(setup, keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["mullvad": JSON.encode(acct)], last: [:]) { _ in provider }
+        XCTAssertEqual(result.links.mapValues { $0.server.host }, [nl.id: c.hostname])
+        XCTAssertEqual(Set(result.blocked.keys), [se.id])
+        if case .unreachable = result.blocked[se.id] {} else { XCTFail("Expected a retryable block") }
+        let reads = await lists.reads
+        XCTAssertEqual(reads, 3)
+    }
+
     func testAFailedReleaseRunsAtTheNextSignInWhenTheDeviceIsNotTheOneInUse() async throws {
         actor Calls {
             var attempts: [String] = []
@@ -201,6 +237,36 @@ final class MullvadTests: XCTestCase {
             return Data()
         }
         _ = try await provider.signIn(["account": acct.account])
+    }
+
+    func testOutstandingReleaseCannotRecreatePendingDeleteAfterDiscard() async throws {
+        actor Calls {
+            var deletes: [String] = []
+            func deleted(_ path: String) { deletes.append(path) }
+        }
+        let calls = Calls()
+        var provider = Mullvad()
+        let discard = provider.discardPendingRelease
+        let before = provider.releaseGeneration
+        provider.post = { path, _, _ in
+            if path.hasSuffix("/auth/v1/token") { return (200, D(#"{"access_token":"test-token"}"#)) }
+            return (201, D(#"{"id":"new-device","ipv4_address":"10.66.12.35/32"}"#))
+        }
+        provider.get = { _, _, _ in
+            D(#"[{"id":"dev-1","ipv4_address":"10.66.12.34/32"},{"id":"new-device","ipv4_address":"10.66.12.35/32"}]"#)
+        }
+        provider.remove = { path, _ in
+            await calls.deleted(path)
+            discard()
+            throw URLError(.notConnectedToInternet)
+        }
+        let released = await provider.signOut(JSON.encode(acct), rememberingAt: before)
+        XCTAssertFalse(released)
+        let first = await calls.deletes
+        XCTAssertFalse(first.isEmpty)
+        _ = try await provider.signIn(["account": acct.account])
+        let after = await calls.deletes
+        XCTAssertEqual(first, after)
     }
 
     func testMissingAndNullRelayKeysPreserveHealthyRelays() throws {
@@ -730,6 +796,46 @@ final class MullvadTests: XCTestCase {
         XCTAssertEqual(asked.list.filter { $0.hasSuffix("/accounts/v1/devices") }, ["https://api.mullvad.net/accounts/v1/devices"])
     }
 
+    func testExpiredAddressHintReturnsTheNextRequestToTheHostname() async throws {
+        let path = "/auth/v1/token"
+        let now = Date()
+        Mullvad.transport.keep(now: now)
+        let address = try await Mullvad.retried(path, [:], usesProxy: { _ in false }) { url, headers in
+            XCTAssertEqual(headers["Host"], "api.mullvad.net")
+            return url
+        }
+        XCTAssertEqual(address, "https://45.83.223.196\(path)")
+        Mullvad.transport.keep(now: now.addingTimeInterval(-301))
+        let name = try await Mullvad.retried(path, [:], usesProxy: { _ in false }) { url, headers in
+            XCTAssertNil(headers["Host"])
+            return url
+        }
+        XCTAssertEqual(name, "https://api.mullvad.net\(path)")
+    }
+
+    func testAddressFirstRegistrationTimeoutIsNotRetriedByName() async throws {
+        actor Posts {
+            var urls: [String] = []
+            func post(_ url: String) throws -> Data {
+                urls.append(url)
+                throw URLError(.timedOut)
+            }
+        }
+        Mullvad.transport.keep()
+        let posts = Posts()
+        do {
+            _ = try await Mullvad.retried("/accounts/v1/devices", [:], usesProxy: { _ in false }) { url, headers in
+                XCTAssertEqual(headers["Host"], "api.mullvad.net")
+                return try await posts.post(url)
+            }
+            XCTFail("Expected the first POST's timeout")
+        } catch {
+            XCTAssertEqual((error as? URLError)?.code, .timedOut)
+        }
+        let urls = await posts.urls
+        XCTAssertEqual(urls, ["https://45.83.223.196/accounts/v1/devices"])
+    }
+
     /// Once the same chain is trusted, only the DNS name in its leaf certificate should pass.
     func testTheFallbackTrustsTheSystemRootsAndNoOthers() throws {
         let leaf = try XCTUnwrap(SecCertificateCreateWithData(nil, Fixture.data("mullvad-test-leaf.der") as CFData))
@@ -748,6 +854,46 @@ final class MullvadTests: XCTestCase {
         XCTAssertNil(Http.naming(["Host": "api.mullvad.net"], try XCTUnwrap(URL(string: "https://api.mullvad.net/x"))),
                      "a request that dials the name needs no second check")
         XCTAssertNotNil(Http.naming(["Host": "api.mullvad.net"], try XCTUnwrap(URL(string: "https://45.83.223.196/x"))))
+    }
+
+    func testAddressFallbackAttachesItsNameDelegateToPostAndGetTasks() async throws {
+        // Keep both HTTPS tasks in flight before accepting TLS. This makes their actual task delegates observable
+        // without adding a test CA to the keychain or making any requests outside loopback.
+        let socketFD = socket(AF_INET, SOCK_STREAM, 0)
+        guard socketFD >= 0 else { throw Fail("Could not open loopback socket") }
+        defer { close(socketFD) }
+        var address = sockaddr_in(sin_len: UInt8(MemoryLayout<sockaddr_in>.size), sin_family: sa_family_t(AF_INET),
+                                  sin_port: 0, sin_addr: in_addr(s_addr: inet_addr("127.0.0.1")),
+                                  sin_zero: (0, 0, 0, 0, 0, 0, 0, 0))
+        var length = socklen_t(MemoryLayout<sockaddr_in>.size)
+        try withUnsafeMutablePointer(to: &address) {
+            try $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { addr in
+                guard Darwin.bind(socketFD, addr, length) == 0, listen(socketFD, 2) == 0,
+                      getsockname(socketFD, addr, &length) == 0 else { throw Fail("Could not listen on loopback") }
+            }
+        }
+        let port = UInt16(bigEndian: address.sin_port)
+        let name = "api.mullvad.net"
+        let url = "https://127.0.0.1:\(port)/\(UUID().uuidString)"
+        let post = Task { try await postJSONRaw(url, "{}", headers: ["Host": name]) }
+        let get = Task { try await Http.get(url, headers: ["Host": name]) }
+        defer { post.cancel(); get.cancel() }
+
+        for (session, method) in [(rawSession, "POST"), (Http.session, "GET")] {
+            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+            var observed: URLSessionTask?
+            while observed == nil && ContinuousClock.now < deadline {
+                observed = await session.allTasks.first { $0.originalRequest?.url?.absoluteString == url }
+                if observed == nil { try await Task.sleep(for: .milliseconds(10)) }
+            }
+            let task = try XCTUnwrap(observed, method)
+            XCTAssertEqual(task.originalRequest?.httpMethod, method)
+            XCTAssertEqual((task.delegate as? Http.Name)?.host, name, method)
+        }
+        post.cancel()
+        get.cancel()
+        _ = await post.result
+        _ = await get.result
     }
 
     /// A 201 whose reply can't be used still names the device it made: its slot is given back rather than stranded, and

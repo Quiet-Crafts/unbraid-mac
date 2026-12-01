@@ -1041,6 +1041,24 @@ final class BackupTests: XCTestCase {
         XCTAssertFalse(why.contains("can't be restored"), why)
     }
 
+    func testTooManyOwnServersUseTheSameSizeNotice() throws {
+        var big = full()
+        let template = try XCTUnwrap(big.servers.first)
+        big.servers = (0...Backup.maxServers).map { index in
+            var server = template
+            server.id = "server-\(index)"
+            return server
+        }
+        XCTAssertLessThan(big.routes.count, Backup.maxRoutes)
+        let url = FileManager.default.temporaryDirectory.appending(path: "unbraid-\(UUID().uuidString).unbraidbackup")
+        defer { try? FileManager.default.removeItem(at: url) }
+        XCTAssertThrowsError(try BackupFile.save(big, app: "1.4.3", keys: false, passphrase: "test password", to: url)) {
+            XCTAssertEqual(($0 as? BackupFile.Unrestorable)?.tooBig, true)
+            XCTAssertEqual(BackupTexts.saveFailure($0), BackupTexts.tooBig)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
     // MARK: Words
 
     func testTheSheetsSentences() {

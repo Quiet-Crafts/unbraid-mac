@@ -1,4 +1,17 @@
 import XCTest
+import SwiftUI
+
+// Read the actual ForEach input and row views without depending on fonts or renderer pixels.
+@MainActor
+private protocol WidgetRowCollection {
+    var values: [Any] { get }
+    var views: [Any] { get }
+}
+
+extension ForEach: WidgetRowCollection {
+    fileprivate var values: [Any] { data.map { $0 as Any } }
+    fileprivate var views: [Any] { data.map { content($0) as Any } }
+}
 
 /// A widget button's request as the widget extension hands it over, against a stand-in for the app taking it.
 final class WidgetActionTests: XCTestCase {
@@ -11,6 +24,55 @@ final class WidgetActionTests: XCTestCase {
     }
 
     override func tearDownWithError() throws { try? FileManager.default.removeItem(at: dir) }
+
+    @MainActor
+    func testSwitchProfileIntentIsHiddenFromDiscovery() {
+        XCTAssertFalse(SwitchProfileIntent.isDiscoverable)
+    }
+
+    @MainActor
+    func testMediumWidgetReservesDirectAndBlockedRowsAndShowsFailingVia() throws {
+        var s = Snapshot(phase: .on, direct: 2, blocked: 1, defaultRoute: DIRECT)
+        s.routes = ["London", "Oslo", "Berlin", "Paris", "Relay"].enumerated().map { index, name in
+            Snapshot.Route(id: name, name: name, code: "WG", hue: index, apps: name == "Relay" ? 0 : 1,
+                           isDefault: false, ok: name != "Relay")
+        }
+        let current = try widgetRows(s)
+        XCTAssertEqual(current.values.map { Mirror(reflecting: $0).descendant("name") as? String },
+                       ["Direct", "Relay", "London", "Oslo", "Blocked"])
+        XCTAssertEqual(current.values.map { Mirror(reflecting: $0).descendant("ok") as? Bool },
+                       [nil, false, true, true, nil])
+        XCTAssertTrue(current.views.contains { find(Circle.self, in: $0) != nil })
+
+        s.phase = .paused
+        let paused = try widgetRows(s)
+        XCTAssertEqual(paused.values.count, 5)
+        XCTAssertFalse(paused.views.contains { find(Circle.self, in: $0) != nil })
+
+        s.phase = .on
+        for index in s.routes.indices { s.routes[index].ok = nil }
+        let legacy = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(s))
+        let oldRows = try widgetRows(legacy)
+        XCTAssertEqual(oldRows.values.count, 5)
+        XCTAssertFalse(oldRows.views.contains { find(Circle.self, in: $0) != nil })
+    }
+
+    @MainActor
+    private func widgetRows(_ snapshot: Snapshot) throws -> any WidgetRowCollection {
+        let widget = WidgetView(s: snapshot, live: true, size: .systemMedium)
+        return try XCTUnwrap(find((any WidgetRowCollection).self, in: widget.body))
+    }
+
+    private func find<Value>(_ type: Value.Type, in view: Any, depth: Int = 20) -> Value? {
+        if let match = view as? Value { return match }
+        guard depth > 0 else { return nil }
+        let mirror = Mirror(reflecting: view)
+        guard mirror.displayStyle != .class else { return nil }
+        for child in mirror.children {
+            if let match = find(type, in: child.value, depth: depth - 1) { return match }
+        }
+        return nil
+    }
 
     /// What is left in the folder, but a press's "failed" answer: kept (until swept) so the app can't take that press
     /// later, it acts on nothing.

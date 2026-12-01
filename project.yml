@@ -171,6 +171,10 @@ targets:
       - App/Engine/KyberEngine.swift
       - App/Engine/Probe.swift
       - App/UI/RouteText.swift
+      - Shared/Palette.swift
+      - Shared/Slash.swift
+      - Shared/WidgetIntents.swift
+      - Shared/WidgetView.swift
       - Shared/Fail.swift
       - Shared/Redact.swift
       - Shared/Log.swift

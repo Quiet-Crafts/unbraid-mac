@@ -68,6 +68,7 @@ final class EngineSim {
         var channels: [String: Channel] = [:]
         var responders: [String: Int] = [:]
         var patterns: [String: String] = [:]
+        var cidrStandIns: [String: [String]] = [:]
 
         /// The local network as this Mac can stand in for it: every private, link-local and multicast range the compiler
         /// names becomes this one loopback address, so the owner's router and his devices are never dialled and the route
@@ -78,11 +79,12 @@ final class EngineSim {
         private static let localCidrs = Set(Compiler.lan + Compiler.lan6)
 
         /// `list` with every local-network range replaced by the loopback stand-in, in place and without duplicates.
-        static func cidrs(_ list: [String]) -> [String] {
+        static func cidrs(_ list: [String], standIns: [String: [String]] = [:]) -> [String] {
             var out: [String] = []
             for cidr in list {
-                let stood = localCidrs.contains(cidr) ? lanCidr : cidr
-                if !out.contains(stood) { out.append(stood) }
+                for stood in standIns[cidr] ?? [localCidrs.contains(cidr) ? lanCidr : cidr] {
+                    if !out.contains(stood) { out.append(stood) }
+                }
             }
             return out
         }
@@ -145,7 +147,7 @@ final class EngineSim {
                 if let named = rule["inbound"] as? [String], !named.isEmpty, named.allSatisfy({ tunnels.contains($0) }),
                    Set(rule.keys).isSubset(of: ["inbound", "action", "rcode", "no_drop"]) { continue }
                 var r = rule
-                if let cidrs = rule["ip_cidr"] { r["ip_cidr"] = Self.cidrs(strings(cidrs)) }
+                if let cidrs = rule["ip_cidr"] { r["ip_cidr"] = Self.cidrs(strings(cidrs), standIns: cidrStandIns) }
                 if rule["process_path_regex"] != nil {
                     var tags: [String] = []
                     for pattern in strings(rule["process_path_regex"]) { tags += try stand(for: pattern) }
@@ -186,7 +188,7 @@ final class EngineSim {
 
     /// A run of the engine on any config built from `input` — `denyAll`, `staleFallback`, a pause's — whose app keys are
     /// the input's.
-    static func start(config: String, input: Compiler.Input) throws -> EngineSim {
+    static func start(config: String, input: Compiler.Input, cidrStandIns: [String: [String]] = [:]) throws -> EngineSim {
         guard let engine = try ProviderFixtures.engine() else { throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh") }
         let object = try json(config)
         let names = channelNames(input), tags = try resolverTags(config)
@@ -195,7 +197,7 @@ final class EngineSim {
         for _ in 0..<3 {
             var ports = freePorts(names.count * 2)
             guard ports.count == names.count * 2 else { throw Fail("no ports free for \(names.count * 2) loopback inbounds") }
-            var bindings = Bindings(patterns: patterns(of: input))
+            var bindings = Bindings(patterns: patterns(of: input), cidrStandIns: cidrStandIns)
             for name in names { bindings.channels[name] = Channel(tcp: ports.removeFirst(), dns: ports.removeFirst()) }
             var responders: [Responder] = []
             for tag in tags {

@@ -390,6 +390,148 @@ final class EngineSimTests: XCTestCase {
         XCTAssertEqual(try sim.lan(gamma).outbound, "direct", "an app on Direct can reach this LAN address")
     }
 
+    func testRefreshedFallbackHoldsVpnDnsAndRemoteHomeButKeepsLan() throws {
+        var s = setup()
+        s.home.wg = WgPeer(name: "Home", privateKey: "", address: [], publicKey: "", endpoint: "home.example:51820",
+                           allowedIps: ["192.168.77.0/24"])
+        var i = input(s)
+        let stamp = "same-setup"
+        let before = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
+        // A rescan finds a different executable path for the same app id. Carry the updated payload through the
+        // format the extension consumes, with the original stamp.
+        i.apps[alpha] = [Compiler.pattern(forPath: "/Applications/Relocated.app")]
+        let refreshed = try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: i.apps)
+        let note = try XCTUnwrap(SetupStamp.encode(stamp: stamp, fallback: refreshed).flatMap(SetupStamp.decode))
+        XCTAssertEqual(note.stamp, stamp)
+        XCTAssertNotEqual(note.fallback, before)
+
+        let home = "127.0.0.10"
+        let standIns = ["192.168.0.0/16": [EngineSim.Bindings.lanCidr, "\(home)/32"],
+                        "192.168.77.0/24": ["\(home)/32"]]
+        let sim = try EngineSim.start(config: note.fallback, input: i, cidrStandIns: standIns)
+        defer { sim.stop() }
+        for app in [alpha, omega] {
+            try assertRefused(sim, app: app)
+            XCTAssertEqual(try sim.lan(app).outbound, "direct")
+            for port in [53, 853] {
+                let dns = try sim.lan(app, port: port)
+                XCTAssertFalse(dns.refusedBy.isEmpty, dns.described)
+                XCTAssertEqual(dns.outbound, "")
+            }
+            let remote = try sim.connect(home, as: app, seconds: 1).went
+            XCTAssertFalse(remote.refusedBy.isEmpty, remote.described)
+            XCTAssertEqual(remote.outbound, "")
+        }
+        try assertConnection(sim, app: gamma, outbound: "direct", resolver: "local")
+        sim.stop()
+
+        i.setup.defaultRoute = DIRECT
+        let directConfig = try Compiler.staleFallback(i.setup, selfPattern: i.selfPattern, apps: i.apps)
+        let directDefault = try EngineSim.start(config: directConfig, input: i)
+        defer { directDefault.stop() }
+        try assertConnection(directDefault, app: omega, outbound: "direct", resolver: "local")
+    }
+
+    func testBlankProviderPinHoldsBothAppsUntilARepickRestoresIt() async throws {
+        let source = try Mullvad.parse(Fixture.data("mullvad_relays.json"))
+        let missing = try XCTUnwrap(source.usable.first { $0.location == "nl-ams" })
+        let healthy = try XCTUnwrap(source.usable.first { $0.location == "se-got" && $0.ip != missing.ip })
+        let account = Mullvad.Account(account: "1234567890123456", privateKey: key, ipv4Address: "10.66.12.34/32", deviceId: "test")
+        let accounts = ["mullvad": JSON.encode(account)]
+        func pin(_ id: String, _ relay: Mullvad.Relay) -> Route {
+            let server = Server(name: relay.hostname, host: relay.hostname, ip: relay.ip, publicKey: relay.publicKey, load: 0)
+            return Route(id: id, loc: Location(provider: "mullvad", pinned: server))
+        }
+        let s = Setup(routes: [pin("a", missing), pin("b", missing), pin("c", healthy)], defaultRoute: DIRECT,
+                      apps: [alpha: "a", beta: "b", delta: "c", gamma: DIRECT])
+        defer { Mullvad.owned.reset() }
+        func pick(key: String, last: [String: Link] = [:]) async throws -> LinkPicker.Result {
+            let live = Mullvad.RelayList(locations: source.locations, wireguard: .init(relays: [
+                .init(hostname: missing.hostname, location: missing.location, ip: missing.ip, publicKey: key),
+                healthy
+            ]))
+            var provider = Mullvad()
+            provider.catalogue = { live }
+            return try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: accounts, last: last) { _ in provider }
+        }
+        let cached = try await pick(key: missing.publicKey)
+        XCTAssertEqual(Set(cached.remember.keys), Set(s.routes.map { LinkPicker.cacheKey($0, account: accounts["mullvad"]) }))
+        for restored in [false, true] {
+            let picked = try await pick(key: restored ? missing.publicKey : "", last: cached.remember)
+            var i = input(s)
+            i.links = picked.links
+            i.blocked = Set(picked.blocked.keys)
+            XCTAssertEqual(i.blocked, restored ? [] : ["a", "b"])
+            let sim = try EngineSim.start(i)
+            defer { sim.stop() }
+            for app in [alpha, beta] {
+                if restored {
+                    try assertConnection(sim, app: app, outbound: "r-a", resolver: app == alpha ? "dns-r-a" : "dns-r-b")
+                } else {
+                    try assertRefused(sim, app: app)
+                }
+            }
+            try assertConnection(sim, app: delta, outbound: "r-c", resolver: "dns-r-c")
+            try assertConnection(sim, app: gamma, outbound: "direct", resolver: "local")
+        }
+    }
+
+    func testKeylessRestoreRefusesProxyAndProfileSwitchUsesRestoredAssignments() async throws {
+        var saved = setup()
+        saved.routes = [Route(id: "a", loc: Location(provider: "mullvad", countryCode: "NL", country: "Netherlands")),
+            Route(id: "proxy", socks5: Socks5Profile(name: "Proxy", host: "203.0.113.1", port: 1080,
+                                                     username: "test", item: UUID().uuidString), hue: 4)]
+        saved.defaultRoute = DIRECT
+        saved.apps = [alpha: "proxy", delta: "a", gamma: DIRECT]
+        saved.sites = [:]
+        saved.profiles = [Profile(name: "Other", defaultRoute: DIRECT, apps: [alpha: "a", delta: DIRECT, gamma: "proxy"])]
+        let backup = try Backup.read(Backup.export(saved, app: "1.4.3", created: .now, keys: false))
+        var restored = Backup.restored(onto: Setup(), from: backup, keepPrevious: false, now: .now)
+        XCTAssertTrue(restored.route("proxy")?.keyless == true)
+        XCTAssertTrue(backup.passwords.isEmpty)
+        let relays = try Mullvad.parse(Fixture.data("mullvad_relays.json"))
+        var provider = Mullvad()
+        provider.catalogue = { relays }
+        defer { Mullvad.owned.reset() }
+        let account = Mullvad.Account(account: "1234567890123456", privateKey: key, ipv4Address: "10.66.12.34/32", deviceId: "test")
+        let accounts = ["mullvad": JSON.encode(account)]
+        for name in [nil, "Other"] as [String?] {
+            if let name { restored.use(name) }
+            let picked = try await LinkPicker.pick(restored, keep: [:], applied: nil, appliedAccounts: [:], accounts: accounts, last: [:]) { _ in provider }
+            var i = input(restored)
+            i.links = picked.links
+            i.socks5 = [:]
+            let sim = try EngineSim.start(i)
+            defer { sim.stop() }
+            try assertRefused(sim, app: name == nil ? alpha : gamma)
+            try assertConnection(sim, app: name == nil ? delta : alpha, outbound: "r-a", resolver: "dns-r-a")
+            try assertConnection(sim, app: name == nil ? gamma : delta, outbound: "direct", resolver: "local")
+        }
+    }
+
+    private func assertRefused(_ sim: EngineSim, app: String, file: StaticString = #filePath, line: UInt = #line) throws {
+        let tcp = try sim.connect(nowhere, as: app)
+        XCTAssertEqual(tcp.code, "000", tcp.went.described, file: file, line: line)
+        XCTAssertFalse(tcp.went.refusedBy.isEmpty, tcp.went.described, file: file, line: line)
+        XCTAssertEqual(tcp.went.outbound, "", tcp.went.described, file: file, line: line)
+        let dns = try sim.lookup("\(app).test", "TXT", as: app)
+        XCTAssertTrue(!dns.went.refusedBy.isEmpty || dns.went.server == "REFUSED",
+                      "\(dns.went.described), DNS: \(dns.went.server)", file: file, line: line)
+        XCTAssertFalse(dns.answer.contains("resolver-"), dns.answer, file: file, line: line)
+    }
+
+    private func assertConnection(_ sim: EngineSim, app: String, outbound: String, resolver: String,
+                                  file: StaticString = #filePath, line: UInt = #line) throws {
+        let host = "\(app).test"
+        let tcp = try sim.connect(host, as: app, address: try sim.standIn(host, as: app))
+        XCTAssertEqual(tcp.code, "200", tcp.went.described, file: file, line: line)
+        XCTAssertEqual(tcp.went.outbound, outbound, tcp.went.described, file: file, line: line)
+        let dns = try sim.lookup(host, "TXT", as: app)
+        XCTAssertEqual(dns.went.server, resolver, dns.went.described, file: file, line: line)
+        if resolver != "local" { XCTAssertEqual(dns.went.outbound, outbound, dns.went.described, file: file, line: line) }
+        XCTAssertEqual(dns.answer, "resolver-\(resolver)", file: file, line: line)
+    }
+
     func testAPauseConfigKeepsBlockedAppsBlocked() throws {
         let s = setup()
         let sim = try EngineSim.start(input(paused(s)))

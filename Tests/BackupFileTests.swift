@@ -230,6 +230,24 @@ final class BackupFileTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: url), file)
     }
 
+    func testFailedFolderSyncLeavesAReadableReplacementUnconfirmed() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: "unbraid-folder-sync-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appending(path: "backup.unbraidbackup")
+        let previous = try fast(Data("previous".utf8))
+        try previous.write(to: url)
+        let replacement = try fast(Data("replacement".utf8))
+        var calls: [String] = []
+        let confirmed = try BackupFile.write(replacement, to: url, fullSync: { _ in calls.append("full"); return -1 },
+                                             sync: { _ in calls.append("fallback"); return -1 })
+        XCTAssertFalse(confirmed)
+        XCTAssertEqual(calls, ["full", "fallback"])
+        XCTAssertEqual(try Data(contentsOf: url), replacement)
+        XCTAssertEqual(try BackupFile.open(Data(contentsOf: url), passphrase: pass), Data("replacement".utf8))
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["backup.unbraidbackup"])
+    }
+
     func testLooksLikeBackup() throws {
         XCTAssertTrue(BackupFile.looksLikeBackup(try fast(Data())))
         XCTAssertTrue(BackupFile.looksLikeBackup(Data("UNBRAID-BACKUP\n".utf8)))

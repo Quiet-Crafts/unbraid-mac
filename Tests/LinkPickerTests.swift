@@ -1,4 +1,5 @@
 import XCTest
+import os
 
 private func link(_ sv: Server) -> Link {
     .wg(sv, WgPeer(name: sv.name, privateKey: "priv", address: ["10.5.0.2/32"], publicKey: sv.publicKey, endpoint: "\(sv.ip):51820", allowedIps: ["0.0.0.0/0"]))
@@ -15,6 +16,7 @@ private struct Fake: Provider {
     var failIfCalled = false
     var cancelBeforeReturning = false
     var missingPin = false
+    var beforeConnect: (@Sendable (Location) throws -> Void)? = nil
     /// What the provider's latest list says about a kept server under the page settings.
     var suitsServer = true
     /// What the provider says about taking a disguised tunnel; nil = nothing.
@@ -30,6 +32,7 @@ private struct Fake: Provider {
     func connect(_ loc: Location, _ account: String) async throws -> Link {
         if failIfCalled { XCTFail("Offline picking called connect"); throw Down() }
         guard online else { throw Down() }
+        try beforeConnect?(loc)
         if missingPin, let pin = loc.pinned { throw Catalog.Gone(provider: name, server: pin.name) }
         if cancelBeforeReturning { withUnsafeCurrentTask { $0?.cancel() } }
         return marked(link(loc.pinned ?? best[0]))
@@ -165,6 +168,51 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(result.blocked, ["1": .noLongerOffered(a.name)])
         XCTAssertTrue(result.links.isEmpty)
         XCTAssertEqual(reads.count, 2, "a second readable list without the pin is what confirms it is gone")
+    }
+
+    func testPinMissingThenOfflineKeepsTrustedCacheButAccountRefusalDoesNot() async throws {
+        let held = route("held", pinned: a)
+        let sibling = route("sibling", pinned: b)
+        let s = setup(held, sibling)
+        let cache = [LinkPicker.cacheKey(held, account: "acc"): link(a)]
+        for refused in [false, true] {
+            let reads = OSAllocatedUnfairLock(initialState: 0)
+            let fake = Fake(best: [a], beforeConnect: { loc in
+                guard loc.pinned?.name == "a" else { return }
+                let count = reads.withLock { n in n += 1; return n }
+                if count == 1 { throw Catalog.Gone(provider: "Fake", server: "a") }
+                if refused { throw AuthError("Token refused") }
+                throw Down()
+            })
+            let result = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: ["fake": "acc"],
+                                                   last: cache) { _ in fake }
+            XCTAssertEqual(reads.withLock { $0 }, 2)
+            if refused {
+                XCTAssertTrue(result.links.isEmpty)
+                for id in ["held", "sibling"] {
+                    if case .refused = result.blocked[id] {} else { XCTFail("Expected account refusal for \(id)") }
+                }
+            } else {
+                XCTAssertEqual(result.links.mapValues(\.server), ["held": a, "sibling": b])
+                XCTAssertTrue(result.blocked.isEmpty)
+            }
+            var removed = LinkPicker.RemovedPins()
+            removed.remember(result.blocked, setup: s, accounts: ["fake": "acc"])
+            XCTAssertNil(removed.reason(for: held))
+        }
+    }
+
+    func testAnUnusableAirvpnPinDoesNotBlockAnotherNameOnTheSameHost() async throws {
+        var held = route("held", pinned: a); held.loc.provider = "airvpn"
+        var healthy = route("healthy", pinned: b); healthy.loc.provider = "airvpn"
+        let s = setup(held, healthy)
+        let fake = Fake(best: [b], beforeConnect: { loc in
+            if loc.pinned?.name == "a" { throw Catalog.UnusableKey(server: "a") }
+        }, id: "airvpn")
+        let result = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:],
+                                               accounts: ["airvpn": "acc"], last: [:]) { _ in fake }
+        XCTAssertEqual(result.links.mapValues(\.server), ["healthy": b])
+        if case .unreachable = result.blocked[held.id] {} else { XCTFail("Expected the unusable pin to be held") }
     }
 
     func testRemovedPinsUseProviderAndHostname() async throws {
@@ -1035,6 +1083,31 @@ final class ViaTests: XCTestCase {
     }
 
     private func text(_ b: LinkPicker.Blocked?) -> String { b?.text ?? "" }
+
+    func testNativeViaExitWaitsForALiveBlankEntryKey() async throws {
+        let entry = provider("entry", "CH", provider: "ivpn",
+                             pinned: Server(name: "entry", host: "entry.example", ip: "1.1.1.1", publicKey: "pub", load: 0))
+        let exit = provider("exit", "DE", provider: "ivpn",
+                            pinned: Server(name: "exit", host: "exit.example", ip: "8.8.8.8", publicKey: "pub", load: 0),
+                            via: entry.id, native: true)
+        let s = setup([entry, exit], defaultRoute: exit.id)
+        XCTAssertEqual(s.activeRoutes.map(\.id), [exit.id])
+        for blank in [false, true] {
+            let fake = Fake(best: [], beforeConnect: { loc in
+                if blank && loc.pinned?.name == "entry" { throw Catalog.UnusableKey(server: "entry") }
+            }, hop: 51820, id: "ivpn")
+            let result = try await pick(s) { _ in fake }
+            XCTAssertNil(result.links[entry.id])
+            if blank {
+                XCTAssertNil(result.links[exit.id])
+                XCTAssertTrue(text(result.blocked[exit.id]).contains("entry"))
+            } else {
+                let link = try XCTUnwrap(result.links[exit.id])
+                XCTAssertTrue(LinkPicker.hopped(link))
+                XCTAssertTrue(result.blocked.isEmpty)
+            }
+        }
+    }
 
     // MARK: Setup
 

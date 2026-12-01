@@ -122,6 +122,16 @@ final class TsLoginTests: XCTestCase {
         XCTAssertFalse(TsLogin.canSaveControlUrl("http://hs.example.net"))
     }
 
+    func testAnExactLegacyAddressCanRotateItsKeyWhileAnEditedQueryIsRejectedForSave() throws {
+        let saved = "https://hs.example.net/Team?tenant=acme"
+        let edited = "https://hs.example.net/Team?tenant=other"
+        let unchanged = try XCTUnwrap(TsLogin.controlUrl(saved))
+        let rotation = try XCTUnwrap(TsLogin.change(url: saved, key: "old", to: unchanged, authKey: "new"))
+        XCTAssertEqual(rotation.url, saved)
+        XCTAssertEqual(rotation.key, "new")
+        XCTAssertFalse(TsLogin.canSaveControlUrl(edited))
+    }
+
     /// The same server however spelled keeps its auth key; another server never inherits it; nothing changed is no change.
     func testServerChangeKeepsTheKeyOnlyForTheSameServer() {
         XCTAssertNil(TsLogin.change(url: "https://hs.example.com", key: "k", to: "https://hs.example.com", authKey: nil))

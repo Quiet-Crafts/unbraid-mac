@@ -226,14 +226,17 @@ final class StoreTests: XCTestCase {
     /// A later build's tunnel kind leaves the other records readable, and the next merge keeps those readable records.
     func testOneUnreadableCachedTunnelLeavesTheOthersReadable() async throws {
         let good = try JSONSerialization.jsonObject(with: try JSONEncoder().encode(cached["mullvad|x|"]!))
-        let two: [String: Any] = ["mullvad|x|": good,
-                                  "mullvad|y|": ["hy2": ["_0": ["name": "se2", "host": "se2", "ip": "5.6.7.8", "publicKey": "k", "load": 0]]]]
+        let future: [String: Any] = ["hy2": ["_0": ["name": "se2", "host": "se2", "ip": "5.6.7.8", "publicKey": "k", "load": 0]]]
+        let stale = LinkPicker.cacheKey(Route(id: "old", loc: Location(provider: "mullvad", countryCode: "SE")), account: "B")
+        var records = ["mullvad|x|": good, "mullvad|y|": future]
         let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
-        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: two)))
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: records)))
         let s = store()
         s.account("mullvad", "A")
         let links = await s.lastLinks()
         XCTAssertEqual(links, cached)
+        records[stale] = good
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: records)))
         s.rememberLinks(["mullvad|w|": cached["mullvad|x|"]!])
         await settle()
         let sealed = try XCTUnwrap(vault.read("links.bin"))

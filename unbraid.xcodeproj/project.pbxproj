@@ -62,6 +62,7 @@
 		29A7513F30E02F18803665D2 /* Fonts in Resources */ = {isa = PBXBuildFile; fileRef = 94A7738E3E1241BAADCB4AE6 /* Fonts */; };
 		29E6A23C0F5AC08316DF3F7B /* FakePool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F47B193FFE5584903923C3 /* FakePool.swift */; };
 		2B3F6F7B63A6BF3B1F36771A /* PickerSheet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9060318165B60A1DFD49010F /* PickerSheet.swift */; };
+		2B5AEB5A4E5336D508A5B275 /* WidgetView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CE83A30925AAE7D2363B21A /* WidgetView.swift */; };
 		2D5F0C0A2C4511AF0C38A203 /* PromisesTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 08BA309EF1508E4FD596090D /* PromisesTests.swift */; };
 		2DEA63F3916A8A371CB30AED /* BackupFile.swift in Sources */ = {isa = PBXBuildFile; fileRef = BAE2045B5F3FB8F071DA15C7 /* BackupFile.swift */; };
 		2E2E70DDCB0C26272CDE35C4 /* Platform.swift in Sources */ = {isa = PBXBuildFile; fileRef = E50CF971534A8D80EE513048 /* Platform.swift */; };
@@ -191,6 +192,7 @@
 		878EA25A760A3243321F59E4 /* CatalogPin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E35906D7F18335B982D89392 /* CatalogPin.swift */; };
 		88D5D6160C41820A06810141 /* InstallPlace.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6EF40FAB7814AE98735D76C /* InstallPlace.swift */; };
 		8916AFE39D7ABC7F943F7786 /* Staging.swift in Sources */ = {isa = PBXBuildFile; fileRef = 07BEB2D4512BAE306EDAE7D6 /* Staging.swift */; };
+		893E0D2409926379C4CE0F5D /* Palette.swift in Sources */ = {isa = PBXBuildFile; fileRef = C885B6A78F36934F52AA1EE3 /* Palette.swift */; };
 		89A5453D3D8F6E62A51E4CA0 /* ChangeObserverTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED294231E10190BE3CF49FDD /* ChangeObserverTests.swift */; };
 		89F808B183715EF9310A8652 /* Snapshot.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3DB22B20CCC8A1A75D50ABF /* Snapshot.swift */; };
 		8C1DF176E8C7D2B0F7D95161 /* AppsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0E499A5A7E73816C47F584BF /* AppsView.swift */; };
@@ -259,6 +261,7 @@
 		BFBDCA800A2BF08A91547BDC /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C456F962E3992F28505540E /* PacketTunnelProvider.swift */; };
 		C0586C72403D0FC916501837 /* SnapshotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = C2168603DE95FFE54996E54B /* SnapshotTests.swift */; };
 		C0AFBD9340C8C57BEAF4EB85 /* SiteEditsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7AE71B0CFB30E8126AC1FC1C /* SiteEditsTests.swift */; };
+		C0C16EB61176C13EF51F71B6 /* Slash.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86FCBC41DE6FF7A18B90D287 /* Slash.swift */; };
 		C16EA1E99C62CE6C83EB046C /* SetupSignOut.swift in Sources */ = {isa = PBXBuildFile; fileRef = E3D7D10659C3A1AA56A97A4F /* SetupSignOut.swift */; };
 		C203B3EF39EBE877E3DC7D68 /* AppPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = FCF569689C3CFECE875E64FA /* AppPaths.swift */; };
 		C22FE3A7C3BD550F225CE98A /* EngineSimTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69E57DD1B8619EA066EA1FEF /* EngineSimTests.swift */; };
@@ -290,6 +293,7 @@
 		D521772551C9F386354C700A /* ExitCheckStateTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 261EE4615464A6502995A0E0 /* ExitCheckStateTests.swift */; };
 		D5CD952EEAE006C82ADBD184 /* BackupTexts.swift in Sources */ = {isa = PBXBuildFile; fileRef = F286A6B6B293B7E0ABAC765F /* BackupTexts.swift */; };
 		D738EA50985FD4B488CAE468 /* ProviderStatus.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8591ED5655491897B5E01B38 /* ProviderStatus.swift */; };
+		D7A7E8A48FD5B22928F41B30 /* WidgetIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5ECEFE7303AC82AD7ED4B93D /* WidgetIntents.swift */; };
 		D882C3D64E870EDB2146E6FA /* Slash.swift in Sources */ = {isa = PBXBuildFile; fileRef = 86FCBC41DE6FF7A18B90D287 /* Slash.swift */; };
 		D947FF0044784D6B4E9EED06 /* Nord.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7060A31240083816FF1665E2 /* Nord.swift */; };
 		DAA5DF9FA764468316AFE92D /* Log.swift in Sources */ = {isa = PBXBuildFile; fileRef = 269129690FE2B3E94FB1C6FB /* Log.swift */; };
@@ -1479,6 +1483,7 @@
 				9D88DDB607CA488199290200 /* NudgesTests.swift in Sources */,
 				43A27C91A73C9D8781007B60 /* PageRoom.swift in Sources */,
 				5E727B1279CFFDF30095EB2F /* PageRoomTests.swift in Sources */,
+				893E0D2409926379C4CE0F5D /* Palette.swift in Sources */,
 				C5E70A8509169F6EC6924338 /* PerfFake.swift in Sources */,
 				49C8F8B79873F673812051B1 /* Pia.swift in Sources */,
 				5072647D3FD8AA8166A8544D /* PiaTests.swift in Sources */,
@@ -1524,6 +1529,7 @@
 				6AD330CD9BC463FC2E042E5D /* SiteMatch.swift in Sources */,
 				DFD6A716240DA75F3884A8B7 /* Sites.swift in Sources */,
 				0C589CCC94B65B2CB5837985 /* SitesTests.swift in Sources */,
+				C0C16EB61176C13EF51F71B6 /* Slash.swift in Sources */,
 				A0AE575E7FD7CA292BA37FBB /* Snapshot.swift in Sources */,
 				C0586C72403D0FC916501837 /* SnapshotTests.swift in Sources */,
 				34065A345520EF823EF3A18A /* Staging.swift in Sources */,
@@ -1545,7 +1551,9 @@
 				14D9501FB2B53EBA0ED3FF62 /* UpdateCheckTests.swift in Sources */,
 				E762C9CBD71FEB68C21B2ECB /* WgConf.swift in Sources */,
 				C2C4E28D2100183A92950483 /* WidgetActionTests.swift in Sources */,
+				D7A7E8A48FD5B22928F41B30 /* WidgetIntents.swift in Sources */,
 				AB7F352BE40C8DE150EF45F0 /* WidgetSnapshot.swift in Sources */,
+				2B5AEB5A4E5336D508A5B275 /* WidgetView.swift in Sources */,
 				9D61FDB1ABF84833957C4287 /* Windscribe.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
