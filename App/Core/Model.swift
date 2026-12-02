@@ -79,12 +79,28 @@ nonisolated struct WgPeer: Codable, Hashable, Sendable {
     var vmess: Vmess? = nil
     /// How the provider's server takes a disguised tunnel, whether or not Disguise is on now.
     var disguise: Disguise? = nil
+    /// The UDP Shadowsocks hop of a Mullvad link picked with Disguise on.
+    var ss: SsHop? = nil
     /// The port the provider's server takes multi-hop tunnels on (IVPN's `multihop_port`), and, once this tunnel goes to
     /// that port through an entry server's address, that entry's address. Never part of a route's own config: the
     /// picker never keeps, reuses or remembers a tunnel that has an entry.
     var hopPort: Int? = nil
     var hopEntry: String? = nil
-    enum CodingKeys: String, CodingKey { case name, privateKey, address, publicKey, presharedKey, endpoint, allowedIps, dns, mtu, keepalive, vmess, disguise, hopPort, hopEntry }
+    enum CodingKeys: String, CodingKey { case name, privateKey, address, publicKey, presharedKey, endpoint, allowedIps, dns, mtu, keepalive, vmess, disguise, ss, hopPort, hopEntry }
+
+    var hasUsableSsHop: Bool {
+        guard ss?.valid == true, vmess == nil, hopEntry == nil,
+              let colon = endpoint.lastIndex(of: ":"), colon != endpoint.startIndex else { return false }
+        let port = endpoint[endpoint.index(after: colon)...]
+        return port.allSatisfy { $0.isASCII && $0.isNumber } && Int(port).map { (1...65535).contains($0) } == true
+    }
+
+    func hasInstalledDisguise(_ mode: DisguiseMode) -> Bool {
+        switch mode {
+        case .v2ray: return vmess != nil
+        case .shadowsocks: return hasUsableSsHop
+        }
+    }
 }
 
 /// A provider's V2Ray server for a disguised WireGuard tunnel: its address, TCP port and the account-wide user id.
@@ -104,6 +120,21 @@ nonisolated struct Vmess: Codable, Hashable, Sendable {
 nonisolated struct Disguise: Codable, Hashable, Sendable {
     var vmess: Vmess
     var wgPort: Int
+}
+
+/// UDP Shadowsocks credentials for carrying a provider's WireGuard tunnel.
+nonisolated struct SsHop: Codable, Hashable, Sendable {
+    var server: String
+    var port: Int
+    var method: String
+    var password: String
+
+    private static let methods: Set<String> = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"]
+
+    var valid: Bool {
+        Catalog.Entry.publicIPv4(server) && !server.hasPrefix("192.0.0.") && (1...65535).contains(port)
+            && Self.methods.contains(method) && !password.isEmpty
+    }
 }
 
 /// An imported OpenVPN profile (ExpressVPN, CyberGhost…): the raw .ovpn plus its login.
@@ -529,7 +560,7 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
         try c.encode(apps, forKey: .apps); if !sites.isEmpty { try c.encode(sites, forKey: .sites) }
         try c.encode(favorites, forKey: .favorites)
         try c.encode(home, forKey: .home); try c.encode(prefs, forKey: .prefs)
-        try c.encode(servers, forKey: .servers); try c.encode(opts, forKey: .opts)
+        try c.encode(servers, forKey: .servers); try c.encode(Self.normalizedDisguise(opts), forKey: .opts)
         try c.encode(profiles, forKey: .profiles); try c.encodeIfPresent(profile, forKey: .profile)
         try c.encodeIfPresent(pendingSwitch, forKey: .pendingSwitch)
         if encoder.userInfo[Self.includeProfileSalt] as? Bool == true { try c.encodeIfPresent(profileSalt, forKey: .profileSalt) }
@@ -537,10 +568,28 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
 
     func opt(_ provider: String, _ key: String) -> String? {
         guard let option = Providers.get(provider)?.option(key) else { return nil }
+        if key == "disguise" { return disguiseMode(provider) == nil ? option.defaultValue : "on" }
         let value = opts[provider]?[key]
         if provider == "ivpn", key == "list", let value, Ivpn.validList(value) { return value }
         if provider == "ivpn", key == "port", let value, value == "auto" || (Int(value).map { (1...65535).contains($0) } ?? false) { return value }
         return value.flatMap { option.accepts($0) ? $0 : nil } ?? option.defaultValue
+    }
+
+    func disguiseMode(_ provider: String) -> DisguiseMode? {
+        Self.disguiseMode(provider, opts: opts[provider] ?? [:])
+    }
+
+    static func disguiseMode(_ provider: String, opts: [String: String]) -> DisguiseMode? {
+        guard let value = opts["disguise"], let mode = Providers.get(provider)?.disguiseMode else { return nil }
+        return value == "on" || value == mode.rawValue ? mode : nil
+    }
+
+    private static func normalizedDisguise(_ options: [String: [String: String]]) -> [String: [String: String]] {
+        var normalized = options
+        for (provider, opts) in options where opts["disguise"] != "on" && disguiseMode(provider, opts: opts) != nil {
+            normalized[provider]?["disguise"] = "on"
+        }
+        return normalized
     }
 
     func protects(_ route: Route) -> Bool {
@@ -689,7 +738,8 @@ nonisolated extension Setup {
         sites = Self.readable(try c.saved(.sites, [:]))
         profiles = try c.saved(.profiles, []); profile = try c.saved(.profile, nil); pendingSwitch = try c.saved(.pendingSwitch, nil)
         profileSalt = try c.saved(.profileSalt, nil)
-        favorites = try c.saved(.favorites, s.favorites); home = try c.saved(.home, s.home); prefs = try c.saved(.prefs, s.prefs); servers = try c.saved(.servers, s.servers); opts = try c.saved(.opts, [:])
+        favorites = try c.saved(.favorites, s.favorites); home = try c.saved(.home, s.home); prefs = try c.saved(.prefs, s.prefs); servers = try c.saved(.servers, s.servers)
+        opts = Self.normalizedDisguise(try c.saved(.opts, [:]))
         if !c.contains(.opts) {
             opts["nord"] = ["protect": prefs.threatProtection ? "on" : "off"]
             for i in routes.indices where !routes[i].imported {
@@ -794,6 +844,10 @@ nonisolated extension Prefs {
 
 nonisolated extension WgPeer {
     nonisolated init(from d: Decoder) throws {
+        try self.init(from: d, linked: false)
+    }
+
+    nonisolated init(from d: Decoder, linked: Bool) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         name = try c.decode(String.self, forKey: .name)
         privateKey = try c.decode(String.self, forKey: .privateKey)
@@ -803,6 +857,12 @@ nonisolated extension WgPeer {
         endpoint = try c.decode(String.self, forKey: .endpoint)
         allowedIps = try c.decode([String].self, forKey: .allowedIps)
         dns = try c.saved(.dns, []); mtu = try c.saved(.mtu, 1420); keepalive = try c.saved(.keepalive, nil)
+        // Provider disguise metadata belongs to picked links. Plain WireGuard configs use the default decoder.
+        if linked {
+            vmess = try c.saved(.vmess, nil)
+            disguise = try c.saved(.disguise, nil)
+            ss = try c.saved(.ss, nil)
+        }
         hopPort = try c.saved(.hopPort, nil); hopEntry = try c.saved(.hopEntry, nil)
     }
 }

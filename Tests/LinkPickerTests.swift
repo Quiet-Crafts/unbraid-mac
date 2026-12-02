@@ -23,6 +23,7 @@ private struct Fake: Provider {
     var disguise: Disguise? = nil
     /// The port the provider takes multi-hop tunnels on; nil = none.
     var hop: Int? = nil
+    var ss: SsHop? = nil
     var id = "fake"
     let name = "Fake"
     let fields: [Field] = []
@@ -38,9 +39,10 @@ private struct Fake: Provider {
         return marked(link(loc.pinned ?? best[0]))
     }
     private func marked(_ l: Link) -> Link {
-        guard disguise != nil || hop != nil, case .wg(let s, var p, let ports, let entries) = l else { return l }
+        guard disguise != nil || hop != nil || ss != nil, case .wg(let s, var p, let ports, let entries) = l else { return l }
         p.disguise = disguise
         p.hopPort = hop
+        p.ss = ss
         return .wg(s, p, ports: ports, entries: entries)
     }
     func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] {
@@ -498,6 +500,57 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(again.vmess, vmess)
     }
 
+    func testAppMovedToDisguisedIvpnStaysBlockedWhenLookupFails() async throws {
+        let plain = Route(id: "plain", loc: Location(provider: "mullvad", countryCode: "NL"))
+        let disguised = Route(id: "disguised", loc: Location(provider: "ivpn", countryCode: "NL"))
+        let app = "com.example.moved"
+        let pattern = Compiler.pattern(forPath: "/Applications/Moved.app")
+        let old = Setup(routes: [plain, disguised], defaultRoute: DIRECT, apps: [app: plain.id],
+                        opts: ["ivpn": ["disguise": "on"]])
+        var moved = old
+        moved.apps[app] = disguised.id
+        let accounts = ["mullvad": "acc", "ivpn": "acc"]
+        let key = Data(repeating: 1, count: 32).base64EncodedString()
+        let peer = WgPeer(name: a.name, privateKey: key, address: ["10.5.0.2/32"], publicKey: key,
+                          endpoint: "\(a.ip):51820", allowedIps: ["0.0.0.0/0"])
+        let keep: [String: Link] = [plain.id: .wg(a, peer)]
+        var running = Compiler.Input(setup: old, links: keep, apps: [app: [pattern]],
+                                     selfPattern: Compiler.pattern(forPath: "/Applications/unbraid.app"), tsSuffix: nil)
+
+        func rules(_ input: Compiler.Input) throws -> [[String: Any]] {
+            let json = try Compiler.compile(input)
+            let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+            let route = try XCTUnwrap(config["route"] as? [String: Any])
+            return try XCTUnwrap(route["rules"] as? [[String: Any]])
+        }
+        XCTAssertTrue(try rules(running).contains {
+            $0["outbound"] as? String == "r-plain" && ($0["process_path_regex"] as? [String])?.contains(pattern) == true
+        })
+
+        if LinkPicker.needsInterim(from: old, to: moved) {
+            let interim = try await LinkPicker.pick(moved, keep: keep, applied: old, appliedAccounts: accounts,
+                accounts: accounts, last: [:], offline: true) { _ in Fake(best: [self.a], failIfCalled: true, id: "ivpn") }
+            XCTAssertEqual(interim.blocked, [disguised.id: .waiting])
+            running.setup = moved
+            running.links = interim.links
+            running.blocked = Set(interim.blocked.keys)
+        }
+        let failed = try await LinkPicker.pick(moved, keep: keep, applied: old, appliedAccounts: accounts,
+            accounts: accounts, last: [:]) { _ in Fake(best: [self.a], online: false, id: "ivpn") }
+        // Connection rejects an all-blocked final pick, so the last installed rules stay in force.
+        XCTAssertTrue(LinkPicker.nothingRuns(failed.blocked, active: moved.activeRoutes.count))
+        let holdRule: [String: Any] = ["action": "reject", "no_drop": true, "process_path_regex": [pattern]]
+        XCTAssertTrue(try rules(running).contains { $0 as NSDictionary == holdRule as NSDictionary },
+                      "The moved app must still be blocked after IVPN lookup fails")
+
+        var oldDefault = old
+        oldDefault.apps = [:]
+        oldDefault.defaultRoute = plain.id
+        var movedDefault = oldDefault
+        movedDefault.defaultRoute = disguised.id
+        XCTAssertTrue(LinkPicker.needsInterim(from: oldDefault, to: movedDefault))
+    }
+
     /// A pinned IVPN route with Disguise on while the provider can't be reached: its saved disguised tunnel stands in, a plain
     /// one never does.
     func testPinnedDisguiseOutageUsesOnlyADisguisedCachedTunnel() async throws {
@@ -599,6 +652,158 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes), [entry.id, exit.id])
         saved.opts = [:]
         XCTAssertTrue(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes).isEmpty)
+    }
+
+    func testMullvadDisguiseRefusesPlainCachedLinks() async throws {
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "SE", pinned: a))
+        let off = setup(route)
+        let plain = link(a)
+        let cache = [LinkPicker.cacheKey(route, account: "acc"): plain]
+        for value in ["on", "shadowsocks"] {
+            let opts = ["disguise": value]
+            var on = off
+            on.opts["mullvad"] = opts
+            XCTAssertFalse(LinkPicker.disguised(on, route, plain), value)
+            XCTAssertFalse(LinkPicker.disguised(opts, route, plain), value)
+            XCTAssertTrue(LinkPicker.needsInterim(from: off, to: on), value)
+            XCTAssertThrowsError(try Compiler.shared(on, [route.id: plain]), value)
+            for offline in [false, true] {
+                let result = try await LinkPicker.pick(on, keep: [route.id: plain], applied: off,
+                    appliedAccounts: ["mullvad": "acc"], accounts: ["mullvad": "acc"], last: cache, offline: offline) { _ in
+                    Fake(best: [self.a], online: false, failIfCalled: offline, id: "mullvad")
+                }
+                XCTAssertNil(result.links[route.id], "\(value), offline: \(offline)")
+                XCTAssertNotNil(result.blocked[route.id])
+            }
+            let fresh = try await LinkPicker.pick(on, keep: [:], applied: nil, appliedAccounts: [:],
+                accounts: ["mullvad": "acc"], last: [:]) { _ in Fake(best: [self.a], id: "mullvad") }
+            XCTAssertEqual(fresh.blocked[route.id], .unreachable("a can't be reached through Shadowsocks right now. Pick another server, or turn Disguise off on the Fake page"))
+        }
+    }
+
+    func testRecoveryRefusesPlainMullvadAndItsViaExit() {
+        let entry = Route(id: "entry", loc: Location(provider: "mullvad", countryCode: "SE"))
+        let exit = Route(id: "exit", loc: Location(provider: "fake", countryCode: "DE"), via: entry.id)
+        let healthy = route("healthy")
+        let ran = setup(entry, exit, healthy)
+        var saved = ran
+        saved.defaultRoute = healthy.id
+        saved.apps = [:]
+        let links = [entry.id: link(a), exit.id: link(b), healthy.id: link(b)]
+        for value in ["on", "shadowsocks"] {
+            saved.opts["mullvad"] = ["disguise": value]
+            XCTAssertEqual(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes),
+                           [entry.id, exit.id], value)
+        }
+        saved.opts["mullvad"] = ["disguise": "v2ray"]
+        XCTAssertTrue(LinkPicker.plainRoutes(saved: saved, links: links, replaying: ran.activeRoutes).isEmpty)
+    }
+
+    func testPinnedMullvadDisguiseReusesOnlyAValidHopFromItsAccount() async throws {
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "SE", pinned: a))
+        let off = setup(route)
+        var on = off
+        on.opts["mullvad"] = ["disguise": "shadowsocks"]
+        guard case .wg(let server, var peer, _, _) = link(a) else { return XCTFail("no tunnel") }
+        let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+        peer.ss = hop
+        let cached = Link.wg(server, peer, ports: [53, 51820])
+        let key = LinkPicker.cacheKey(route, account: "A")
+        func pick(account: String, offline: Bool, cached: Link) async throws -> LinkPicker.Result {
+            try await LinkPicker.pick(on, keep: [:], applied: nil, appliedAccounts: [:], accounts: ["mullvad": account],
+                                      last: [key: cached], offline: offline) { _ in
+                Fake(best: [server], online: false, failIfCalled: offline, id: "mullvad")
+            }
+        }
+        for offline in [false, true] {
+            let matched = try await pick(account: "A", offline: offline, cached: cached)
+            guard case .wg(_, let restored, _, _)? = matched.links[route.id] else { return XCTFail("valid cached hop was refused") }
+            XCTAssertEqual(restored.ss, hop)
+            XCTAssertEqual(matched.remember[key], cached, "keep the inner port in the cache")
+            let wrongAccount = try await pick(account: "B", offline: offline, cached: cached)
+            XCTAssertNil(wrongAccount.links[route.id])
+            XCTAssertTrue(wrongAccount.remember.isEmpty)
+            var invalid = peer
+            invalid.ss?.port = 0
+            let badHop = try await pick(account: "A", offline: offline, cached: .wg(server, invalid))
+            XCTAssertNil(badHop.links[route.id])
+        }
+        let replay = [route.id: cached]
+        XCTAssertEqual(LinkPicker.plainRoutes(saved: on, links: replay, installedSetup: off), [route.id])
+        XCTAssertTrue(LinkPicker.plainRoutes(saved: on, links: replay, installedSetup: on).isEmpty)
+        XCTAssertThrowsError(try Compiler.shared(on, replay)) {
+            XCTAssertEqual($0.localizedDescription, "Shadowsocks Disguise is unavailable in this build")
+        }
+    }
+
+    func testShadowsocksOfferValidatesHopAndInnerPort() {
+        guard case .wg(let server, var peer, _, _) = link(a) else { return XCTFail("no tunnel") }
+        let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+        peer.ss = hop
+        for method in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            peer.ss?.method = method
+            XCTAssertTrue(Link.wg(server, peer).offers(.shadowsocks), method)
+        }
+        for address in ["149.022.83.102", "10.0.0.1", "192.0.0.8", "127.0.0.1", "198.18.0.1", "vpn.example", "2001:db8::1"] {
+            peer.ss?.server = address
+            XCTAssertFalse(Link.wg(server, peer).offers(.shadowsocks), address)
+        }
+        peer.ss = hop
+        for endpoint in ["1.2.3.4", "1.2.3.4:", "1.2.3.4:0", "1.2.3.4:65536", "1.2.3.4:+1"] {
+            var invalid = peer
+            invalid.endpoint = endpoint
+            XCTAssertFalse(Link.wg(server, invalid).offers(.shadowsocks), endpoint)
+        }
+        peer.ss?.password = ""
+        XCTAssertFalse(Link.wg(server, peer).offers(.shadowsocks))
+        peer.ss = hop
+        peer.ss?.method = "aes-256-cfb"
+        XCTAssertFalse(Link.wg(server, peer).offers(.shadowsocks))
+    }
+
+    func testPortedStripsShadowsocksFromOffImportedAndNativeHopLinks() {
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "SE"))
+        var on = setup(route)
+        on.opts["mullvad"] = ["disguise": "on"]
+        guard case .wg(let server, var peer, _, _) = link(a) else { return XCTFail("no tunnel") }
+        let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+        peer.ss = hop
+        func ported(_ s: Setup, _ peer: WgPeer) -> SsHop? {
+            guard case .wg(_, let applied, _, _)? = LinkPicker.ported(s, [route.id: .wg(server, peer)], step: [:])[route.id] else {
+                XCTFail("no tunnel")
+                return nil
+            }
+            return applied.ss
+        }
+        XCTAssertEqual(ported(on, peer), hop)
+        XCTAssertNil(ported(setup(route), peer))
+        var imported = on
+        imported.routes[0].wg = peer
+        XCTAssertNil(ported(imported, peer))
+        peer.hopEntry = "1.2.3.4"
+        XCTAssertNil(ported(on, peer))
+    }
+
+    func testDisguiseAliasesReadAndWriteAsOnOnlyForTheMatchingProvider() throws {
+        for (provider, alias, mismatch) in [("ivpn", "v2ray", "shadowsocks"), ("mullvad", "shadowsocks", "v2ray")] {
+            var setup = Setup()
+            setup.opts[provider] = ["disguise": alias, "port": "auto"]
+            if provider == "ivpn" { XCTAssertEqual(setup.opt(provider, "disguise"), "on") }
+            let bytes = try JSONEncoder().encode(setup)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let opts = try XCTUnwrap(json["opts"] as? [String: [String: String]])
+            XCTAssertEqual(opts[provider], ["disguise": "on", "port": "auto"])
+            let legacy = Data(#"{"opts":{"\#(provider)":{"disguise":"\#(alias)","port":"auto"}}}"#.utf8)
+            let decoded = try JSONDecoder().decode(Setup.self, from: legacy)
+            XCTAssertEqual(decoded.opts[provider], opts[provider])
+            let route = Route(id: "m", loc: Location(provider: provider))
+            for value in [nil, "off", mismatch, "unknown"] {
+                let raw = value.map { ["disguise": $0] } ?? [:]
+                setup.opts[provider] = raw
+                XCTAssertTrue(LinkPicker.disguised(raw, route, link(a)))
+                XCTAssertTrue(LinkPicker.disguised(setup, route, link(a)))
+            }
+        }
     }
 
     func testDisguisedRoutesShareTheCapableHostWhenTheAlternativeIsPlain() async throws {
@@ -1250,6 +1455,25 @@ final class ViaTests: XCTestCase {
         let entry = try await pick(t) { _ in Fake(best: [server], disguise: data, id: "ivpn") }
         XCTAssertNil(entry.links["x"])
         XCTAssertTrue(text(entry.blocked["x"]).contains("Disguise doesn't work with Via"))
+    }
+
+    func testMullvadDisguiseRefusesViaFromEitherSide() async throws {
+        let server = Server(name: "se1", host: "se1.example", ip: "1.2.3.4", publicKey: viaOtherKey, load: 0)
+        let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+        for routes in [
+            [own("e", "203.0.113.5:51820"), provider("x", "SE", provider: "mullvad", via: "e")],
+            [provider("e", "SE", provider: "mullvad"), own("x", "203.0.113.9:51820", via: "e")],
+        ] {
+            var s = setup(routes, apps: ["app": "x"])
+            s.opts["mullvad"] = ["disguise": "shadowsocks"]
+            for ss in [nil, hop] {
+                let result = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:],
+                    accounts: ["mullvad": "acc"], last: [:]) { _ in Fake(best: [server], ss: ss, id: "mullvad") }
+                XCTAssertNil(result.links["x"])
+                XCTAssertNotNil(result.blocked["x"])
+                if ss != nil { XCTAssertTrue(text(result.blocked["x"]).contains("Disguise doesn't work with Via")) }
+            }
+        }
     }
 
     // MARK: The provider's own multi-hop

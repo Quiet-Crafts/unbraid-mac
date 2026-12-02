@@ -100,8 +100,13 @@ nonisolated enum Compiler {
     /// With Disguise on, never a plain tunnel: the picker holds such a route back, and this is the last stop. Run for
     /// every route before tunnels are shared (the hop is part of a tunnel's key, `wgKey`).
     private static func requireDisguise(_ r: Route, _ link: Link, _ s: Setup) throws {
-        if case .wg(_, let peer, _, _) = link, !r.imported, s.opt(r.loc.provider, "disguise") == "on", peer.vmess == nil {
-            throw Fail("Disguise is on, but \(r.name) has no V2Ray hop")
+        guard !r.imported, let mode = s.disguiseMode(r.loc.provider), case .wg(_, let peer, _, _) = link else { return }
+        guard peer.hasInstalledDisguise(mode) else {
+            throw Fail("Disguise is on, but \(r.name) has no \(mode.name) hop")
+        }
+        // Until the compiler can emit the UDP detour, a selected Shadowsocks hop must not produce plain WireGuard.
+        if mode == .shadowsocks {
+            throw Fail("Shadowsocks Disguise is unavailable in this build")
         }
     }
 

@@ -228,6 +228,12 @@ nonisolated struct Quality: Equatable, Sendable {
     }
 }
 
+nonisolated enum DisguiseMode: String, Sendable {
+    case v2ray, shadowsocks
+
+    var name: String { self == .v2ray ? "V2Ray" : "Shadowsocks" }
+}
+
 /// A ready tunnel for one exit, produced at connect time.
 nonisolated enum Link: Codable, Hashable, Sendable {
     case wg(Server, WgPeer, ports: [Int] = [], entries: [String] = [])
@@ -247,7 +253,9 @@ nonisolated enum Link: Codable, Hashable, Sendable {
         let c = try outer.nestedContainer(keyedBy: Value.self, forKey: kind)
         let server = try c.decode(Server.self, forKey: ._0)
         switch kind {
-        case .wg: self = .wg(server, try c.decode(WgPeer.self, forKey: ._1), ports: try c.decodeIfPresent([Int].self, forKey: .ports) ?? [], entries: try c.decodeIfPresent([String].self, forKey: .entries) ?? [])
+        case .wg:
+            let peer = try WgPeer(from: c.superDecoder(forKey: ._1), linked: true)
+            self = .wg(server, peer, ports: try c.decodeIfPresent([Int].self, forKey: .ports) ?? [], entries: try c.decodeIfPresent([String].self, forKey: .entries) ?? [])
         case .ovpn: self = .ovpn(server, try c.decode(OvpnProfile.self, forKey: ._1))
         case .ss: self = .ss(server, try c.decode(SsProfile.self, forKey: ._1))
         case .socks5: self = .socks5(server, try c.decode(Socks5Profile.self, forKey: ._1))
@@ -277,6 +285,15 @@ nonisolated enum Link: Codable, Hashable, Sendable {
         }
     }
 
+    /// What this link can be picked with. IVPN can offer V2Ray even on a tunnel that last ran plain.
+    func offers(_ mode: DisguiseMode) -> Bool {
+        guard case .wg(_, let peer, _, _) = self else { return false }
+        switch mode {
+        case .v2ray: return peer.disguise != nil
+        case .shadowsocks: return peer.hasUsableSsHop
+        }
+    }
+
     var server: Server {
         switch self { case .wg(let s, _, _, _), .ovpn(let s, _), .ss(let s, _), .socks5(let s, _), .ts(let s): s }
     }
@@ -296,6 +313,7 @@ nonisolated protocol Provider: Sendable {
     var proto: String { get }
     /// The tunnel protocols the picker offers for a route, first the default (`key` nil). Empty: no choice.
     var protocols: [ProtocolChoice] { get }
+    var disguiseMode: DisguiseMode? { get }
     var protection: ProviderOption? { get }
     var defaults: [String: String] { get }
     func options(_ account: String) async throws -> [ProviderOption]
@@ -355,6 +373,7 @@ nonisolated extension Provider {
     var hasLoad: Bool { false }
     var proto: String { "WireGuard" }
     var protocols: [ProtocolChoice] { [] }
+    var disguiseMode: DisguiseMode? { nil }
     var protection: ProviderOption? {
         guard ["nord", "mullvad", "pia", "ivpn"].contains(id) else { return nil }
         return ProviderOption(key: "protect", label: id == "nord" ? "Threat Protection Lite" : id == "pia" ? "MACE" : "\(name) blocking", kind: .toggle, defaultValue: id == "nord" ? "on" : "off")

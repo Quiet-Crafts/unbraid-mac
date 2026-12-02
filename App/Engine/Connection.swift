@@ -2340,7 +2340,7 @@ final class Connection {
                 // setup saved now, never by a stand-in for one the keychain won't open yet.
                 if !store.setupStandIn {
                     let routes = input.setup.activeRoutes(tailnet: input.websiteDomain)
-                    input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links, replaying: routes))
+                    input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links, replaying: routes, installedSetup: input.setup))
                 }
                 let json = try await Self.compile(input).get()
                 guard g == generation else { return .off }
@@ -2860,7 +2860,7 @@ final class Connection {
                 let p = route.loc.provider
                 var canStep = false
                 if case .wg(_, _, let ports, _) = link {
-                    canStep = ports.count > 1 && Int(setup.opt(p, "port") ?? "") == nil && setup.opt(p, "disguise") != "on"  // disguised: one fixed port, nothing to step
+                    canStep = ports.count > 1 && Int(setup.opt(p, "port") ?? "") == nil && setup.disguiseMode(p) == nil  // disguised: one fixed port, nothing to step
                     // Automatic: WireGuard failed on every port it has on this network, so this route goes over OpenVPN TCP
                     // (the same server) until the network changes. Without the API key there is no TCP to go to.
                     if route.loc.proto == AutoProtocol.key, accounts[p].map(AirVpn.canOpenVpn) == true,

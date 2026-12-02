@@ -246,6 +246,77 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(again, ["mullvad|x|": cached["mullvad|x|"]!, "mullvad|w|": cached["mullvad|x|"]!])
     }
 
+    func testShadowsocksHopRoundTripsInLinksBin() async throws {
+        // The 1.4.2 WireGuard cache schema, from v1.4.2-261130160820.
+        struct Link142: Decodable {
+            struct WireGuard: Decodable {
+                struct Peer: Decodable {
+                    let name, privateKey, publicKey, endpoint: String
+                    let address, allowedIps: [String]
+                    let dns: [String]?
+                    let mtu: Int?
+                    let presharedKey, hopEntry: String?
+                    let keepalive, hopPort: Int?
+                }
+                let _0: Server
+                let _1: Peer
+                let ports: [Int]?
+                let entries: [String]?
+            }
+            let wg: WireGuard
+        }
+
+        let hop: [String: Any] = ["server": "5.6.7.8", "port": 8388, "method": "aes-256-gcm", "password": "test-password"]
+        let cacheKey = LinkPicker.cacheKey(Route(id: "m", loc: Location(provider: "mullvad", countryCode: "SE")), account: "A")
+        let ivpnKey = LinkPicker.cacheKey(Route(id: "i", loc: Location(provider: "ivpn", countryCode: "CH")), account: "B")
+        let oldRecord = Data(#"""
+        {"wg":{"_0":{"name":"ch1","host":"ch1","ip":"149.22.83.102","publicKey":"k","load":0,"city":"","country":"Switzerland"},
+               "_1":{"name":"ch1","privateKey":"p","publicKey":"k","endpoint":"149.22.83.102:2049",
+                     "address":["10.0.0.2/32"],"allowedIps":["0.0.0.0/0"],"dns":[],"mtu":1280,
+                     "disguise":{"vmess":{"server":"149.22.83.99","port":80,"uuid":"27de860d-5601-412d-8b71-baa048a94b98"},"wgPort":15351}},
+               "ports":[2049],"entries":[]}}
+        """#.utf8)
+        let plain = try XCTUnwrap(cached["mullvad|x|"])
+        let encoded = try JSONEncoder().encode(plain)
+        var record = try XCTUnwrap(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var wg = try XCTUnwrap(record["wg"] as? [String: Any])
+        var peer = try XCTUnwrap(wg["_1"] as? [String: Any])
+        peer["ss"] = hop
+        wg["_1"] = peer
+        record["wg"] = wg
+        let link = try JSONDecoder().decode(Link.self, from: JSONSerialization.data(withJSONObject: record))
+        let legacy = try JSONDecoder().decode(Link.self, from: oldRecord)
+
+        let s = store()
+        s.account("mullvad", "A")
+        s.account("ivpn", "B")
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let oldCache = [ivpnKey: try JSONSerialization.jsonObject(with: oldRecord)]
+        XCTAssertTrue(vault.write("links.bin", try JSONSerialization.data(withJSONObject: oldCache)))
+        s.rememberLinks([cacheKey: link], from: ["mullvad": "A"])
+        await settle()
+        let reopened = await store().lastLinks()
+        XCTAssertEqual(reopened, [cacheKey: link, ivpnKey: legacy])
+        guard case .wg(_, let restored, _, _)? = reopened[cacheKey],
+              case .wg(_, let ivpn, _, _)? = reopened[ivpnKey] else { return XCTFail("missing cache records") }
+        XCTAssertEqual(restored.ss, SsHop(server: "5.6.7.8", port: 8388, method: "aes-256-gcm", password: "test-password"))
+        XCTAssertNil(restored.disguise)
+        XCTAssertNil(ivpn.ss)
+        XCTAssertEqual(ivpn.disguise?.wgPort, 15351)
+        XCTAssertNil(ivpn.vmess, "offered V2Ray metadata is distinct from an installed hop")
+        let bytes = try XCTUnwrap(vault.read("links.bin"))
+        let records = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        let saved = try XCTUnwrap(records[cacheKey] as? [String: [String: Any]])
+        let savedPeer = try XCTUnwrap(saved["wg"]?["_1"] as? [String: Any])
+        XCTAssertEqual(savedPeer["ss"] as? NSDictionary, hop as NSDictionary)
+        let savedLegacy = try XCTUnwrap(records[ivpnKey] as? [String: [String: Any]])
+        let savedIvpnPeer = try XCTUnwrap(savedLegacy["wg"]?["_1"] as? [String: Any])
+        XCTAssertNil(savedIvpnPeer["ss"])
+        let olderReader = try JSONDecoder().decode([String: Link142].self, from: bytes)
+        XCTAssertEqual(olderReader[cacheKey]?.wg._1.endpoint, restored.endpoint)
+        XCTAssertEqual(olderReader[ivpnKey]?.wg._1.endpoint, ivpn.endpoint)
+    }
+
     func testLinkMergeDropsNonObjectsForTheOlderDictionaryDecoder() async throws {
         let link = try XCTUnwrap(cached["mullvad|x|"])
         let record = try JSONSerialization.jsonObject(with: JSONEncoder().encode(link))

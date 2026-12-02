@@ -206,6 +206,7 @@ nonisolated struct Mullvad: Provider {
     private static let port = 51820
 
     let id = "mullvad"
+    let disguiseMode: DisguiseMode? = .shadowsocks
     let name = "Mullvad"
     let fields = [Field(key: "account", label: "Account number", hint: "16 digits")]
     let help = "Your 16-digit account number: shown when you created the account, and at mullvad.net/account after logging in. Each account has 5 device slots; unbraid uses one."

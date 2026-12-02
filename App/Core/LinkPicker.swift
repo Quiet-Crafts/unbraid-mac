@@ -68,9 +68,13 @@ nonisolated enum LinkPicker {
     static func needsInterim(from old: Setup?, to new: Setup, revoking: Bool = false, suffixes: (old: String?, new: String?)? = nil) -> Bool {
         guard let old else { return false }
         if revoking { return true }
-        let routes = Set(new.activeRoutes.map(\.id))
+        let active = new.activeRoutes
+        let routes = Set(active.map(\.id))
+        let disguisedRoutes = Set(active.lazy.filter { !$0.imported && new.disguiseMode($0.loc.provider) != nil }.map(\.id))
         func changes(_ before: String, _ after: String) -> Bool {
             (before == DIRECT && routes.contains(after)) || (before != BLOCK && after == BLOCK)
+                // Hold a move from another tunnel while the required disguised link is looked up.
+                || (before != after && disguisedRoutes.contains(after) && old.route(before) != nil)
         }
         // Any change to the websites counts: a website's rule sits before its app's, so one given a route, moved or
         // blocked may be leaving Direct whatever its app does. So does a change to what the engine does with them that
@@ -102,10 +106,9 @@ nonisolated enum LinkPicker {
             // pick holds it) rather than run on until Mullvad's list has been read for an owned one.
             || old.opt("mullvad", "owned") != "on" && new.opt("mullvad", "owned") == "on"
                 && new.activeRoutes.contains { !$0.imported && $0.loc.provider == "mullvad" && $0.loc.pinned == nil }
-            // IVPN's Disguise turned on: a running plain tunnel stops at once (the interim pick puts the disguised one in
+            // Disguise turned on: a running plain tunnel stops at once (the interim pick puts the disguised one in
             // its place, or holds the route when its server has none) rather than run on plain until the list is read.
-            || old.opt("ivpn", "disguise") != "on" && new.opt("ivpn", "disguise") == "on"
-                && new.activeRoutes.contains { !$0.imported && $0.loc.provider == "ivpn" }
+            || new.activeRoutes.contains { !$0.imported && old.disguiseMode($0.loc.provider) == nil && new.disguiseMode($0.loc.provider) != nil }
     }
 
     /// The change takes away something the rules running for [old] still allow: an app or the default leaving Direct
@@ -225,6 +228,12 @@ nonisolated enum LinkPicker {
         var out: [String: Link] = [:]
         var blocked: [String: Blocked] = [:]
         var unusableKeys: [String: Blocked] = [:]
+        func requireOfferedDisguise(_ link: Link, for route: Route) throws {
+            let provider = route.loc.provider
+            if let mode = setup.disguiseMode(provider), case .wg = link, !link.offers(mode) {
+                throw NoDisguise(provider: providers(provider)?.name ?? provider, server: link.server.name, mode: mode)
+            }
+        }
         for r in setup.activeRoutes {
             if keyLeftOut(r, in: setup) { blocked[r.id] = .keyLeftOut; continue }
             // A Via that can't be used stops the route before any provider is asked anything (PIA's set-up would reach the exit).
@@ -259,8 +268,7 @@ nonisolated enum LinkPicker {
                     link = cached
                 } else {
                     link = try await fresh(r, accounts, last, used, avoid, setup.opts[r.loc.provider] ?? [:], providers)
-                    // Never a plain tunnel under Disguise: a server without V2Ray data keeps the route off, and says why.
-                    if !disguised(setup, r, link) { throw NoDisguise(provider: providers(r.loc.provider)?.name ?? r.loc.provider, server: link.server.name) }
+                    try requireOfferedDisguise(link, for: r)
                 }
             } catch is CancellationError { throw CancellationError() }
             catch {
@@ -272,7 +280,7 @@ nonisolated enum LinkPicker {
                 } else if let gone = error as? Catalog.Gone {
                     blocked[r.id] = .noLongerOffered(gone.server)
                 } else if let e = error as? NoDisguise {
-                    blocked[r.id] = .unreachable(e.errorDescription ?? "can't be reached through V2Ray")
+                    blocked[r.id] = .unreachable(e.localizedDescription)
                 } else if error is KeyNotReady || error is Unsupported {
                     blocked[r.id] = .unreachable(error.localizedDescription)
                 } else if let error = error as? Catalog.UnusableKey {
@@ -300,12 +308,15 @@ nonisolated enum LinkPicker {
                 out[r.id] = nil
                 do {
                     let link = try await fresh(r, accounts, last, used, avoid, opts, providers)
+                    try requireOfferedDisguise(link, for: r)
                     used.insert("mullvad|\(serverId(link.server))")
                     out[r.id] = link
                 } catch is CancellationError { throw CancellationError() }
                 catch let refusal as AuthError {
                     blocked[r.id] = .refused(provider.name, refusal.localizedDescription)
                     break // The provider refusal below also blocks its other routes.
+                } catch let e as NoDisguise {
+                    blocked[r.id] = .unreachable(e.localizedDescription)
                 } catch {
                     try Task.checkCancellation()
                     blocked[r.id] = .unreachable("No Mullvad-owned server for \(r.loc.label) right now. Try again later.")
@@ -357,6 +368,7 @@ nonisolated enum LinkPicker {
                 blocked[r.id] = .unreachable("\(r.name): can't reach its entry's servers right now")
             }
         }
+        let selected = out
         out = ported(setup, out, step: portStep)
         for id in Compiler.clashes(setup, out) { out.removeValue(forKey: id); blocked[id] = .clash }
         // Via, once every entry is settled: a route whose entry can't be used or isn't connected is blocked, never sent
@@ -366,7 +378,9 @@ nonisolated enum LinkPicker {
         }
         let remember = Dictionary(setup.activeRoutes.filter { !$0.imported }.compactMap { r -> (String, Link)? in
             guard let link = out[r.id] else { return nil }
-            return (cacheKey(r, account: accounts[r.loc.provider]), bases[r.id] ?? link)
+            // A Shadowsocks hop uses the relay's inner WireGuard port from the original pick.
+            let ssBase = setup.disguiseMode(r.loc.provider) == .shadowsocks ? selected[r.id] : nil
+            return (cacheKey(r, account: accounts[r.loc.provider]), bases[r.id] ?? ssBase ?? link)
         }) { $1 }
         // A provider can return success after its request was cancelled. Its answer no longer belongs to this pick.
         try Task.checkCancellation()
@@ -383,7 +397,7 @@ nonisolated enum LinkPicker {
         }
         guard let entry = r.via.flatMap(setup.route) else { return nil }
         // Not tried together yet: blocked rather than sent without the disguise or the Via.
-        if let x = [r, entry].first(where: { !$0.imported && setup.opt($0.loc.provider, "disguise") == "on" }) {
+        if let x = [r, entry].first(where: { !$0.imported && setup.disguiseMode($0.loc.provider) != nil }) {
             return "\(r.name): Disguise doesn't work with Via yet. Turn Disguise off on the \(providers(x.loc.provider)?.name ?? x.loc.provider) page, or remove the Via"
         }
         if !r.viaNative {
@@ -450,34 +464,33 @@ nonisolated enum LinkPicker {
     struct NoDisguise: LocalizedError {
         let provider: String
         let server: String
-        var errorDescription: String? { "\(server) can't be reached through V2Ray right now. Pick another server, or turn Disguise off on the \(provider) page" }
+        let mode: DisguiseMode
+        var errorDescription: String? { "\(server) can't be reached through \(mode.name) right now. Pick another server, or turn Disguise off on the \(provider) page" }
     }
 
-    /// With Disguise on for its provider, a WireGuard tunnel must come with its V2Ray data: never a plain one instead.
+    /// With Disguise on for its provider, a WireGuard link must offer the requested hop.
     static func disguised(_ setup: Setup, _ r: Route, _ l: Link) -> Bool {
-        guard !r.imported, setup.opt(r.loc.provider, "disguise") == "on", case .wg(_, let peer, _, _) = l else { return true }
-        return peer.disguise != nil
+        disguised(setup.opts[r.loc.provider] ?? [:], r, l)
     }
 
     /// Check the provider and Via entry of each replayed route against the currently saved Disguise preference.
-    /// A plain entry also disqualifies its exits. When the route definitions are still current, the linked routes
-    /// can be read from [saved], even if its default has changed. A tunnel is made disguised only by the setup it is compiled with
-    /// (`ported`), so one that ran while Disguise was off is plain however much V2Ray data its server has, and says so
-    /// itself: its peer has no V2Ray hop. A route without a WireGuard tunnel, an imported one, or one whose provider page
-    /// has Disguise off complies.
-    static func plainRoutes(saved: Setup, links: [String: Link], replaying routes: [Route]? = nil) -> Set<String> {
+    /// A plain entry also disqualifies its exits. IVPN's offered V2Ray data does not prove that the hop ran.
+    /// A Shadowsocks link serves as both the offer and the compiled hop, so check the replayed setup when available.
+    static func plainRoutes(saved: Setup, links: [String: Link], replaying routes: [Route]? = nil, installedSetup: Setup? = nil) -> Set<String> {
         let active = routes ?? saved.routes.filter { links[$0.id] != nil }
         let plain = Set(active.filter { r in
-            guard !r.imported, saved.opt(r.loc.provider, "disguise") == "on", case .wg(_, let peer, _, _)? = links[r.id] else { return false }
-            return peer.vmess == nil
+            let provider = r.loc.provider
+            guard !r.imported, let mode = saved.disguiseMode(provider), case .wg(_, let peer, _, _)? = links[r.id] else { return false }
+            return !peer.hasInstalledDisguise(mode)
+                || (mode == .shadowsocks && installedSetup.map { $0.disguiseMode(provider) != mode } == true)
         }.map(\.id))
         return plain.union(active.filter { $0.via.map(plain.contains) == true }.map(\.id))
     }
 
-    /// The same from a provider's raw options (the cached tunnel that stands in for a failed lookup): only IVPN has Disguise.
+    /// The same from a provider's raw options, for the cache that stands in after a failed lookup.
     static func disguised(_ opts: [String: String], _ r: Route, _ l: Link) -> Bool {
-        guard !r.imported, r.loc.provider == "ivpn", opts["disguise"] == "on", case .wg(_, let peer, _, _) = l else { return true }
-        return peer.disguise != nil
+        guard !r.imported, let mode = Setup.disguiseMode(r.loc.provider, opts: opts), case .wg = l else { return true }
+        return l.offers(mode)
     }
 
     /// Applies the selected provider ports to the links. `step` is the number of ports that have failed, per tunnel (provider and
@@ -496,16 +509,18 @@ nonisolated enum LinkPicker {
             if peer.hopEntry != nil, let route = setup.route(id), !route.imported {
                 peer.mtu = Int(setup.opt(route.loc.provider, "mtu") ?? "") ?? 1280
                 peer.junk = setup.opt(route.loc.provider, "junk") == "on" ? ProviderOption.junkCount : 0
-                (peer.vmess, peer.disguise) = (nil, nil)
+                (peer.vmess, peer.disguise, peer.ss) = (nil, nil, nil)
                 return .wg(server, peer, ports: ports, entries: entries)
             }
             guard let route = setup.route(id), !route.imported else {
                 peer.mtu = min(peer.mtu, 1280)
                 peer.junk = 0
-                (peer.vmess, peer.disguise) = (nil, nil)
+                (peer.vmess, peer.disguise, peer.ss) = (nil, nil, nil)
                 return .wg(server, peer, ports: ports, entries: entries)
             }
             let provider = route.loc.provider
+            let mode = setup.disguiseMode(provider)
+            if mode != .shadowsocks || !link.offers(.shadowsocks) { peer.ss = nil }
             if let colon = peer.endpoint.lastIndex(of: ":") {
                 var host = String(peer.endpoint[..<colon])
                 // A tunnel that was disguised dials its V2Ray server's WireGuard port: not one to go back to.
@@ -533,7 +548,7 @@ nonisolated enum LinkPicker {
             // Disguised: the tunnel goes inside V2Ray to the server's own WireGuard port behind it. The port setting
             // doesn't apply, and the small packet size does. A server without the data stays plain here and is held
             // back by `disguised` before this (and refused by the compiler if it ever got this far).
-            if provider == "ivpn", setup.opt(provider, "disguise") == "on", let d = peer.disguise,
+            if mode == .v2ray, let d = peer.disguise,
                let colon = peer.endpoint.lastIndex(of: ":") {
                 peer.endpoint = "\(peer.endpoint[..<colon]):\(d.wgPort)"
                 peer.vmess = d.vmess

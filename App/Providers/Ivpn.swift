@@ -139,6 +139,7 @@ nonisolated struct Ivpn: Provider {
     private static let dns = "172.16.0.1"
 
     let id = "ivpn"
+    let disguiseMode: DisguiseMode? = .v2ray
     /// Every host in IVPN's list carries its load, and the app picks the lowest.
     let hasLoad = true
     let name = "IVPN"
@@ -342,7 +343,7 @@ nonisolated struct Ivpn: Provider {
     /// With Disguise on, a pinned server's V2Ray data comes only from a list read now: when it can't be read, this is an
     /// outage (the picker's saved tunnel stands in if it is disguised), never a plain tunnel from the saved values.
     @concurrent func connect(_ loc: Location, _ account: String, opts: [String: String]) async throws -> Link {
-        let disguised = opts["disguise"] == "on"
+        let disguised = Setup.disguiseMode(id, opts: opts) == .v2ray
         if loc.pinned != nil, disguised {
             guard let list = try await Catalog.unlessOutage({ try await catalogue() }), !list.wireguard.isEmpty else { throw Fail("IVPN's server list can't be read right now") }
             return try Self.link(list, loc, try Self.account(account))
