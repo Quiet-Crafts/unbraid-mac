@@ -29,7 +29,14 @@
 #                                     where screencapture is black; the glass sidebar comes out blank), sheets beside
 #                                     them as <name>-sheet.png
 #   FAKE=1 HOLD=1 tools/perf.sh       stays open with that same made-up setup
+#   FAKE=1 HOLD=1 UNBRAID_PERF_MULLVAD=expanded tools/perf.sh debug
+#                                     open Mullvad's advanced settings for an accessibility inspection; use collapsed
+#                                     instead to inspect its changed-settings summary
 #   HOLD=1 tools/perf.sh              no timing: stays open with the fake data, to try things by hand
+#   FAKE=1 HOLD=1 UNBRAID_PERF_SPEEDALL=failed tools/perf.sh debug
+#                                     show the combined speed test (running, failed or done) with made-up readings
+#   ONLY=speed-all CACHE=1 SHOTS=<folder> tools/perf.sh debug
+#                                     pictures of those three combined speed-test states, without a network test
 #   HOLD=1 UNBRAID_PERF_SELECT=4 tools/perf.sh   the same, with the first four rows already selected
 #                                     (UNBRAID_PERF_DARK=1 too for dark mode)
 #   CHECKS=<folder> tools/perf.sh     no timing: drives the apps list with real clicks and checks the outcome, then
@@ -69,6 +76,7 @@ VARS=(UNBRAID_PERF=1 "CFFIXED_USER_HOME=$PERF_HOME")
 [ -z "${CACHE:-}" ] || VARS+=(UNBRAID_PERF_CACHE=1)
 [ -z "${HOLD:-}" ] || VARS+=(UNBRAID_PERF_HOLD=1)
 [ -z "${FAKE:-}" ] || VARS+=(UNBRAID_PERF_FAKE=1)
+[ -z "${UNBRAID_PERF_SPEEDALL:-}" ] || VARS+=(UNBRAID_PERF_FAKE=1)
 [ -z "${STRESS:-}" ] || VARS+=(UNBRAID_PERF_STRESS=1)
 [ -z "${CHECKS:-}" ] || VARS+=(UNBRAID_PERF_CHECKS=1 "UNBRAID_PERF_CHECK_SHOTS=$CHECKS")
 env "${VARS[@]}" \

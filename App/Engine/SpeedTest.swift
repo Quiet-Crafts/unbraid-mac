@@ -11,7 +11,7 @@ import Network
 final class SpeedTest {
     static let shared = SpeedTest()
 
-    enum Phase: Sendable { case preparing, deciding, download, upload, done, failed }
+    typealias Phase = Ndt7.Phase
 
     /// Exit id of a Tailscale exit node tested without a route: "ts:" and its tailnet IP.
     nonisolated static let node = StatsMath.tsNode
@@ -402,6 +402,30 @@ final class SpeedTest {
     }
 
     #if DEBUG
+    /// Fixed combined readings for pictures in the isolated perf copy. No test or network work is started.
+    func perfShowAll(_ state: String) {
+        guard PerfHost.active, task == nil, testingToken == nil else { return }
+        var netherlands = Leg(exit: "nl"), italy = Leg(exit: "it")
+        var result = All(legs: [])
+        switch state {
+        case "running":
+            netherlands.now = 180_000_000; italy.now = 90_000_000
+            result.phase = .download; result.elapsedMs = 6_000
+        case "failed":
+            netherlands.down = 180_000_000
+            italy.error = "M-Lab couldn't be reached from this exit"
+            result.phase = .failed; result.elapsedMs = 6_000
+            result.error = "The test couldn't finish. Check the connection and try again."
+        case "done":
+            netherlands.down = 180_000_000; netherlands.up = 50_000_000; netherlands.share = 0.6
+            italy.down = 120_000_000; italy.up = 30_000_000; italy.share = 0.4
+            result.phase = .done; result.down = 300_000_000; result.up = 80_000_000
+        default: return
+        }
+        result.legs = [netherlands, italy]
+        run = nil; all = result
+    }
+
     /// The smoothness matrix: a test's readings at the engine's rate, ten seconds each way, with no network.
     func perfSimulate(exit: String) async {
         attempt += 1

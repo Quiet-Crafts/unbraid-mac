@@ -6,7 +6,13 @@ struct SpeedTestView: View {
     private let model = AppModel.shared
     private let test = SpeedTest.shared
     /// The exit picked; the running or finished test's exit wins while there is one.
-    @State private var chosen: String?
+    @State private var chosen: String? = {
+        #if DEBUG
+        let env = ProcessInfo.processInfo.environment
+        if PerfHost.active && (env["UNBRAID_PERF_SPEEDALL"] != nil || (env["UNBRAID_PERF_SHOTS"] != nil && env["UNBRAID_PERF_ONLY"] == "speed-all")) { return "all" }
+        #endif
+        return nil
+    }()
     @State private var selected: Set<String> = []
     @State private var nearest: Set<String> = []
     @State private var pastTests: [TestResult] = []
@@ -79,7 +85,12 @@ struct SpeedTestView: View {
         }
         .focusedSceneValue(\.sceneActions, SceneActions(showHistory: { history = true }))
         // An exit's page asked for its exit: that one, or a word that it isn't running, never another in its place.
-        .onAppear { takeRequest() }
+        .onAppear {
+            takeRequest()
+            #if DEBUG
+            if PerfHost.active, chosen == "all" { selected = Set(["nl", "it"]).intersection(Set(Connection.shared.tags.keys)) }
+            #endif
+        }
         .onChange(of: model.speedTestRequest) { _, _ in takeRequest() }
         .onChange(of: options.map(\.id)) { _, _ in if let r = notRunning { take(r) } }
         // Keep a failure notice when its exit goes away, but clear an old measurement.
@@ -346,10 +357,10 @@ struct SpeedTestView: View {
             }
             if let all = test.all {
                 Card {
-                    Text(all.phase == .done ? "Combined download" : "Testing exits together").overline()
+                    Text(Ndt7.combinedHeading(all.phase)).overline()
                     let live = all.legs.reduce(Int64(0)) { $0 + $1.now }
-                    let reading = all.phase == .download || all.phase == .upload ? live : all.down ?? 0
-                    let progress = all.phase == .done ? 1.0 : min(1, max(0, Double(all.elapsedMs - (all.phase == .upload ? 10_000 : 0)) / 10_000))
+                    let reading = all.phase == .failed ? 0 : all.phase == .download || all.phase == .upload ? live : all.down ?? 0
+                    let progress = all.phase == .done ? 1.0 : all.phase == .failed ? 0 : min(1, max(0, Double(all.elapsedMs - (all.phase == .upload ? 10_000 : 0)) / 10_000))
                     ZStack {
                         Circle().trim(from: 0, to: 0.75).stroke(Ink.separator.opacity(0.7), style: StrokeStyle(lineWidth: 10, lineCap: .round))
                         // Readings come four times a second: the arc glides from one to the next.
@@ -366,6 +377,7 @@ struct SpeedTestView: View {
                             Text(name); Spacer()
                             if let error = leg.error { Text(error).foregroundStyle(Ink.failedText) }
                             else if let down = leg.down, let share = leg.share { Text("\(Int(share * 100))% · \(Units.speed(Double(down)).0) \(Units.speed(Double(down)).1)") }
+                            else if all.phase == .failed, let down = leg.down { Text("\(Units.speed(Double(down)).0) \(Units.speed(Double(down)).1)") }
                             else { Text("–") }
                         }
                     }

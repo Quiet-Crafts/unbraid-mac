@@ -141,8 +141,24 @@ private final class Meter: NSObject {
         // EMPTY=1: the pictures without any traffic, to show the pages as they are on a first day.
         let emptyShots = getenv("UNBRAID_PERF_SHOTS") != nil && getenv("UNBRAID_PERF_EMPTY") != nil
         if PerfFake.apps != nil { if !emptyShots { seedShotTraffic() } } else { await seedTraffic() }
+        if getenv("UNBRAID_PERF_SPEEDALL") != nil || (getenv("UNBRAID_PERF_SHOTS") != nil && ProcessInfo.processInfo.environment["UNBRAID_PERF_ONLY"] == "speed-all") {
+            Store.shared.update { $0.prefs.testAllRoutes = true }
+        }
         Connection.shared.perfConnected()
+        if getenv("UNBRAID_PERF_MULLVAD") != nil {
+            model.setOpt("mullvad", "port", "53")
+            model.setOpt("mullvad", "junk", "on")
+            Presentation.shared.settingsTab = 0
+            AppDelegate.openSettings?()
+            await meter.frames(180)
+            report("[Perf] Mullvad settings pid \(getpid())")
+        }
         if let dir = ProcessInfo.processInfo.environment["UNBRAID_PERF_SHOTS"] { await shots(dir); exit(shotsMissing == 0 ? 0 : 4) }
+        if let state = ProcessInfo.processInfo.environment["UNBRAID_PERF_SPEEDALL"] {
+            go("speed"); await meter.frames(90)
+            SpeedTest.shared.perfShowAll(state); await meter.frames(30)
+            report("[Perf] speed all \(state) pid \(getpid())")
+        }
         // Stay open with the fake data, to try things by hand in this copy.
         if getenv("UNBRAID_PERF_HOLD") != nil {
             NSApp.activate()
@@ -286,6 +302,18 @@ private final class Meter: NSObject {
     /// real windows as macOS draws them. Everything is done by posting to this copy's own state, never by driving a
     /// window from outside. With no traffic (EMPTY) the pages and the panel are shot as they are on a first day.
     private func shots(_ dir: String) async {
+        if ProcessInfo.processInfo.environment["UNBRAID_PERF_ONLY"] == "speed-all" {
+            NSApp.appearance = NSAppearance(named: .aqua)
+            window.setFrame(NSRect(x: 80, y: 80, width: 1100, height: 760), display: true)
+            NSApp.activate(); window.makeKeyAndOrderFront(nil)
+            go("speed"); await meter.frames(90)
+            for state in ["running", "failed", "done"] {
+                SpeedTest.shared.perfShowAll(state); await meter.frames(45)
+                await shoot(window, "\(dir)/speed-all-\(state).png")
+            }
+            report("[Perf] shots in \(dir)")
+            return
+        }
         let empty = getenv("UNBRAID_PERF_EMPTY") != nil
         let prefix = empty ? "empty-" : ""
         let normal = NSRect(x: 80, y: 80, width: 1100, height: 760)

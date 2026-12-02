@@ -90,6 +90,12 @@ struct SettingsView: View {
         .onReceive(NotificationCenter.default.publisher(for: DebugHooks.settingsNote)) {
             if let value = $0.object as? Int, let target = Pane(rawValue: value) { pane = target }
         }
+        .task {
+            guard PerfHost.active, getenv("UNBRAID_PERF_MULLVAD") != nil else { return }
+            pane = .providers
+            try? await Task.sleep(for: .milliseconds(200))
+            providerPath = ["mullvad"]
+        }
         #endif
     }
     private func row(_ pane: Pane) -> some View {
@@ -631,7 +637,11 @@ private struct ProviderDetail: View {
     @State private var typedText = ""
     @State private var runningLinks: [String: Link] = [:]
     @State private var runningSetup: Setup?
+    #if DEBUG
+    @State private var advanced = PerfHost.active && ProcessInfo.processInfo.environment["UNBRAID_PERF_MULLVAD"] == "expanded"
+    #else
     @State private var advanced = false
+    #endif
     @State private var options: [ProviderOption] = []
 
     var body: some View {
@@ -727,9 +737,8 @@ private struct ProviderDetail: View {
                     } label: {
                         let changed = (provider.commonOptions + options).filter { $0.advanced && $0.key != "limit" && (s.opt(id, $0.key) ?? $0.defaultValue) != $0.defaultValue }
                         SettingsRow(title: "Advanced settings", caption: changed.isEmpty ? nil : changed.map { "\($0.label): \(optionValue($0, s))" }.joined(separator: " · "), symbol: "gearshape") { EmptyView() }
+                            .accessibilityElement(children: .combine)
                     }
-                    .accessibilityLabel("Advanced settings")
-                    .accessibilityValue(advanced ? "Expanded" : advancedSummary(s))
                 } header: { Text("Advanced settings") }
                 Section {
                     Button(role: .destructive) { confirming = true } label: {
@@ -818,7 +827,7 @@ private struct ProviderDetail: View {
                     ForEach(choices, id: \.value) { Text($0.label).tag($0.value) }
                     if let typed { Text("UDP \(typed)").tag(typed) }
                     if !option.custom.isEmpty { Text("Another Port…").tag(Self.another) }
-                }.labelsHidden().accessibilityLabel(option.label).help(option.help)
+                }.labelsHidden().help(option.help)
             }
         case .number:
             SettingsRow(title: option.label, symbol: "slider.horizontal.3") { EmptyView() } below: {
@@ -831,13 +840,6 @@ private struct ProviderDetail: View {
                 Toggle("", isOn: Binding(get: { s.opt(provider.id, option.key) == "on" }, set: { model.setOpt(provider.id, option.key, $0 ? "on" : "off", offered: option) })).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel(option.label)
             }
         }
-    }
-
-    private func advancedSummary(_ setup: Setup) -> String {
-        let values = (provider.commonOptions + options).filter {
-            $0.advanced && $0.key != "limit" && (setup.opt(provider.id, $0.key) ?? $0.defaultValue) != $0.defaultValue
-        }.map { "\($0.label): \(optionValue($0, setup))" }.joined(separator: ", ")
-        return values.isEmpty ? "Collapsed" : "Collapsed, \(values)"
     }
 
     private func optionValue(_ option: ProviderOption, _ setup: Setup) -> String {

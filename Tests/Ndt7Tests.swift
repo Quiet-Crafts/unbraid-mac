@@ -1,6 +1,14 @@
 import XCTest
 
 final class Ndt7Tests: XCTestCase {
+    func testCombinedHeadingForEachPhase() {
+        for phase: Ndt7.Phase in [.preparing, .deciding, .download, .upload] {
+            XCTAssertEqual(Ndt7.combinedHeading(phase), "Testing exits together")
+        }
+        XCTAssertEqual(Ndt7.combinedHeading(.failed), "Combined test stopped")
+        XCTAssertEqual(Ndt7.combinedHeading(.done), "Combined download")
+    }
+
     func testCombinedFailureShowsWithoutASingleRun() {
         let error = "The connection changed during the test. Try again."
         XCTAssertEqual(Ndt7.failureNotice(failed: false, error: nil, missingCountry: nil, allError: error), error)

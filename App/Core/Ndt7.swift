@@ -13,6 +13,16 @@ nonisolated enum Ndt7 {
         var others: [Server] = []
     }
 
+    enum Phase: Sendable { case preparing, deciding, download, upload, done, failed }
+
+    static func combinedHeading(_ phase: Phase) -> String {
+        switch phase {
+        case .preparing, .deciding, .download, .upload: "Testing exits together"
+        case .done: "Combined download"
+        case .failed: "Combined test stopped"
+        }
+    }
+
     struct Limited: Error {}
     struct Refused: Error {}
 
