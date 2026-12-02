@@ -742,6 +742,87 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertEqual(try Compiler.shared(on, replay)[route.id], "r-\(route.id)")
     }
 
+    // MARK: Mullvad Shadowsocks: a fresh refusal is not an outage
+
+    /// Mullvad's list as the real provider reads it: `a-with` has a dedicated ingress, `b-without` has none (and the list
+    /// advertises no port range, so its own address takes no Shadowsocks).
+    private func ssMullvad(readable: Bool = true) -> (provider: Mullvad, with: Server, without: Server) {
+        let key = "ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8="
+        let list = try! Mullvad.parse(Data(#"""
+        {"locations":{"nl-ams":{"country":"Netherlands","city":"Amsterdam"}},"wireguard":{"relays":[
+          {"hostname":"nl-ams-wg-001","location":"nl-ams","ipv4_addr_in":"45.142.26.2","public_key":"\#(key)","weight":1,"shadowsocks_extra_addr_in":["45.142.26.12"]},
+          {"hostname":"nl-ams-wg-002","location":"nl-ams","ipv4_addr_in":"45.142.26.3","public_key":"\#(key)","weight":100}]}}
+        """#.utf8))
+        var provider = Mullvad()
+        provider.catalogue = { if readable { return list } else { throw URLError(.notConnectedToInternet) } }
+        func server(_ r: Mullvad.Relay) -> Server { Server(name: r.hostname, host: r.hostname, ip: r.ip, publicKey: r.publicKey, load: 0) }
+        return (provider, server(list.usable[0]), server(list.usable[1]))
+    }
+
+    private func ssRun(_ provider: Mullvad, _ route: Route, cached: Link?) async throws -> LinkPicker.Result {
+        var on = setup(route)
+        on.opts["mullvad"] = ["disguise": "shadowsocks"]
+        let acct = Mullvad.Account(account: "1234567890123456", privateKey: "cHJpdmF0ZS1wcml2YXRlLXByaXZhdGUtcHJpdmF0ZTE=", ipv4Address: "10.66.12.34/32", deviceId: "dev-1")
+        let blob = JSON.encode(acct)
+        let last = cached.map { [LinkPicker.cacheKey(route, account: blob): $0] } ?? [:]
+        defer { Mullvad.owned.reset() }
+        return try await LinkPicker.pick(on, keep: [:], applied: nil, appliedAccounts: [:], accounts: ["mullvad": blob], last: last) { _ in provider }
+    }
+
+    private func ssCached(_ server: Server, hop: SsHop?) -> Link {
+        let peer = WgPeer(name: server.name, privateKey: "k", address: ["10.66.12.34/32"], publicKey: server.publicKey,
+                          endpoint: "\(server.ip):51820", allowedIps: ["0.0.0.0/0"], dns: ["10.64.0.1"], ss: hop)
+        return .wg(server, peer, ports: [51820, 53, 123, 4500])
+    }
+
+    func testMullvadShadowsocksFreshNegativeIgnoresACachedHop() async throws {
+        let m = ssMullvad()
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "NL", pinned: m.without))
+        let cached = ssCached(m.without, hop: SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "mullvad"))
+        let result = try await ssRun(m.provider, route, cached: cached)
+        XCTAssertNil(result.links[route.id], "a list that shows the pin without an ingress is an answer: the old hop must not run")
+        guard case .unreachable(let why)? = result.blocked[route.id] else { return XCTFail("expected a block, got \(String(describing: result.blocked[route.id]))") }
+        XCTAssertTrue(why.contains("Shadowsocks"), why)
+        XCTAssertTrue(result.remember.isEmpty)
+    }
+
+    func testMullvadShadowsocksOutageRecoversOnlyThroughAValidMatchingHop() async throws {
+        let m = ssMullvad(readable: false)
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "NL", pinned: m.with))
+        let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "mullvad")
+        let ok = try await ssRun(m.provider, route, cached: ssCached(m.with, hop: hop))
+        guard case .wg(let s, let peer, _, _)? = ok.links[route.id] else { return XCTFail("the disguised cached tunnel stands in: \(String(describing: ok.blocked[route.id]))") }
+        XCTAssertEqual(s.host, m.with.host)
+        XCTAssertEqual(peer.ss, hop)
+        var bad = hop; bad.method = "rc4-md5"
+        var badPort = hop; badPort.port = 0
+        var special = hop; special.server = "203.0.113.5"
+        for hop in [nil, bad, badPort, special] {
+            let refused = try await ssRun(m.provider, route, cached: ssCached(m.with, hop: hop))
+            XCTAssertNil(refused.links[route.id], "\(String(describing: hop))")
+            XCTAssertNotNil(refused.blocked[route.id])
+        }
+        // A tunnel cached under another pin's key never stands in for this pin.
+        let elsewhere = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "NL", pinned: m.without))
+        var on = setup(route)
+        on.opts["mullvad"] = ["disguise": "shadowsocks"]
+        let blob = JSON.encode(Mullvad.Account(account: "1234567890123456", privateKey: "cHJpdmF0ZS1wcml2YXRlLXByaXZhdGUtcHJpdmF0ZTE=", ipv4Address: "10.66.12.34/32", deviceId: "dev-1"))
+        let other = try await LinkPicker.pick(on, keep: [:], applied: nil, appliedAccounts: [:], accounts: ["mullvad": blob],
+                                              last: [LinkPicker.cacheKey(elsewhere, account: blob): ssCached(m.without, hop: hop)]) { _ in m.provider }
+        XCTAssertNil(other.links[route.id])
+    }
+
+    func testMullvadShadowsocksAutomaticRouteTakesTheRelayWithAnIngress() async throws {
+        let m = ssMullvad()
+        let route = Route(id: "m", loc: Location(provider: "mullvad", countryCode: "NL"))
+        for _ in 0..<20 {
+            let result = try await ssRun(m.provider, route, cached: nil)
+            guard case .wg(let s, let peer, _, _)? = result.links[route.id] else { return XCTFail("no tunnel: \(String(describing: result.blocked[route.id]))") }
+            XCTAssertEqual(s.host, m.with.host)
+            XCTAssertEqual(peer.ss?.server, "45.142.26.12")
+        }
+    }
+
     func testShadowsocksOfferValidatesHopAndInnerPort() {
         guard case .wg(let server, var peer, _, _) = link(a) else { return XCTFail("no tunnel") }
         let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")

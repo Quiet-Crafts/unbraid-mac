@@ -644,6 +644,152 @@ final class MullvadTests: XCTestCase {
         XCTAssertFalse(Mullvad.revoked(despite: blocked!))
     }
 
+    // MARK: Shadowsocks: filter before choosing
+
+    private static let wgKey = "ofyfRvMPB0PPIGGItNL+5tNdvTKXuWye5CfjPgPNvQ8="
+
+    /// Three relays: `nl-ams-wg-001` has a dedicated ingress, `nl-ams-wg-002` (heavy weight) and `se-sto-wg-001` have only
+    /// their primary address, which takes Shadowsocks only where the list advertises a port range.
+    private func ssList(ranges: Bool, dedicated: Bool = true) throws -> Mullvad.RelayList {
+        let extra = dedicated ? #","shadowsocks_extra_addr_in":["45.142.26.12"]"# : ""
+        return try Mullvad.parse(D(#"""
+        {"locations":{"nl-ams":{"country":"Netherlands","city":"Amsterdam"},"se-sto":{"country":"Sweden","city":"Stockholm"}},"wireguard":{"relays":[
+          {"hostname":"nl-ams-wg-001","location":"nl-ams","ipv4_addr_in":"45.142.26.2","public_key":"\#(Self.wgKey)","weight":1\#(extra)},
+          {"hostname":"nl-ams-wg-002","location":"nl-ams","ipv4_addr_in":"45.142.26.3","public_key":"\#(Self.wgKey)","weight":1000000},
+          {"hostname":"se-sto-wg-001","location":"se-sto","ipv4_addr_in":"45.142.26.4","public_key":"\#(Self.wgKey)","weight":5}],
+          "shadowsocks_port_ranges":\#(ranges ? "[[51900,51949]]" : "[]")}}
+        """#))
+    }
+
+    private func ssProvider(_ list: Mullvad.RelayList) -> Mullvad {
+        var provider = Mullvad()
+        provider.catalogue = { list }
+        return provider
+    }
+
+    func testShadowsocksAutomaticSkipsARelayWithoutIngressAndCarriesTheFirstOne() async throws {
+        let provider = ssProvider(try ssList(ranges: false))
+        defer { Mullvad.owned.reset() }
+        let blob = JSON.encode(acct)
+        for _ in 0..<30 {
+            // The heavy relay has no ingress: whatever the weights, it is never picked.
+            let link = try await provider.connect(Location(provider: "mullvad", countryCode: "NL"), blob, opts: ["disguise": "shadowsocks"])
+            let (server, peer) = wg(link)
+            XCTAssertEqual(server.host, "nl-ams-wg-001")
+            XCTAssertEqual(peer.ss, SsHop(server: "45.142.26.12", port: 443, method: "aes-256-gcm", password: "mullvad"))
+            XCTAssertEqual(peer.endpoint, "45.142.26.2:51820")
+            XCTAssertTrue(peer.hasUsableSsHop)
+        }
+        // Plain Mullvad is unchanged: the heavy relay is eligible and no hop is attached.
+        var plainHosts = Set<String>()
+        for _ in 0..<30 {
+            let link = try await provider.connect(Location(provider: "mullvad", countryCode: "NL"), blob, opts: [:])
+            plainHosts.insert(wg(link).server.host)
+            XCTAssertNil(wg(link).peer.ss)
+        }
+        XCTAssertTrue(plainHosts.contains("nl-ams-wg-002"))
+    }
+
+    func testShadowsocksAutomaticWithNoEligibleRelayIsARefusalNotAnOutage() async throws {
+        let provider = ssProvider(try ssList(ranges: false))
+        defer { Mullvad.owned.reset() }
+        do {
+            _ = try await provider.connect(Location(provider: "mullvad", countryCode: "SE"), JSON.encode(acct), opts: ["disguise": "on"])
+            XCTFail("a country without an ingress must not connect")
+        } catch let e as Unsupported {
+            XCTAssertTrue(e.localizedDescription.contains("Shadowsocks"))
+        }
+    }
+
+    func testShadowsocksPrefersADedicatedIngressAmongEligibleRelays() async throws {
+        let provider = ssProvider(try ssList(ranges: true))
+        defer { Mullvad.owned.reset() }
+        let blob = JSON.encode(acct)
+        for _ in 0..<40 {
+            // The primary-only relay weighs a million to one, yet the dedicated one is always taken.
+            let link = try await provider.connect(Location(provider: "mullvad", countryCode: "NL"), blob, opts: ["disguise": "shadowsocks"])
+            XCTAssertEqual(wg(link).server.host, "nl-ams-wg-001")
+            XCTAssertEqual(wg(link).peer.ss?.server, "45.142.26.12")
+        }
+        // Without a dedicated relay the primary-only one is eligible: its hop is its own address on the advertised port.
+        let only = ssProvider(try ssList(ranges: true, dedicated: false))
+        let link = try await only.connect(Location(provider: "mullvad", countryCode: "NL"), blob, opts: ["disguise": "shadowsocks"])
+        let hop = try XCTUnwrap(wg(link).peer.ss)
+        XCTAssertEqual(hop.server, wg(link).server.ip)
+        XCTAssertTrue((51900...51949).contains(hop.port))
+    }
+
+    func testShadowsocksCountsAndListedServersAgree() async throws {
+        let provider = ssProvider(try ssList(ranges: false))
+        defer { Mullvad.owned.reset() }
+        let opts = ["disguise": "shadowsocks"]
+        let countries = try await provider.freshCountries("", opts: opts).countries
+        XCTAssertEqual(countries.map(\.code), ["NL"], "Sweden has no relay with an ingress")
+        let nl = try XCTUnwrap(countries.first)
+        XCTAssertEqual(nl.serverCount, 1)
+        let listed = try await provider.servers(Location(provider: "mullvad", countryCode: "NL"), "", limit: 10, opts: opts)
+        XCTAssertEqual(listed.map(\.host), ["nl-ams-wg-001"])
+        XCTAssertEqual(listed.count, nl.serverCount)
+        let se = try await provider.servers(Location(provider: "mullvad", countryCode: "SE"), "", limit: 10, opts: opts)
+        XCTAssertTrue(se.isEmpty)
+        // Plain Mullvad lists everything.
+        let plain = try await provider.freshCountries("", opts: [:]).countries
+        XCTAssertEqual(plain.map(\.code), ["NL", "SE"])
+        XCTAssertEqual(plain.first?.serverCount, 2)
+        let plainList = try await provider.servers(Location(provider: "mullvad", countryCode: "NL"), "", limit: 10, opts: [:])
+        XCTAssertEqual(plainList.count, 2)
+    }
+
+    func testShadowsocksPinWithoutAnIngressIsAShadowsocksRefusal() async throws {
+        let list = try ssList(ranges: false)
+        let provider = ssProvider(list)
+        defer { Mullvad.owned.reset() }
+        let blob = JSON.encode(acct)
+        func pin(_ host: String) throws -> Server {
+            let r = try XCTUnwrap(list.usable.first { $0.hostname == host })
+            return Server(name: r.hostname, host: r.hostname, ip: r.ip, publicKey: r.publicKey, load: 0)
+        }
+        let withIngress = try await provider.connect(Location(provider: "mullvad", pinned: pin("nl-ams-wg-001")), blob, opts: ["disguise": "shadowsocks"])
+        XCTAssertEqual(wg(withIngress).peer.ss?.server, "45.142.26.12")
+        do {
+            _ = try await provider.connect(Location(provider: "mullvad", pinned: pin("nl-ams-wg-002")), blob, opts: ["disguise": "shadowsocks"])
+            XCTFail("a readable list without an ingress for the pin must refuse")
+        } catch let e as Unsupported {
+            XCTAssertTrue(e.localizedDescription.contains("Shadowsocks"))
+        }
+        // The same pin is fine when Disguise is off.
+        let plain = try await provider.connect(Location(provider: "mullvad", pinned: pin("nl-ams-wg-002")), blob, opts: [:])
+        XCTAssertNil(wg(plain).peer.ss)
+    }
+
+    func testShadowsocksPinnedWithAnUnreadableListIsAnOutageNeverAPlainTunnel() async throws {
+        let list = try ssList(ranges: false)
+        let r = try XCTUnwrap(list.usable.first)
+        let pinned = Server(name: r.hostname, host: r.hostname, ip: r.ip, publicKey: r.publicKey, load: 0)
+        var down = Mullvad()
+        down.catalogue = { throw URLError(.notConnectedToInternet) }
+        let blob = JSON.encode(acct)
+        do {
+            _ = try await down.connect(Location(provider: "mullvad", pinned: pinned), blob, opts: ["disguise": "shadowsocks"])
+            XCTFail("no list, no hop: the saved values must not run plain")
+        } catch is Unsupported {
+            XCTFail("an outage is not a refusal: the cached hop may stand in")
+        } catch {}
+        // Off, the saved server stands in as before.
+        let plain = try await down.connect(Location(provider: "mullvad", pinned: pinned), blob, opts: [:])
+        XCTAssertEqual(wg(plain).server, pinned)
+        XCTAssertNil(wg(plain).peer.ss)
+        // An empty list proves nothing either.
+        var empty = Mullvad()
+        empty.catalogue = { Mullvad.RelayList() }
+        do {
+            _ = try await empty.connect(Location(provider: "mullvad", pinned: pinned), blob, opts: ["disguise": "shadowsocks"])
+            XCTFail("an empty list has no ingress to offer")
+        } catch is Unsupported {
+            XCTFail("an empty list is an outage")
+        } catch {}
+    }
+
     func testAvailabilityFlagsOfTheWrongTypeMeanUnavailable() throws {
         func relay(_ extra: String) -> String {
             #"{"hostname":"se-got-wg-001","location":"se-got","ipv4_addr_in":"1.2.3.4","public_key":"vOgsnvam/Xc6w8zfQeGcynOr8RMxYzpki3b0EaOkEoI="\#(extra)}"#

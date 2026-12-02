@@ -135,7 +135,7 @@ nonisolated struct Mullvad: Provider {
     /// The one Shadowsocks address rule, shared with the saved hop and the extension's check (`ConfigVet.ssServer`).
     static func ssAddress(_ ip: String) -> Bool { ConfigVet.ssServer(ip) }
 
-    private static func dedicatedIngress(_ relay: Relay) -> [String] {
+    static func dedicatedIngress(_ relay: Relay) -> [String] {
         var seen = Set<String>()
         return relay.ssExtra.filter { $0 != relay.ip && ssAddress($0) && seen.insert($0).inserted }
     }
@@ -621,21 +621,27 @@ nonisolated struct Mullvad: Provider {
         return l.match(loc).sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.hostname < $1.hostname }.prefix(limit).map { Self.server($0, l) }
     }
 
+    /// Whether the page's Disguise is on in Shadowsocks mode: then only relays with a usable ingress are offered or picked.
+    private static func shadowsocks(_ opts: [String: String]) -> Bool { Setup.disguiseMode("mullvad", opts: opts) == .shadowsocks }
+
     @concurrent func freshCountries(_ account: String, opts: [String: String]) async throws -> (countries: [Country], live: Bool, published: Int64?, failed: Bool) {
         let path = CataloguePath(opts)
-        return (Self.countries(try await fetch(path), ownedOnly: opts["owned"] == "on"), true, nil, false)
+        return (Self.countries(try await fetch(path), ownedOnly: opts["owned"] == "on", disguise: Self.shadowsocks(opts)), true, nil, false)
     }
 
     @concurrent func connect(_ loc: Location, _ account: String, opts: [String: String]) async throws -> Link {
         let path = CataloguePath(opts)
-        let list: RelayList? = loc.pinned == nil ? try await fetch(path) : try? await fetch(path)
-        return try Self.link(list, loc, try Self.account(account), ownedOnly: opts["owned"] == "on")
+        let disguise = Self.shadowsocks(opts)
+        // A pinned server's ingress comes only from a list read now: when it can't be read this is an outage (the picker's
+        // saved tunnel stands in if it carries a valid hop), never a plain tunnel from the saved values.
+        let list: RelayList? = loc.pinned == nil || disguise ? try await fetch(path) : try? await fetch(path)
+        return try Self.link(list, loc, try Self.account(account), ownedOnly: opts["owned"] == "on", disguise: disguise)
     }
 
     @concurrent func servers(_ loc: Location, _ account: String, limit: Int, opts: [String: String]) async throws -> [Server] {
         let path = CataloguePath(opts)
         let l = try await fetch(path)
-        return l.match(loc, ownedOnly: opts["owned"] == "on").sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.hostname < $1.hostname }.prefix(limit).map { Self.server($0, l) }
+        return l.match(loc, ownedOnly: opts["owned"] == "on", disguise: Self.shadowsocks(opts)).sorted { $0.weight != $1.weight ? $0.weight > $1.weight : $0.hostname < $1.hostname }.prefix(limit).map { Self.server($0, l) }
     }
 
     private enum CataloguePath: String {
@@ -690,8 +696,8 @@ nonisolated struct Mullvad: Provider {
 
     static func parse(_ body: Data) throws -> RelayList { try JSON.decode(RelayList.self, body, "Mullvad") }
 
-    static func countries(_ l: RelayList, ownedOnly: Bool = false) -> [Country] {
-        let groups = Dictionary(grouping: l.usable.filter { !ownedOnly || $0.owned }) { String($0.location.prefix { $0 != "-" }) }
+    static func countries(_ l: RelayList, ownedOnly: Bool = false, disguise: Bool = false) -> [Country] {
+        let groups = Dictionary(grouping: l.usable.filter { (!ownedOnly || $0.owned) && (!disguise || !ssIngress($0, l).isEmpty) }) { String($0.location.prefix { $0 != "-" }) }
             .sorted { (l.locations[$0.value[0].location]!.country, $0.key) < (l.locations[$1.value[0].location]!.country, $1.key) }
         return groups.map { cc, rs in
             var seen = Set<String>()
@@ -701,35 +707,65 @@ nonisolated struct Mullvad: Provider {
         }
     }
 
-    static func link(_ l: RelayList?, _ loc: Location, _ a: Account, ownedOnly: Bool = false) throws -> Link {
+    static func link(_ l: RelayList?, _ loc: Location, _ a: Account, ownedOnly: Bool = false, disguise: Bool = false) throws -> Link {
         var rng = SystemRandomNumberGenerator()
-        return try link(l, loc, a, using: &rng, ownedOnly: ownedOnly)
+        return try link(l, loc, a, using: &rng, ownedOnly: ownedOnly, disguise: disguise)
     }
 
-    static func link<G: RandomNumberGenerator>(_ l: RelayList?, _ loc: Location, _ a: Account, using rng: inout G, ownedOnly: Bool = false) throws -> Link {
+    /// With `disguise` (Shadowsocks mode) the link carries the relay's first ingress as its hop, and only a relay that has
+    /// one is picked. A readable list that shows a pinned relay without one is a refusal (`Unsupported`), not an outage.
+    static func link<G: RandomNumberGenerator>(_ l: RelayList?, _ loc: Location, _ a: Account, using rng: inout G, ownedOnly: Bool = false, disguise: Bool = false) throws -> Link {
         let sv: Server
+        var relay: Relay?
         if let p = loc.pinned {
-            sv = try l.map { try current($0, p) } ?? p
+            if let l {
+                (sv, relay) = try current(l, p, disguise: disguise)
+            } else if disguise {
+                throw Fail("\(p.name) can't be reached right now")
+            } else {
+                sv = p
+            }
         } else {
             guard let l, case let rs = l.match(loc, ownedOnly: ownedOnly), !rs.isEmpty else { throw Fail("No active Mullvad server for \(loc.label)") }
-            sv = server(pick(rs, &rng), l)
+            let eligible = disguise ? l.match(loc, ownedOnly: ownedOnly, disguise: true) : rs
+            if eligible.isEmpty { throw Unsupported("No Mullvad server for \(loc.label) can be reached through Shadowsocks right now") }
+            // Dedicated ingress first, then the usual weighted pick among what is left.
+            let preferred = disguise ? eligible.filter { !dedicatedIngress($0).isEmpty }.nonEmpty ?? eligible : eligible
+            let chosen = pick(preferred, &rng)
+            sv = server(chosen, l)
+            relay = chosen
         }
         // Whichever path: a public address, never a pin or list entry that would dial a LAN or nothing.
         guard Catalog.Entry.publicIPv4(sv.ip) else { throw Fail("\(sv.name) can't be reached right now") }
-        return .wg(sv, WgPeer(name: sv.name, privateKey: a.privateKey, address: [String(a.ipv4Address.prefix { $0 != "/" }) + "/32"], publicKey: sv.publicKey,
-                              endpoint: "\(sv.ip):\(port)", allowedIps: ["0.0.0.0/0"], dns: [dns]), ports: [51820, 53, 123, 4500])
+        var peer = WgPeer(name: sv.name, privateKey: a.privateKey, address: [String(a.ipv4Address.prefix { $0 != "/" }) + "/32"], publicKey: sv.publicKey,
+                          endpoint: "\(sv.ip):\(port)", allowedIps: ["0.0.0.0/0"], dns: [dns])
+        if disguise {
+            guard let relay, let l, let first = ssIngress(relay, l).first else {
+                throw Unsupported("\(sv.name) can't be reached through Shadowsocks right now. Pick another server, or turn Disguise off on the Mullvad page")
+            }
+            peer.ss = SsHop(server: first.ip, port: first.port, method: ssMethod, password: ssPassword)
+        }
+        return .wg(sv, peer, ports: [51820, 53, 123, 4500])
     }
 
-    /// `p` as the fresh list has it, found by host name, else by IP. An empty list proves nothing: the pin stands.
-    private static func current(_ l: RelayList, _ p: Server) throws -> Server {
-        if l.listed.isEmpty { return p }
+    /// Mullvad's Shadowsocks hop: the cipher and password its ingress servers take, as its own apps use.
+    private static let ssMethod = "aes-256-gcm"
+    private static let ssPassword = "mullvad"
+
+    /// `p` as the fresh list has it, found by host name, else by IP, with its relay. An empty list proves nothing: the pin
+    /// stands (and with `disguise`, which needs the list's ingress, that is an outage).
+    private static func current(_ l: RelayList, _ p: Server, disguise: Bool) throws -> (Server, Relay?) {
+        if l.listed.isEmpty {
+            if disguise { throw Fail("\(p.name) can't be reached right now") }
+            return (p, nil)
+        }
         guard let r = l.listed.first(where: { $0.hostname == p.host }) ?? l.listed.first(where: { $0.ip == p.ip }) else {
             throw Catalog.Gone(provider: "Mullvad", server: p.name)
         }
         if r.hostname == p.host, r.publicKey.allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: p.name) }
         // A nonblank malformed key can be a transient list problem.
         guard validWgKey(r.publicKey) else { throw Fail("\(p.name) can't be reached right now") }
-        return server(r, l)
+        return (server(r, l), r)
     }
 
     /// Mullvad's `weight` is a selection weight (higher = preferred), not a load; the app picks weighted at random.
@@ -749,11 +785,16 @@ nonisolated struct Mullvad: Provider {
     }
 }
 
+private extension Array {
+    nonisolated var nonEmpty: [Element]? { isEmpty ? nil : self }
+}
+
 extension Mullvad.RelayList {
     /// Relays for `loc`: a city if `Location.region` is set, else its country; `include_in_country = false` relays only by city.
-    nonisolated func match(_ loc: Location, ownedOnly: Bool = false) -> [Mullvad.Relay] {
+    nonisolated func match(_ loc: Location, ownedOnly: Bool = false, disguise: Bool = false) -> [Mullvad.Relay] {
         usable.filter { r in
             if ownedOnly && !r.owned { return false }
+            if disguise && Mullvad.ssIngress(r, self).isEmpty { return false }
             if let region = loc.region { return r.location == region }
             if let cc = loc.countryCode { return r.inCountry && r.location.prefix { $0 != "-" }.caseInsensitiveCompare(cc) == .orderedSame }
             if let country = loc.country { return r.inCountry && locations[r.location]?.country == country }

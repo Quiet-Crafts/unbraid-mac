@@ -597,7 +597,7 @@ nonisolated enum LinkPicker {
             var loc = r.loc
             loc.pinned = server
             let link = try await p.connect(loc, acc, opts: opts)
-            return dialable(link) && trusted(link, r, accounts, providers) ? link : nil
+            return dialable(link) && trusted(link, r, accounts, providers) && disguised(opts, r, link) ? link : nil
         } catch let e as AuthError { throw e }
         catch is CancellationError { throw CancellationError() }
         catch { return nil }
