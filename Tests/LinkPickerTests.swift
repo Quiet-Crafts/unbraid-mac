@@ -727,13 +727,19 @@ final class LinkPickerTests: XCTestCase {
             invalid.ss?.port = 0
             let badHop = try await pick(account: "A", offline: offline, cached: .wg(server, invalid))
             XCTAssertNil(badHop.links[route.id])
+            for special in ["203.0.113.5", "192.0.0.8", "192.0.2.5", "198.51.100.5"] {
+                var documentation = peer
+                documentation.ss?.server = special
+                let refused = try await pick(account: "A", offline: offline, cached: .wg(server, documentation))
+                XCTAssertNil(refused.links[route.id], special)
+                XCTAssertTrue(refused.remember.isEmpty, special)
+            }
         }
         let replay = [route.id: cached]
         XCTAssertEqual(LinkPicker.plainRoutes(saved: on, links: replay, installedSetup: off), [route.id])
         XCTAssertTrue(LinkPicker.plainRoutes(saved: on, links: replay, installedSetup: on).isEmpty)
-        XCTAssertThrowsError(try Compiler.shared(on, replay)) {
-            XCTAssertEqual($0.localizedDescription, "Shadowsocks Disguise is unavailable in this build")
-        }
+        // The compiler carries the hop now: a replayed disguised link is one tunnel of its own.
+        XCTAssertEqual(try Compiler.shared(on, replay)[route.id], "r-\(route.id)")
     }
 
     func testShadowsocksOfferValidatesHopAndInnerPort() {
@@ -744,7 +750,7 @@ final class LinkPickerTests: XCTestCase {
             peer.ss?.method = method
             XCTAssertTrue(Link.wg(server, peer).offers(.shadowsocks), method)
         }
-        for address in ["149.022.83.102", "10.0.0.1", "192.0.0.8", "127.0.0.1", "198.18.0.1", "vpn.example", "2001:db8::1"] {
+        for address in ["149.022.83.102", "10.0.0.1", "192.0.0.8", "127.0.0.1", "198.18.0.1", "192.0.2.5", "198.51.100.5", "203.0.113.5", "vpn.example", "2001:db8::1"] {
             peer.ss?.server = address
             XCTAssertFalse(Link.wg(server, peer).offers(.shadowsocks), address)
         }

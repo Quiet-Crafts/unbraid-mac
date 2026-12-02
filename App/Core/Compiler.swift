@@ -104,10 +104,17 @@ nonisolated enum Compiler {
         guard peer.hasInstalledDisguise(mode) else {
             throw Fail("Disguise is on, but \(r.name) has no \(mode.name) hop")
         }
-        // Until the compiler can emit the UDP detour, a selected Shadowsocks hop must not produce plain WireGuard.
-        if mode == .shadowsocks {
-            throw Fail("Shadowsocks Disguise is unavailable in this build")
+    }
+
+    /// The Shadowsocks hop a tunnel carries, if it has one: only a Mullvad route whose page is in Shadowsocks mode may, on
+    /// a tunnel of its own (never one with a V2Ray hop, a Via or the provider's multi-hop). The picker strips a hop anywhere
+    /// else; one that got past it is refused here, never compiled as a plain tunnel or with a different route's hop.
+    private static func ssHop(_ r: Route, _ peer: WgPeer, _ s: Setup) throws -> SsHop? {
+        guard let hop = peer.ss else { return nil }
+        guard !r.imported, s.disguiseMode(r.loc.provider) == .shadowsocks, peer.vmess == nil, peer.hopEntry == nil, r.via == nil else {
+            throw Fail("\(r.name): its Shadowsocks hop isn't set up")
         }
+        return hop
     }
 
     static func compile(_ input: Input) throws -> String { try build(gated(input)).string }
@@ -628,9 +635,11 @@ nonisolated enum Compiler {
             switch link {
             case .wg(_, let peer, _, _):
                 try requireDisguise(r, link, s)
+                let hop = try ssHop(r, peer, s)
                 endpoints.append(try wg(p.tag(r.id), peer, r.name, maxMtu: r.imported ? 1280 : 1420, detour: try viaDetour(p, r, peer)))
-                // The V2Ray hop is only ever the WireGuard endpoint's `detour`: no routing rule names it.
+                // A hop is only ever the WireGuard endpoint's `detour`: no routing rule names it.
                 if let v = peer.vmess { outbounds.append(try vmess(p.tag(r.id), v, r.name)) }
+                if let hop { outbounds.append(try ss(p.tag(r.id), hop, r.name)) }
             case .ovpn(_, let o):
                 let e = try Manual.ovpnEndpoint(p.tag(r.id), o)
                 endpoints.append(p.active.contains { p.tag($0.id) == p.tag(r.id) && (p.pushedDns($0) || (s.prefs.effectiveFilter.coversRoutes && s.prefs.effectiveFilter.server?.byName == true && ($0.imported || $0.loc.provider != "nord"))) } ? openVpn(e) : e)
@@ -934,12 +943,12 @@ nonisolated enum Compiler {
         if r.viaNative {
             // One tunnel to the exit's forwarding port at the entry's address: without that address it would be a plain
             // tunnel to the exit itself.
-            guard peer.hopEntry != nil, peer.vmess == nil else { throw Fail("\(r.name): its multi-hop isn't set up") }
+            guard peer.hopEntry != nil, peer.vmess == nil, peer.ss == nil else { throw Fail("\(r.name): its multi-hop isn't set up") }
             return nil
         }
-        guard peer.vmess == nil else { throw Fail("\(r.name): Disguise doesn't work with Via yet. Turn Disguise off, or remove the Via") }
+        guard peer.vmess == nil, peer.ss == nil else { throw Fail("\(r.name): Disguise doesn't work with Via yet. Turn Disguise off, or remove the Via") }
         guard !p.i.blocked.contains(v), let tag = p.shared[v], case .wg(_, let entry, _, _)? = p.i.links[v] else { throw Fail("\(r.name): its Via isn't connected") }
-        guard entry.vmess == nil else { throw Fail("\(r.name): Disguise doesn't work with Via yet. Turn Disguise off, or remove the Via") }
+        guard entry.vmess == nil, entry.ss == nil else { throw Fail("\(r.name): Disguise doesn't work with Via yet. Turn Disguise off, or remove the Via") }
         return tag
     }
 
@@ -952,7 +961,16 @@ nonisolated enum Compiler {
         let colon = p.endpoint.lastIndex(of: ":") ?? p.endpoint.endIndex
         let host = String(p.endpoint[..<colon]).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
         let port = colon < p.endpoint.endIndex ? Int(p.endpoint[p.endpoint.index(after: colon)...]) : nil
-        var peer: J = ["address": .s(host), "port": .i(port ?? 51820), "public_key": .s(p.publicKey),
+        // A Shadowsocks hop carries the packets to the relay itself: the engine dials this Mac's own loopback, on the relay's
+        // WireGuard port (no hop sends to a default instead). The link keeps the relay's address.
+        if p.ss != nil {
+            guard colon < p.endpoint.endIndex, let port, (1...65535).contains(port),
+                  p.endpoint[p.endpoint.index(after: colon)...].allSatisfy({ $0.isASCII && $0.isNumber }) else {
+                throw Fail("\(name): Invalid WireGuard port for its Shadowsocks hop")
+            }
+        }
+        guard p.vmess == nil || p.ss == nil else { throw Fail("\(name): A tunnel can't use two disguises") }
+        var peer: J = ["address": .s(p.ss != nil ? "127.0.0.1" : host), "port": .i(port ?? 51820), "public_key": .s(p.publicKey),
                        "allowed_ips": ["0.0.0.0/0"]]
         if (p.keepalive ?? 25) > 0 { peer["persistent_keepalive_interval"] = .i(p.keepalive ?? 25) }
         if let psk = p.presharedKey { peer["pre_shared_key"] = .s(psk) }
@@ -961,6 +979,7 @@ nonisolated enum Compiler {
                            "private_key": .s(p.privateKey), "peers": [peer]]
         if p.junk > 0 { endpoint["junk"] = .i(min(p.junk, 16)) }
         if p.vmess != nil { endpoint["detour"] = .s(vmessTag(tag)) }
+        else if p.ss != nil { endpoint["detour"] = .s(ssTag(tag)) }
         else if let detour { endpoint["detour"] = .s(detour) }
         return endpoint
     }
@@ -975,6 +994,15 @@ nonisolated enum Compiler {
                 "transport": ["type": "http", "method": "GET", "path": "/", "host": J.strings(["www.inet-telecom.com"]),
                               "headers": ["Accept-Encoding": "gzip, deflate", "Connection": "keep-alive", "Pragma": "no-cache",
                                           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/53.0.2785.143 Safari/537.36"]]]
+    }
+
+    static func ssTag(_ tunnel: String) -> String { "ss-\(tunnel)" }
+
+    /// The UDP Shadowsocks hop of a disguised Mullvad tunnel: its WireGuard peer is the relay itself, behind this hop.
+    private static func ss(_ tunnel: String, _ h: SsHop, _ name: String) throws -> J {
+        guard h.valid else { throw Fail("Invalid Shadowsocks hop for \(name)") }
+        return ["type": "shadowsocks", "tag": .s(ssTag(tunnel)), "server": .s(h.server), "server_port": .i(h.port), "method": .s(h.method),
+                "password": .s(h.password), "network": "udp"]
     }
 
     private static let openVpnRouting = ["route ", "route-ipv6 ", "route-metric", "redirect-gateway", "redirect-private", "block-ipv6", "block-outside-dns"]
@@ -1053,9 +1081,12 @@ nonisolated enum Compiler {
 
     private static func wgKey(_ p: WgPeer, maxMtu: Int = 1280) -> String {
         let port = p.endpoint.lastIndex(of: ":").map { String(p.endpoint[p.endpoint.index(after: $0)...]) } ?? ""
-        return ["wg", wgHost(p), port, p.publicKey, sha(p.privateKey), sha(p.presharedKey ?? ""),
-                p.address.joined(separator: ","), String(min(p.mtu, maxMtu)), String(p.keepalive ?? 25), String(min(max(p.junk, 0), 16)),
-                p.vmess.map { "\($0.server):\($0.port):\($0.uuid.lowercased())" } ?? ""].joined(separator: "|")
+        let key = ["wg", wgHost(p), port, p.publicKey, sha(p.privateKey), sha(p.presharedKey ?? ""),
+                   p.address.joined(separator: ","), String(min(p.mtu, maxMtu)), String(p.keepalive ?? 25), String(min(max(p.junk, 0), 16)),
+                   p.vmess.map { "\($0.server):\($0.port):\($0.uuid.lowercased())" } ?? ""].joined(separator: "|")
+        // The whole hop is part of the tunnel, its password hashed. Only a tunnel with one gets the extra part, so every
+        // other tunnel's key is what it was.
+        return key + (p.ss.map { "|ss=\($0.server):\($0.port):\($0.method):\(sha($0.password))" } ?? "")
     }
 
     static func clashes(_ s: Setup, _ links: [String: Link]) -> Set<String> {

@@ -521,6 +521,12 @@ nonisolated enum LinkPicker {
             let provider = route.loc.provider
             let mode = setup.disguiseMode(provider)
             if mode != .shadowsocks || !link.offers(.shadowsocks) { peer.ss = nil }
+            // Shadowsocks Disguise: the tunnel goes inside the hop to the relay's own WireGuard port behind it. The relay's
+            // endpoint stays as picked, and the port, entry, packet-size and junk settings don't apply.
+            if peer.ss != nil {
+                (peer.vmess, peer.mtu, peer.junk) = (nil, 1280, 0)
+                return .wg(server, peer, ports: ports, entries: entries)
+            }
             if let colon = peer.endpoint.lastIndex(of: ":") {
                 var host = String(peer.endpoint[..<colon])
                 // A tunnel that was disguised dials its V2Ray server's WireGuard port: not one to go back to.

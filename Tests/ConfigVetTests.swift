@@ -164,6 +164,130 @@ final class ConfigVetTests: XCTestCase {
         })
     }
 
+    /// Mullvad's Shadowsocks hop, written by hand in the shape the A0 spike proved (a UDP outbound named for the one
+    /// WireGuard endpoint that detours through it, whose peer is loopback): accepted, and refused in every other shape.
+    func testShadowsocksHopIsOnlyAWireGuardDetour() throws {
+        let hopTag = "ss-r-iv"
+        func vet(_ change: (inout [String: Any]) -> Void = { _ in }) throws -> Bool {
+            var c = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Fixture.text("golden/ivpn-disguise.json").utf8)) as? [String: Any])
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.removeAll { $0["type"] as? String == "vmess" }
+            o.append(["type": "shadowsocks", "tag": hopTag, "server": "149.22.83.102", "server_port": 8388, "method": "aes-256-gcm",
+                      "password": "test-password", "network": "udp"])
+            c["outbounds"] = o
+            var e = c["endpoints"] as? [[String: Any]] ?? []
+            for i in e.indices where e[i]["tag"] as? String == "r-iv" {
+                e[i]["detour"] = hopTag
+                e[i]["peers"] = [["address": "127.0.0.1", "port": 51820, "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=",
+                                  "allowed_ips": ["0.0.0.0/0"], "persistent_keepalive_interval": 25]]
+            }
+            c["endpoints"] = e
+            change(&c)
+            return (try? ConfigVet.check(String(decoding: try JSONSerialization.data(withJSONObject: c), as: UTF8.self))) != nil
+        }
+        func hop(_ c: inout [String: Any], _ f: (inout [String: Any]) -> Void) {
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            for i in o.indices where o[i]["tag"] as? String == hopTag { f(&o[i]) }
+            c["outbounds"] = o
+        }
+        func endpoint(_ c: inout [String: Any], _ tag: String, _ f: (inout [String: Any]) -> Void) {
+            var e = c["endpoints"] as? [[String: Any]] ?? []
+            for i in e.indices where e[i]["tag"] as? String == tag { f(&e[i]) }
+            c["endpoints"] = e
+        }
+        func rules(_ c: inout [String: Any], _ f: (inout [[String: Any]]) -> Void) {
+            var route = c["route"] as? [String: Any] ?? [:]
+            var r = route["rules"] as? [[String: Any]] ?? []
+            f(&r)
+            route["rules"] = r
+            c["route"] = route
+        }
+        XCTAssertTrue(try vet())
+        for method in ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"] {
+            XCTAssertTrue(try vet { c in hop(&c) { $0["method"] = method } }, method)
+        }
+        // UDP only: a hop that is TCP, both, or silent about it (the engine's default is both) is refused.
+        for network in ["tcp", "udp,tcp", "UDP", ""] { XCTAssertFalse(try vet { c in hop(&c) { $0["network"] = network } }, network) }
+        XCTAssertFalse(try vet { c in hop(&c) { $0["network"] = nil } })
+        XCTAssertFalse(try vet { c in hop(&c) { $0["network"] = ["udp"] } })
+        // No plugin (it would run a program), and nothing the schema doesn't know.
+        XCTAssertFalse(try vet { c in hop(&c) { $0["plugin"] = "obfs-local" } })
+        XCTAssertFalse(try vet { c in hop(&c) { $0["plugin_opts"] = "obfs=http" } })
+        XCTAssertFalse(try vet { c in hop(&c) { $0["detour"] = "direct" } })
+        XCTAssertFalse(try vet { c in hop(&c) { $0["udp_over_tcp"] = true } })
+        // The server is a public IPv4 on a real port, the cipher an AEAD one, the password there.
+        for local in ["127.0.0.1", "192.168.1.1", "10.0.0.1", "100.64.0.1", "198.18.0.5", "0.0.0.0", "relay.example", "2001:db8::1", "149.022.83.102", "192.0.0.8", "192.0.2.5", "198.51.100.5", "203.0.113.5"] {
+            XCTAssertFalse(try vet { c in hop(&c) { $0["server"] = local } }, local)
+        }
+        for port: Any in [0, 65536, "8388", true, 8388.5] { XCTAssertFalse(try vet { c in hop(&c) { $0["server_port"] = port } }, "\(port)") }
+        for method in ["aes-256-cfb", "none", "2022-blake3-aes-256-gcm", ""] { XCTAssertFalse(try vet { c in hop(&c) { $0["method"] = method } }, method) }
+        XCTAssertFalse(try vet { c in hop(&c) { $0["password"] = "" } })
+        XCTAssertFalse(try vet { c in hop(&c) { $0["password"] = nil } })
+        // Named for its owner: a tag that is not ss-r-... is no hop, but a server, and a server has no `network`.
+        XCTAssertFalse(try vet { c in
+            hop(&c) { $0["tag"] = "ss-other" }
+            endpoint(&c, "r-iv") { $0["detour"] = "ss-other" }
+        })
+        // The wrong owner: the endpoint that uses it is another one.
+        XCTAssertFalse(try vet { c in
+            endpoint(&c, "r-iv") { $0["detour"] = nil; $0["peers"] = [["address": "10.9.54.135", "port": 15351, "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=", "allowed_ips": ["0.0.0.0/0"]]] }
+            endpoint(&c, "r-nl") { $0["detour"] = hopTag; $0["peers"] = [["address": "127.0.0.1", "port": 51820, "public_key": "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30=", "allowed_ips": ["0.0.0.0/0"]]] }
+        })
+        // Missing (no endpoint uses it) or doubled (two do).
+        XCTAssertFalse(try vet { c in endpoint(&c, "r-iv") { $0["detour"] = nil } })
+        XCTAssertFalse(try vet { c in endpoint(&c, "r-nl") { $0["detour"] = hopTag; $0["peers"] = [["address": "127.0.0.1", "port": 51820, "public_key": "x", "allowed_ips": ["0.0.0.0/0"]]] } })
+        // A second hop nobody uses.
+        XCTAssertFalse(try vet { c in
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.append(["type": "shadowsocks", "tag": "ss-r-nl", "server": "149.22.83.103", "server_port": 8388, "method": "aes-256-gcm", "password": "p", "network": "udp"])
+            c["outbounds"] = o
+        })
+        // Never an exit: not a rule's outbound, not the final route, not a resolver's detour.
+        XCTAssertFalse(try vet { c in rules(&c) { $0.append(["outbound": hopTag, "ip_cidr": ["1.2.3.4/32"]]) } })
+        XCTAssertFalse(try vet { c in rules(&c) { r in for i in r.indices where r[i]["outbound"] as? String == "r-iv" { r[i]["outbound"] = hopTag } } })
+        XCTAssertFalse(try vet { c in var route = c["route"] as? [String: Any] ?? [:]; route["final"] = hopTag; c["route"] = route })
+        XCTAssertFalse(try vet { c in
+            var dns = c["dns"] as? [String: Any] ?? [:]
+            var servers = dns["servers"] as? [[String: Any]] ?? []
+            for i in servers.indices where servers[i]["detour"] != nil { servers[i]["detour"] = hopTag }
+            dns["servers"] = servers; c["dns"] = dns
+        })
+        // The peer behind it is this Mac's loopback on a real port, nothing else (a name or a public address is no relay).
+        for address in ["10.9.54.135", "149.22.83.102", "127.0.0.2", "localhost", "relay.example"] {
+            XCTAssertFalse(try vet { c in endpoint(&c, "r-iv") { var p = $0["peers"] as? [[String: Any]] ?? []; p[0]["address"] = address; $0["peers"] = p } }, address)
+        }
+        for port: Any in [0, 65536, "51820", true] {
+            XCTAssertFalse(try vet { c in endpoint(&c, "r-iv") { var p = $0["peers"] as? [[String: Any]] ?? []; p[0]["port"] = port; $0["peers"] = p } }, "\(port)")
+        }
+        XCTAssertFalse(try vet { c in endpoint(&c, "r-iv") { var p = $0["peers"] as? [[String: Any]] ?? []; p[0]["port"] = nil; $0["peers"] = p } })
+        // Not a Via, and not combined with one: the entry's tunnel is no way into a hop, nor is the hop one for a Via.
+        XCTAssertFalse(try vet { c in endpoint(&c, "r-nl") { $0["detour"] = "r-iv" } })
+        XCTAssertFalse(try vet { c in endpoint(&c, "r-iv") { $0["detour"] = "r-us" } })
+        // An imported server's own outbound keeps its schema: no `network`, and its plugin checks stay.
+        XCTAssertFalse(try vet { c in
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.append(["type": "shadowsocks", "tag": "r-imp", "server": "ss.example.net", "server_port": 8388, "method": "aes-256-gcm", "password": "p", "network": "udp"])
+            c["outbounds"] = o
+        })
+        XCTAssertFalse(try vet { c in
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.append(["type": "shadowsocks", "tag": "r-imp", "server": "ss.example.net", "server_port": 8388, "method": "aes-256-gcm", "password": "p", "plugin": "obfs-local", "plugin_opts": "cert=/etc/x"])
+            c["outbounds"] = o
+        })
+        XCTAssertTrue(try vet { c in
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.append(["type": "shadowsocks", "tag": "r-imp", "server": "ss.example.net", "server_port": 8388, "method": "chacha20-ietf-poly1305", "password": "p", "plugin": "obfs-local", "plugin_opts": "obfs=http;obfs-host=example.com"])
+            c["outbounds"] = o
+        })
+        // Both kinds of hop on one endpoint, or one kind of hop standing in for the other, is refused.
+        XCTAssertFalse(try vet { c in
+            var o = c["outbounds"] as? [[String: Any]] ?? []
+            o.append(["type": "vmess", "tag": "v2-r-iv", "server": "149.22.83.102", "server_port": 80, "uuid": "27de860d-5601-412d-8b71-baa048a94b98",
+                      "security": "none", "alter_id": 0, "transport": ["type": "http", "method": "GET", "path": "/", "host": ["www.inet-telecom.com"], "headers": ["Pragma": "no-cache"]]])
+            c["outbounds"] = o
+        })
+    }
+
     func testProtectionServerShapesAndReferences() throws {
         var config = try example()
         var dns = try XCTUnwrap(config["dns"] as? [String: Any])

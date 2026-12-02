@@ -282,6 +282,116 @@ final class EngineSimTests: XCTestCase {
         }
     }
 
+    /// The same hop as A0, but the client half is what `Compiler` writes for a Mullvad route with Shadowsocks Disguise on:
+    /// it passes the extension's own `ConfigVet` and the engine's check, and the engine then carries real WireGuard through
+    /// it. The one change made to the compiled config is that the hop's public server is this Mac's loopback relay.
+    func testCompiledMullvadShadowsocksConfigCarriesWireGuardAndPassesVet() throws {
+        let override = ProcessInfo.processInfo.environment["UNBRAID_SING_BOX"].flatMap { $0.isEmpty ? nil : $0 }
+        guard override.map(FileManager.default.fileExists(atPath:)) != false,
+              let engine = try ProviderFixtures.engine() else {
+            throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh")
+        }
+        let target = try EngineSim.Target(requestPrefix: "GET /d2 HTTP/1.1\r\n")
+        let ports = EngineSim.freePorts(4)
+        guard ports.count == 4 else { throw Fail("no loopback ports for the Shadowsocks hop") }
+        let ssPort = ports[0], wgPort = ports[1]
+        let loopback = "127.0.0.1", serverIP = "192.0.2.1", clientIP = "192.0.2.2"
+        let innerPort = 51820, method = "aes-256-gcm", password = UUID().uuidString
+        let clientKey = Curve25519.KeyAgreement.PrivateKey(), serverKey = Curve25519.KeyAgreement.PrivateKey()
+        let logging: [String: Any] = ["level": "debug", "timestamp": false]
+
+        let relay: [String: Any] = [
+            "log": logging,
+            "inbounds": [["type": "shadowsocks", "tag": "ss-in", "listen": loopback, "listen_port": ssPort,
+                          "method": method, "password": password, "network": "udp"]],
+            "endpoints": [["type": "wireguard", "tag": "wg-server", "address": ["\(serverIP)/32"], "mtu": 1280,
+                           "bind_interface": "lo0", "listen_port": wgPort,
+                           "private_key": serverKey.rawRepresentation.base64EncodedString(),
+                           "peers": [["public_key": clientKey.publicKey.rawRepresentation.base64EncodedString(),
+                                      "allowed_ips": ["\(clientIP)/32"]]]]],
+            "outbounds": [["type": "direct", "tag": "relay-loopback"]],
+            "route": ["rules": [
+                ["inbound": "ss-in", "network": "udp", "ip_cidr": "\(loopback)/32", "port": innerPort,
+                 "action": "route", "outbound": "relay-loopback", "override_port": wgPort],
+                ["inbound": "wg-server", "network": "tcp", "ip_cidr": "\(loopback)/32", "port": target.port,
+                 "action": "route", "outbound": "relay-loopback"],
+                ["action": "reject"],
+            ]],
+        ]
+
+        /// What the compiler makes for one Mullvad route whose hop uses `hopPassword`, and the engine's run of its tunnel.
+        func compiled(hopPassword: String, probe: Int) throws -> (config: String, run: [String: Any]) {
+            var s = Setup(routes: [Route(id: "m", loc: Location(provider: "mullvad", countryId: 0, countryCode: "SE", country: "Sweden"))],
+                          defaultRoute: "m", apps: [alpha: "m"], favorites: [])
+            s.opts["mullvad"] = ["disguise": "on"]
+            var peer = WgPeer(name: "se-d2", privateKey: clientKey.rawRepresentation.base64EncodedString(), address: ["\(clientIP)/32"],
+                              publicKey: serverKey.publicKey.rawRepresentation.base64EncodedString(), endpoint: "193.138.218.220:\(innerPort)",
+                              allowedIps: ["0.0.0.0/0"])
+            peer.ss = SsHop(server: "149.22.83.102", port: ssPort, method: method, password: hopPassword)
+            let links: [String: Link] = ["m": .wg(Server(name: "se-d2", host: "se-d2.example.test", ip: "193.138.218.220", publicKey: peer.publicKey, load: 0), peer)]
+            let config = try Compiler.compile(Compiler.Input(setup: s, links: links, apps: apps(), selfPattern: app("unbraid"), tsSuffix: nil, probe: nil))
+            // The extension's own check, as it runs before the engine starts, and the engine's.
+            XCTAssertNoThrow(try ConfigVet.check(config), "the extension would refuse the compiler's own Mullvad Shadowsocks config")
+            XCTAssertNil(ProviderFixtures.engineRefusal(config, engine))
+            let object = try EngineSim.json(config)
+            let endpoints = (object["endpoints"] as? [[String: Any]] ?? []).filter { $0["type"] as? String == "wireguard" }
+            XCTAssertEqual(endpoints.count, 1)
+            XCTAssertEqual(endpoints.first?["detour"] as? String, "ss-r-m")
+            XCTAssertEqual(((endpoints.first?["peers"] as? [[String: Any]])?.first)?["address"] as? String, loopback)
+            XCTAssertEqual(((endpoints.first?["peers"] as? [[String: Any]])?.first)?["port"] as? Int, innerPort)
+            var outbounds = object["outbounds"] as? [[String: Any]] ?? []
+            let hops = outbounds.indices.filter { outbounds[$0]["type"] as? String == "shadowsocks" }
+            XCTAssertEqual(hops.count, 1)
+            XCTAssertEqual(outbounds[hops[0]]["tag"] as? String, "ss-r-m")
+            XCTAssertEqual(outbounds[hops[0]]["server"] as? String, "149.22.83.102")
+            XCTAssertEqual(outbounds[hops[0]]["network"] as? String, "udp")
+            XCTAssertTrue(outbounds.contains { $0["type"] as? String == "direct" && $0["tag"] as? String == "direct" })
+            // The one change to the compiler's outbounds: the hop's public address is the loopback relay (nothing here dials
+            // the internet). Its rules, resolvers, final route and Direct outbound run as written; only the tun, which needs
+            // root, is replaced by a probe inbound, and the log made readable.
+            outbounds[hops[0]]["server"] = loopback
+            var run = object
+            run["outbounds"] = outbounds
+            run["inbounds"] = [["type": "mixed", "tag": "probe", "listen": loopback, "listen_port": probe]]
+            run["log"] = logging
+            XCTAssertEqual((run["route"] as? [String: Any])?["final"] as? String, "r-m")
+            return (config, run)
+        }
+        func request(_ port: Int) -> (Int32, String) {
+            EngineSim.command("/usr/bin/curl", ["-sS", "--noproxy", "", "--max-time", "3", "-w", "\n%{http_code}",
+                                                "--proxy", "socks5://\(loopback):\(port)", "http://\(serverIP):\(target.port)/d2"])
+        }
+
+        let server = try EngineSim.startUnmodified(relay, engine: engine, target: target)
+        defer { server.stop() }
+        let live = try EngineSim.startUnmodified(try compiled(hopPassword: password, probe: ports[2]).run, engine: engine, target: target)
+        defer { live.stop() }
+        let (status, response) = request(ports[2])
+        XCTAssertEqual(status, 0, "\(response)\n\(EngineSim.tail(live.logText()))\n\(EngineSim.tail(server.logText()))")
+        XCTAssertEqual(response, "ok\n200")
+        XCTAssertEqual(target.hits, 1)
+        let log = live.logText()
+        XCTAssertTrue(log.contains("outbound/shadowsocks[ss-r-m]: outbound packet connection to \(loopback):\(innerPort)"), EngineSim.tail(log))
+        XCTAssertTrue(log.contains("received handshake response"), EngineSim.tail(log))
+        XCTAssertTrue(server.logText().contains("inbound/shadowsocks[ss-in]: inbound packet connection to \(loopback):\(innerPort)"), EngineSim.tail(server.logText()))
+        // The probe was handled by the route's own tunnel, never by Direct.
+        XCTAssertTrue(log.contains("endpoint/wireguard[r-m]: outbound connection to \(serverIP):\(target.port)"), EngineSim.tail(log))
+        XCTAssertFalse(log.contains("outbound/direct["), EngineSim.tail(log))
+        live.stop()
+
+        // The same config with a wrong hop password reaches nothing: the packets really go through the hop.
+        let wrong = try EngineSim.startUnmodified(try compiled(hopPassword: UUID().uuidString, probe: ports[3]).run, engine: engine, target: target)
+        defer { wrong.stop() }
+        let (code, refused) = request(ports[3])
+        XCTAssertGreaterThan(code, 0)
+        XCTAssertTrue(refused.hasSuffix("\n000"), refused)
+        XCTAssertEqual(target.hits, 1)
+        let wrongLog = wrong.logText()
+        XCTAssertFalse(wrongLog.contains("received handshake response"))
+        XCTAssertTrue(wrongLog.contains("endpoint/wireguard[r-m]: outbound connection to \(serverIP):\(target.port)"), EngineSim.tail(wrongLog))
+        XCTAssertFalse(wrongLog.contains("outbound/direct["), EngineSim.tail(wrongLog))
+    }
+
     // MARK: - Where a connection goes
 
     func testAnAppOnAVpnRouteLeavesThroughThatRoutesTunnel() throws {

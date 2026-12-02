@@ -132,7 +132,7 @@ nonisolated struct SsHop: Codable, Hashable, Sendable {
     private static let methods: Set<String> = ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"]
 
     var valid: Bool {
-        Catalog.Entry.publicIPv4(server) && !server.hasPrefix("192.0.0.") && (1...65535).contains(port)
+        ConfigVet.ssServer(server) && (1...65535).contains(port)
             && Self.methods.contains(method) && !password.isEmpty
     }
 }

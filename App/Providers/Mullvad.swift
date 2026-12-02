@@ -132,13 +132,8 @@ nonisolated struct Mullvad: Provider {
         let port: Int
     }
 
-    // The ordinary IPv4 check already excludes local, shared, benchmarking, multicast and reserved ranges.
-    // Android also excludes the IETF protocol assignments and documentation ranges for Shadowsocks ingress.
-    private static let ssExcludedPrefixes = ["192.0.0.", "192.0.2.", "198.51.100.", "203.0.113."]
-
-    static func ssAddress(_ ip: String) -> Bool {
-        Catalog.Entry.publicIPv4(ip) && !ssExcludedPrefixes.contains { ip.hasPrefix($0) }
-    }
+    /// The one Shadowsocks address rule, shared with the saved hop and the extension's check (`ConfigVet.ssServer`).
+    static func ssAddress(_ ip: String) -> Bool { ConfigVet.ssServer(ip) }
 
     private static func dedicatedIngress(_ relay: Relay) -> [String] {
         var seen = Set<String>()

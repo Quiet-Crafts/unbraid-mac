@@ -70,7 +70,8 @@ nonisolated enum ConfigVet {
 
     private static let outbounds: [String: [String: Field]] = [
         "direct": fields("type", "tag"),
-        "shadowsocks": fields("type", "tag", "server", "server_port", "method", "password", "plugin", "plugin_opts"),
+        // `network` is only ever the UDP hop of a disguised WireGuard tunnel (`ssHop`): an imported server never has one.
+        "shadowsocks": fields("type", "tag", "server", "server_port", "method", "password", "plugin", "plugin_opts", "network"),
         // A proxy server route: SOCKS version 5, its login when it has one. Never in a sealed copy (`sealable`).
         "socks": fields("type", "tag", "server", "server_port", "version", "username", "password"),
         // The V2Ray hop of a disguised WireGuard tunnel: VMess over TCP with an HTTP header, as the compiler writes it.
@@ -169,8 +170,12 @@ nonisolated enum ConfigVet {
         // endpoint (Via: its tunnel runs inside that one). V2Ray is never an exit a rule, resolver or the final route can
         // name. A hop is as the compiler writes it: a plain IPv4 server, VMess without encryption over TCP with the HTTP
         // header, nothing else.
-        let hops = outbounds.filter { type($0) == "vmess" }
-        guard hops.allSatisfy(vmessHop), let hopTags = tags(hops) else { throw refused }
+        // Mullvad's Shadowsocks hop is the same kind of detour: UDP only, named for the one WireGuard endpoint that owns it,
+        // and that endpoint's peer is this Mac's own loopback (the engine carries its packets through the hop).
+        let ssHops = outbounds.filter(isSsHop)
+        let hops = outbounds.filter { type($0) == "vmess" } + ssHops
+        guard outbounds.allSatisfy({ type($0) != "shadowsocks" || isSsHop($0) || $0["network"] == nil }),
+              hops.allSatisfy({ type($0) == "vmess" ? vmessHop($0) : ssHop($0) }), let hopTags = tags(hops) else { throw refused }
         let detours = endpoints.compactMap { $0["detour"] }
         guard detours.allSatisfy({ $0 is String }), endpoints.allSatisfy({ $0["detour"] == nil || type($0) == "wireguard" }),
               let endpointTags = tags(endpoints) else { throw refused }
@@ -178,6 +183,18 @@ nonisolated enum ConfigVet {
         let viaDetours = detours.compactMap { $0 as? String }.filter { !hopTags.contains($0) }
         let hopDetours = detours.compactMap { $0 as? String }.filter { hopTags.contains($0) }
         guard hopDetours.count == hops.count, Set(hopDetours) == hopTags,
+              // Each Shadowsocks hop is used by the endpoint it is named for, whose peers all dial loopback on a real port.
+              ssHops.allSatisfy({ hop in
+                  guard let tag = hop["tag"] as? String,
+                        let owner = endpoints.first(where: { $0["detour"] as? String == tag }), type(owner) == "wireguard",
+                        owner["tag"] as? String == String(tag.dropFirst(3)),
+                        let peers = owner["peers"] as? [Any], !peers.isEmpty else { return false }
+                  return peers.allSatisfy { p in
+                      guard let p = (p as? [String: Any]).flatMap(folded), p["address"] as? String == "127.0.0.1",
+                            !isFlag(p["port"]), let port = p["port"] as? Int else { return false }
+                      return (1...65535).contains(port)
+                  }
+              }),
               // Through another WireGuard endpoint: one that exists, is not the endpoint itself, and goes straight out (no
               // detour of its own), so a tunnel is inside one other tunnel at most and no loop can form.
               endpoints.allSatisfy({ e in
@@ -511,6 +528,31 @@ nonisolated enum ConfigVet {
               transport["type"] as? String == "http", transport["method"] as? String == "GET", transport["path"] as? String == "/",
               let host = transport["host"] as? [String], host.count == 1,
               let headers = (transport["headers"] as? [String: Any]).flatMap(folded), headers.values.allSatisfy({ $0 is String }) else { return false }
+        return true
+    }
+
+    /// The tag the compiler gives a Shadowsocks hop: `ss-` and the WireGuard endpoint's own `r-` tag. An imported server
+    /// keeps the `r-` tag of its route, so no server starts with it.
+    private static func isSsHop(_ o: [String: Any]) -> Bool {
+        (o["type"] as? String)?.lowercased() == "shadowsocks" && (o["tag"] as? String)?.hasPrefix("ss-r-") == true
+    }
+
+    /// The one address rule for a Shadowsocks server (Mullvad's catalogue, a saved hop, and this check): a plain dotted IPv4
+    /// on the internet, and none of the IETF protocol-assignment or documentation ranges either.
+    static func ssServer(_ address: String) -> Bool {
+        ipv4(address) && publicIPv4(address)
+            && !["192.0.0.", "192.0.2.", "198.51.100.", "203.0.113."].contains { address.hasPrefix($0) }
+    }
+
+    /// A Shadowsocks hop as the compiler writes it: UDP to a public IPv4 server on a real port, an AEAD cipher and a
+    /// password, no plugin (a plugin would run a program, and carries TCP).
+    private static func ssHop(_ hop: [String: Any]) -> Bool {
+        guard let tag = hop["tag"] as? String, tag.hasPrefix("ss-r-"), tag.count > 5,
+              let server = hop["server"] as? String, ssServer(server),
+              let port = hop["server_port"] as? Int, !isFlag(hop["server_port"]), (1...65535).contains(port),
+              ["aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305"].contains(hop["method"] as? String ?? ""),
+              let password = hop["password"] as? String, !password.isEmpty,
+              hop["network"] as? String == "udp", hop["plugin"] == nil, hop["plugin_opts"] == nil else { return false }
         return true
     }
 

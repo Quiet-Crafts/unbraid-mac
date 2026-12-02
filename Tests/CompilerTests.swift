@@ -3207,6 +3207,8 @@ extension CompilerTests {
         try add("wireguard-junk", junk, links: LinkPicker.ported(junk, links(junk), step: [:]))
         let disguised = disguising()
         try add("ivpn-disguise", disguised.setup, links: LinkPicker.ported(disguised.setup, disguised.links, step: [:]))
+        let mullvad = mullvading()
+        try add("mullvad-disguise", mullvad.setup, links: LinkPicker.ported(mullvad.setup, mullvad.links, step: [:]))
         let through = viaSetup()
         try add("via", through, links: LinkPicker.ported(through, links(through), step: [:]))
         let hopped = nativeHopSetup()
@@ -4347,5 +4349,184 @@ extension CompilerTests {
         XCTAssertFalse(text.contains("outbound/direct[direct]: outbound connection to proxied.test"), "a proxy app went Direct")
         XCTAssertFalse(text.contains("dns: exchanged proxied.test") && text.contains("=> route(local)"), "a name was asked here")
         XCTAssertFalse(text.contains(Self.proxyPassword))
+    }
+}
+
+// MARK: - Mullvad's Shadowsocks Disguise
+
+extension CompilerTests {
+    private static let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+
+    /// Two Mullvad routes on two relays among the example's, each tunnel carrying a UDP Shadowsocks hop (as the picker
+    /// hands it over with the page's Disguise on): the relay stays the WireGuard peer's address in the link.
+    fileprivate func mullvading(_ on: Bool = true, hop: (String) -> SsHop = { _ in CompilerTests.hop }) -> (setup: Setup, links: [String: Link]) {
+        var s = example
+        for (id, hue) in [("m1", 3), ("m2", 4)] {
+            s.routes.append(Route(id: id, loc: Location(provider: "mullvad", countryId: 0, countryCode: "SE", country: "Sweden"), hue: hue))
+            s.apps["com.\(id)"] = id
+        }
+        if on { s.opts["mullvad"] = ["disguise": "on"] }
+        var all = links(s)
+        for id in ["m1", "m2"] {
+            var peer = Nord.peer(sv(id), key)
+            peer.ss = hop(id)
+            all[id] = .wg(sv(id), peer)
+        }
+        return (s, all)
+    }
+
+    /// Each disguised relay's tunnel goes through its own UDP Shadowsocks hop; the engine and the extension accept it.
+    func testMullvadShadowsocksTunnelGoesThroughUdpHop() throws {
+        let (s, all) = mullvading(true) { id in SsHop(server: id == "m1" ? "149.22.83.102" : "149.22.83.103", port: 8388, method: "aes-256-gcm", password: "pw-\(id)") }
+        let picked = LinkPicker.ported(s, all, step: [:])
+        let c = try compile(s, links: picked)
+        let hops = ((c["outbounds"] as? [[String: Any]]) ?? []).filter { $0["type"] as? String == "shadowsocks" }
+        XCTAssertEqual(hops.compactMap { $0["tag"] as? String }.sorted(), ["ss-r-m1", "ss-r-m2"])
+        for id in ["m1", "m2"] {
+            let e = try XCTUnwrap(endpoints(c).first { $0["tag"] as? String == "r-\(id)" })
+            XCTAssertEqual(e["detour"] as? String, "ss-r-\(id)")
+            XCTAssertEqual(e["mtu"] as? Int, 1280)
+            XCTAssertNil(e["junk"])
+            let peer = try XCTUnwrap((e["peers"] as? [[String: Any]])?.first)
+            XCTAssertEqual(peer["address"] as? String, "127.0.0.1", "the peer is the hop's far end, as the engine sees it")
+            XCTAssertEqual(peer["port"] as? Int, 51820, "the relay's own WireGuard port")
+            let hop = try XCTUnwrap(hops.first { $0["tag"] as? String == "ss-r-\(id)" })
+            XCTAssertEqual(hop["server"] as? String, id == "m1" ? "149.22.83.102" : "149.22.83.103")
+            XCTAssertEqual(hop["server_port"] as? Int, 8388)
+            XCTAssertEqual(hop["method"] as? String, "aes-256-gcm")
+            XCTAssertEqual(hop["password"] as? String, "pw-\(id)")
+            XCTAssertEqual(hop["network"] as? String, "udp")
+            XCTAssertNil(hop["plugin"])
+            XCTAssertNil(hop["detour"])
+            // The hop only ever carries the tunnel: no rule, final route or resolver names it.
+            XCTAssertFalse(rules(c).contains { outbound($0) == "ss-r-\(id)" })
+            XCTAssertNotEqual(final(c), "ss-r-\(id)")
+            XCTAssertFalse(dnsServers(c).contains { $0["detour"] as? String == "ss-r-\(id)" })
+        }
+        XCTAssertEqual(endpoints(c).filter { $0["detour"] != nil }.count, 2, "no other tunnel has a hop")
+        // The loopback address lives in the engine's config only: the relay is still the link's own endpoint.
+        for id in ["m1", "m2"] {
+            guard case .wg(_, let peer, _, _)? = picked[id] else { return XCTFail("no tunnel") }
+            XCTAssertEqual(peer.endpoint, "\(sv(id).ip):51820")
+            XCTAssertEqual(peer.mtu, 1280)
+            XCTAssertEqual(peer.junk, 0)
+        }
+        // Off, the same links are plain: no hop, no detour, the relay itself.
+        let (plain, plainLinks) = mullvading(false)
+        let p = try compile(plain, links: LinkPicker.ported(plain, plainLinks, step: [:]))
+        XCTAssertFalse(endpoints(p).contains { $0["detour"] != nil })
+        XCTAssertFalse(((p["outbounds"] as? [[String: Any]]) ?? []).contains { $0["type"] as? String == "shadowsocks" })
+        let plainPeer = try XCTUnwrap((endpoints(p).first { $0["tag"] as? String == "r-m1" }?["peers"] as? [[String: Any]])?.first)
+        XCTAssertEqual(plainPeer["address"] as? String, sv("m1").ip)
+    }
+
+    /// The port setting never moves a disguised tunnel: it keeps the relay's own port, whatever the page says.
+    func testMullvadShadowsocksIgnoresPortAndEntrySettings() throws {
+        let (base, all) = mullvading()
+        var s = base
+        s.opts["mullvad"]?["port"] = "443"
+        s.opts["mullvad"]?["junk"] = "on"
+        s.opts["mullvad"]?["mtu"] = "1420"
+        let picked = LinkPicker.ported(s, all, step: ["m1": 3])
+        guard case .wg(_, let peer, _, _)? = picked["m1"] else { return XCTFail("no tunnel") }
+        XCTAssertEqual(peer.endpoint, "\(sv("m1").ip):51820")
+        XCTAssertEqual(peer.mtu, 1280)
+        XCTAssertEqual(peer.junk, 0)
+        XCTAssertEqual(peer.ss, Self.hop)
+    }
+
+    /// Routes on one relay, one key and one hop are one tunnel; a different hop to the same relay and key is a clash the
+    /// compiler refuses, never two tunnels with one WireGuard identity.
+    func testMullvadShadowsocksHopsShareOnlyWhenIdentical() throws {
+        var s = example
+        s.routes.append(Route(id: "m1", loc: Location(provider: "mullvad", countryId: 0, countryCode: "SE", country: "Sweden"), hue: 3))
+        s.routes.append(Route(id: "m2", loc: Location(provider: "mullvad", countryId: 0, countryCode: "SE", country: "Sweden"), hue: 4))
+        s.apps["com.m1"] = "m1"; s.apps["com.m2"] = "m2"
+        s.opts["mullvad"] = ["disguise": "on"]
+        var peer = Nord.peer(sv("m1"), key)
+        peer.ss = Self.hop
+        var all = links(s)
+        all["m1"] = .wg(sv("m1"), peer)
+        all["m2"] = .wg(sv("m1"), peer)
+        let tags = try Compiler.shared(s, all)
+        XCTAssertEqual(tags["m1"], tags["m2"])
+        let c = try compile(s, links: LinkPicker.ported(s, all, step: [:]))
+        XCTAssertEqual(((c["outbounds"] as? [[String: Any]]) ?? []).filter { $0["type"] as? String == "shadowsocks" }.count, 1)
+        // Any part of the hop makes another tunnel (and, on one relay and key, a clash).
+        let route = try XCTUnwrap(s.route("m1"))
+        for change in [{ (h: inout SsHop) in h.server = "149.22.83.103" }, { $0.port = 8389 }, { $0.method = "chacha20-ietf-poly1305" }, { $0.password = "other-password" }] as [(inout SsHop) -> Void] {
+            var other = peer
+            change(&other.ss!)
+            XCTAssertNotEqual(Compiler.linkKey(route, .wg(sv("m1"), peer)), Compiler.linkKey(route, .wg(sv("m1"), other)))
+            var clash = all
+            clash["m2"] = .wg(sv("m1"), other)
+            XCTAssertEqual(Compiler.clashes(s, clash), ["m2"])
+            XCTAssertThrowsError(try Compiler.shared(s, clash))
+        }
+        // The password is never in the key itself.
+        XCTAssertFalse(Compiler.linkKey(route, .wg(sv("m1"), peer)).contains("test-password"))
+        // A plain imported tunnel and a disguised one to one relay with one key clash, in either order.
+        var plain = peer
+        plain.ss = nil
+        for first in [true, false] {
+            var t = s
+            t.routes.removeAll { $0.id == "m2" }
+            let imported = Route(id: "imp", wg: plain, hue: 5)
+            t.routes = first ? [imported] + t.routes : t.routes + [imported]
+            t.apps["com.imp"] = "imp"
+            var both = all
+            both["m2"] = nil
+            both["imp"] = .wg(sv("m1"), plain)
+            XCTAssertEqual(Compiler.clashes(t, both).count, 1, "first: \(first)")
+            XCTAssertThrowsError(try Compiler.shared(t, both), "first: \(first)")
+        }
+    }
+
+    /// A hop that can't be compiled safely is refused, never turned into a plain tunnel or a different one.
+    func testMullvadShadowsocksRefusesWhatItCannotCarry() throws {
+        let (s, all) = mullvading()
+        func compiles(_ links: [String: Link], _ setup: Setup? = nil) -> Bool {
+            (try? Compiler.compile(Compiler.Input(setup: setup ?? s, links: links, apps: patterns(setup ?? s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil))) != nil
+        }
+        func change(_ f: (inout WgPeer) -> Void) -> [String: Link] {
+            var links = all
+            if case .wg(let server, var peer, let ports, let entries) = links["m1"]! { f(&peer); links["m1"] = .wg(server, peer, ports: ports, entries: entries) }
+            return links
+        }
+        XCTAssertTrue(compiles(all))
+        // The relay's own port, as digits: nothing else is a port to send a hop to.
+        for endpoint in ["10.9.1.1", "10.9.1.1:", "10.9.1.1:0", "10.9.1.1:65536", "10.9.1.1:+1", "10.9.1.1:x"] {
+            XCTAssertFalse(compiles(change { $0.endpoint = endpoint }), endpoint)
+        }
+        // A hop the server data can't make into a valid one.
+        for bad in [SsHop(server: "203.0.113.5", port: 8388, method: "aes-256-gcm", password: "p"), SsHop(server: "192.0.0.8", port: 8388, method: "aes-256-gcm", password: "p"),
+                    SsHop(server: "10.0.0.1", port: 8388, method: "aes-256-gcm", password: "p"), SsHop(server: "vpn.example", port: 8388, method: "aes-256-gcm", password: "p"),
+                    SsHop(server: "149.22.83.102", port: 0, method: "aes-256-gcm", password: "p"), SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-cfb", password: "p"),
+                    SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "")] {
+            XCTAssertFalse(compiles(change { $0.ss = bad }), "\(bad)")
+        }
+        // Disguise on and no hop is never a plain tunnel; a second kind of hop is never compiled beside it.
+        XCTAssertFalse(compiles(change { $0.ss = nil }))
+        XCTAssertFalse(compiles(change { $0.vmess = Vmess(server: "149.22.83.102", port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98") }))
+    }
+
+    /// Via and the Shadowsocks hop are never combined, at either end and not by the provider's own multi-hop.
+    func testMullvadShadowsocksAndViaAreRefusedTogether() throws {
+        let (base, all) = mullvading()
+        var s = base
+        s.routes[s.routes.firstIndex { $0.id == "m1" }!].via = "it"
+        func compiles(_ s: Setup, _ links: [String: Link]) -> Bool {
+            (try? Compiler.compile(Compiler.Input(setup: s, links: links, apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil))) != nil
+        }
+        XCTAssertFalse(compiles(s, all))
+        var t = mullvading().setup
+        t.routes[t.routes.firstIndex { $0.id == "it" }!].via = "m1"
+        XCTAssertFalse(compiles(t, mullvading().links))
+        // The provider's multi-hop (an entry address) is its own tunnel: the hop can't ride on it either.
+        var (u, hopped) = mullvading()
+        if case .wg(let server, var peer, let ports, let entries) = hopped["m1"]! { peer.hopPort = 2049; peer.hopEntry = "10.9.7.7"; hopped["m1"] = .wg(server, peer, ports: ports, entries: entries) }
+        u.routes[u.routes.firstIndex { $0.id == "m1" }!].via = "m2"
+        u.routes[u.routes.firstIndex { $0.id == "m1" }!].viaNative = true
+        XCTAssertFalse(compiles(u, hopped))
     }
 }
