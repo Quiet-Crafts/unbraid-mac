@@ -1337,7 +1337,7 @@ extension MullvadTests {
         let a = Mullvad.Account(account: "1", privateKey: "k", ipv4Address: "10.0.0.1/32", deviceId: "d")
         guard case .wg(_, _, let ports, _) = try Mullvad.link(list, Location(provider: "mullvad", countryCode: "NL"), a) else { return XCTFail() }
         XCTAssertEqual(ports, [51820, 53, 123, 4500])
-        XCTAssertEqual(p.linkOptions.map(\.key), ["adult", "gambling", "social", "owned", "port"])
+        XCTAssertEqual(p.linkOptions.map(\.key), ["adult", "gambling", "social", "owned", "port", "disguise"])
     }
 
     /// A list read anywhere decides which kept servers suit "owned servers only": unknown or rented ones don't.
@@ -1382,4 +1382,174 @@ private final class Counter: @unchecked Sendable {
     private var n = 0
     func bump() { lock.lock(); n += 1; lock.unlock() }
     var count: Int { lock.lock(); defer { lock.unlock() }; return n }
+}
+
+/// Mullvad Disguise (Shadowsocks), D4: the toggle, the words for an installed route, and the setup format that keeps an
+/// older build from reading a Shadowsocks setup as plain WireGuard.
+final class MullvadShadowsocksUiAndFormatTests: XCTestCase {
+    /// The newest format 1.4.2 reads. Its decoder refuses `version > 7` (`Setup.Newer`) and a backup the same way
+    /// (`Backup.read`), both before anything is read in part, so the file is neither copied as ".bad" nor written over.
+    private let v142 = 7
+    private let hop = SsHop(server: "149.22.83.102", port: 8388, method: "aes-256-gcm", password: "test-password")
+    private let server = Server(name: "se1", host: "se1.example", ip: "203.0.113.10", publicKey: "pub", load: 0)
+
+    private func route(_ id: String, _ provider: String = "mullvad") -> Route {
+        Route(id: id, loc: Location(provider: provider, countryCode: "SE"))
+    }
+    private func peer(ss: SsHop? = nil, vmess: Vmess? = nil) -> WgPeer {
+        var p = WgPeer(name: "se1", privateKey: "priv", address: ["10.5.0.2/32"], publicKey: "pub", endpoint: "203.0.113.10:51820", allowedIps: ["0.0.0.0/0"])
+        p.ss = ss; p.vmess = vmess
+        return p
+    }
+    private func encoded(_ s: Setup) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any])
+    }
+    private func setup(_ opts: [String: [String: String]]) -> Setup {
+        Setup(routes: [route("m"), route("v", "ivpn")], defaultRoute: "m", apps: [:], opts: opts)
+    }
+
+    // MARK: A6 · the toggle
+
+    func testMullvadOffersAnAdvancedDisguiseToggleThatIsOffByDefault() throws {
+        let option = try XCTUnwrap(Providers.get("mullvad")?.option("disguise"))
+        XCTAssertEqual(option.label, "Disguise")
+        XCTAssertEqual(option.defaultValue, "off")
+        XCTAssertTrue(option.advanced)
+        XCTAssertTrue(option.affectsCountries)
+        guard case .toggle = option.kind else { return XCTFail("not a toggle") }
+        XCTAssertTrue(option.accepts("on") && option.accepts("off"))
+        XCTAssertFalse(option.accepts("shadowsocks"), "the toggle writes on or off; Android's words are only read")
+        XCTAssertTrue(option.help.contains("Shadowsocks"))
+        XCTAssertEqual(Providers.get("mullvad")?.linkOptions.map(\.key), ["adult", "gambling", "social", "owned", "port", "disguise"])
+    }
+
+    func testTheMullvadToggleReadsAsOnForTheAndroidWordOnly() {
+        XCTAssertEqual(setup([:]).opt("mullvad", "disguise"), "off")
+        XCTAssertEqual(setup(["mullvad": ["disguise": "on"]]).opt("mullvad", "disguise"), "on")
+        XCTAssertEqual(setup(["mullvad": ["disguise": "shadowsocks"]]).opt("mullvad", "disguise"), "on")
+        XCTAssertEqual(setup(["mullvad": ["disguise": "v2ray"]]).opt("mullvad", "disguise"), "off")
+    }
+
+    func testKeepIvpnDisguiseControlIsAsItWas() throws {
+        let option = Providers.get("ivpn")!.linkOptions.first { $0.key == "disguise" }
+        XCTAssertEqual(option?.label, "Disguise")
+        XCTAssertEqual(option?.defaultValue, "off")
+        XCTAssertEqual(option?.advanced, true)
+        XCTAssertEqual(option?.affectsCountries, false)
+        XCTAssertEqual(option?.help, "Wraps the tunnel in V2Ray so it looks like ordinary web traffic, for networks that block VPNs. A little slower. A server without it stays off")
+        XCTAssertEqual(Providers.get("ivpn")?.linkOptions.map(\.key), ["list", "hardcore", "port", "disguise"])
+    }
+
+    // MARK: A6 · the words for an installed route
+
+    func testALiveShadowsocksRouteSaysSoAndABlockedOrPendingOneDoesNot() {
+        var s = setup(["mullvad": ["disguise": "on"]])
+        s.apps["app"] = "m"
+        let live = Compiler.Input(setup: s, links: ["m": .wg(server, peer(ss: hop))], apps: [:], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(live, blocked: [:]), ["m"])
+        XCTAssertTrue(place(s.routes[0], [:], shadowsocks: ["m"]).hasSuffix(" · through Shadowsocks"))
+        XCTAssertFalse(place(s.routes[0], [:], shadowsocks: []).contains("Shadowsocks"))
+        XCTAssertFalse(place(s.routes[0], [:], shadowsocks: ["other"]).contains("Shadowsocks"))
+        // Held back by the picker: no link, or the route is in the blocked list.
+        XCTAssertEqual(RouteText.shadowsocks(live, blocked: ["m": "waiting"]), [])
+        XCTAssertEqual(RouteText.shadowsocks(Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid", socks5: [:]), blocked: [:]), [])
+        // A plain tunnel left running while the toggle was just turned on, or a hop under a toggle that is off.
+        let plain = Compiler.Input(setup: s, links: ["m": .wg(server, peer())], apps: [:], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(plain, blocked: [:]), [])
+        let off = Compiler.Input(setup: setup([:]), links: ["m": .wg(server, peer(ss: hop))], apps: [:], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(off, blocked: [:]), [])
+        XCTAssertEqual(RouteText.shadowsocks(nil, blocked: [:]), [])
+    }
+
+    /// The label follows the routes the compiler builds a tunnel for: a route only the proxy's host app used is dropped
+    /// (that app goes Direct while the proxy runs), so it must not claim a hop.
+    func testARouteTheCompilerDroppedForTheProxyHostAppHasNoLabel() {
+        let owner = "org.mozilla.firefox"
+        let proxy = Socks5Profile(name: "Office proxy", host: "127.0.0.1", port: 1080, item: "4E81C740-5D00-499E-B09D-1782DBA6BE80", proxyApp: owner)
+        var s = Setup(routes: [route("m"), Route(id: "office", socks5: proxy)], defaultRoute: DIRECT, apps: [owner: "m", "office-client": "office"],
+                      opts: ["mullvad": ["disguise": "on"]])
+        let links: [String: Link] = ["m": .wg(server, peer(ss: hop))]
+        let input = Compiler.Input(setup: s, links: links, apps: [owner: ["firefox"]], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(input, blocked: [:]), [], "the proxy runs, its host app goes Direct, nothing uses the route")
+        s.apps["office-client"] = nil
+        let free = Compiler.Input(setup: s, links: links, apps: [owner: ["firefox"]], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(free, blocked: [:]), ["m"])
+        // An unused route is never described either.
+        s.apps = [:]
+        XCTAssertEqual(RouteText.shadowsocks(Compiler.Input(setup: s, links: links, apps: [:], selfPattern: "unbraid", socks5: [:]), blocked: [:]), [])
+    }
+
+    func testKeepAnIvpnRouteNeverSaysShadowsocksAndPlacesReadAsBefore() {
+        let s = setup(["ivpn": ["disguise": "on"], "mullvad": ["disguise": "on"]])
+        let vmess = Vmess(server: "149.22.83.99", port: 80, uuid: "27de860d-5601-412d-8b71-baa048a94b98")
+        let input = Compiler.Input(setup: s, links: ["v": .wg(server, peer(vmess: vmess))], apps: [:], selfPattern: "unbraid", socks5: [:])
+        XCTAssertEqual(RouteText.shadowsocks(input, blocked: [:]), [])
+        let r = s.routes[0]
+        XCTAssertEqual(place(r, [:]), place(r, [:], tcp: [], routes: [], name: nil, shadowsocks: []))
+        XCTAssertFalse(place(r, [:]).contains("Shadowsocks"))
+    }
+
+    // MARK: A7 · format 8 only for Shadowsocks
+
+    func testShadowsocksModeIsWrittenAsFormat8EvenWithoutAMullvadRoute() throws {
+        for value in ["on", "shadowsocks"] {
+            let s = setup(["mullvad": ["disguise": value]])
+            XCTAssertEqual(s.format, 8, value)
+            XCTAssertEqual(try encoded(s)["version"] as? Int, 8, value)
+            XCTAssertEqual(Setup(routes: [], defaultRoute: DIRECT, apps: [:], opts: ["mullvad": ["disguise": value]]).format, 8, "no Mullvad route yet")
+            // Round trip: both words come back as "on", at format 8.
+            let back = try JSONDecoder().decode(Setup.self, from: JSONEncoder().encode(s))
+            XCTAssertEqual(back.opts["mullvad"]?["disguise"], "on")
+            XCTAssertEqual(back.format, 8)
+            XCTAssertEqual((try encoded(s)["opts"] as? [String: [String: String]])?["mullvad"]?["disguise"], "on")
+        }
+    }
+
+    func testKeepEverythingElseKeepsItsOldFormat() throws {
+        // IVPN's disguise, in either spelling it reads, and imported ss:// servers.
+        XCTAssertEqual(setup(["ivpn": ["disguise": "on"]]).format, 1)
+        XCTAssertEqual(setup(["ivpn": ["disguise": "v2ray"]]).format, 1)
+        // Off, absent, and an alias that belongs to the other provider.
+        XCTAssertEqual(setup(["mullvad": ["disguise": "off"]]).format, 1)
+        XCTAssertEqual(setup([:]).format, 1)
+        XCTAssertEqual(setup(["mullvad": ["disguise": "v2ray"]]).format, 1)
+        XCTAssertEqual(setup(["ivpn": ["disguise": "shadowsocks"]]).format, 1)
+        XCTAssertEqual(setup(["mullvad": ["disguise": "nonsense"]]).format, 1)
+        var s = setup([:])
+        s.routes.append(Route(id: "i", ss: SsProfile(name: "x", server: "198.51.100.1", port: 8388, method: "aes-256-gcm", password: "pw")))
+        XCTAssertEqual(s.format, 1)
+        // The existing higher numbers stay: a Via is 4 whatever the disguise says about IVPN.
+        var via = setup(["ivpn": ["disguise": "on"]])
+        via.routes[0].via = "v"
+        XCTAssertEqual(via.format, 4)
+        // And Shadowsocks takes precedence over them.
+        via.opts["mullvad"] = ["disguise": "on"]
+        XCTAssertEqual(via.format, 8)
+    }
+
+    func testAnOlderReaderRefusesAShadowsocksSetupAndBackupButNotTheOthers() throws {
+        let on = setup(["mullvad": ["disguise": "on"]])
+        let ivpn = setup(["ivpn": ["disguise": "on"]])
+        // The setup file: what 1.4.2 compares with its own format (7).
+        XCTAssertGreaterThan(try XCTUnwrap(encoded(on)["version"] as? Int), v142)
+        XCTAssertLessThanOrEqual(ivpn.format, v142)
+        XCTAssertGreaterThan(Setup.format, v142, "this build reads what it writes")
+        XCTAssertNoThrow(try JSONDecoder().decode(Setup.self, from: JSONEncoder().encode(on)))
+        // The backup carries the same number in its setup, which 1.4.2 refuses as newer, whole.
+        func version(_ s: Setup) throws -> Int? {
+            let top = try XCTUnwrap(JSONSerialization.jsonObject(with: Backup.export(s, app: "1.5.0", created: .now, keys: false)) as? [String: Any])
+            return (top["mac"] as? [String: Any])?["version"] as? Int
+        }
+        XCTAssertEqual(try version(on), 8)
+        XCTAssertNil(try version(ivpn), "an IVPN backup reads exactly as before")
+        XCTAssertNoThrow(try Backup.read(Backup.export(on, app: "1.5.0", created: .now, keys: false)))
+        XCTAssertNoThrow(try Backup.read(Backup.export(ivpn, app: "1.5.0", created: .now, keys: false)))
+        // The refusal of a number above the reader's own is never a write or a quarantine: StoreTests
+        // testASetupFromANewerBuildIsNeverSavedOverUntilStartFresh and BackupTests' newer cases hold it for any number.
+        var above = try XCTUnwrap(JSONSerialization.jsonObject(with: Backup.export(on, app: "1.5.0", created: .now, keys: false)) as? [String: Any])
+        var mac = try XCTUnwrap(above["mac"] as? [String: Any])
+        mac["version"] = Setup.format + 1
+        above["mac"] = mac
+        XCTAssertThrowsError(try Backup.read(JSONSerialization.data(withJSONObject: above))) { XCTAssertEqual($0 as? Backup.Failure, .newer) }
+    }
 }

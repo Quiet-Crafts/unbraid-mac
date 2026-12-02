@@ -519,13 +519,18 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
 
     /// The newest saved format this build reads. 1: everything before websites (no number written). 2: websites. 4: a
     /// route with a Via (the number the Android app writes for it; 3 is its own, for websites and Block). 7: a proxy server
-    /// route (Android's number for its own; 5 and 6 are Android's too).
-    static let format = 7
+    /// route (Android's number for its own; 5 and 6 are Android's too). 8: Mullvad's Shadowsocks disguise is on (Android's
+    /// 8 is its own; a build that reads 7 refuses it, so it never runs that setup's Mullvad routes as plain WireGuard).
+    static let format = 8
     /// The format a setup is written in: the lowest that holds what it has, so a setup without websites still opens in
     /// a build from before them, and one with them is refused there by a build that knows to check. A Via is 4: an older
     /// build would send that route straight to its server, so it refuses the file instead. A proxy server is 7: an older
     /// build reads a route of a kind it doesn't know as a provider route (its `loc`), and would send its apps there.
+    /// Mullvad's Shadowsocks mode is 8 and wins over the rest, with or without a Mullvad route yet: an older build would
+    /// read the toggle as an option it doesn't know and run plain WireGuard. IVPN's disguise, a mismatched alias and an
+    /// imported `ss://` server keep the number they had.
     var format: Int {
+        if opts.keys.contains(where: { disguiseMode($0) == .shadowsocks }) { return 8 }
         if routes.contains(where: { $0.socks5 != nil }) { return 7 }
         if routes.contains(where: { $0.via != nil }) { return 4 }
         let pending = [pendingSwitch?.switched, pendingSwitch?.previous, pendingSwitch?.before].compactMap { $0 }

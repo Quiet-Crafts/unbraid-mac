@@ -29,6 +29,9 @@ nonisolated struct VpnState: Equatable, Sendable {
     var answering: [String] = []
     /// Automatic routes that switched to OpenVPN TCP on this network (`AutoProtocol`): shown as "Using OpenVPN TCP".
     var autoTcp: [String] = []
+    /// Routes whose installed tunnel runs behind a Shadowsocks hop (`RouteText.shadowsocks`), said as "through Shadowsocks".
+    /// A route that is blocked is left out when it is shown (`shadowsocksRoutes`).
+    var shadowsocks: [String] = []
     var error: String?
     var tsLoginUrl: String?
     var tsState: String?
@@ -37,6 +40,9 @@ nonisolated struct VpnState: Equatable, Sendable {
     var pausedUntil: Date?
     var pausedAt = Date.distantPast
     var runState = RunState()
+
+    /// The routes to describe as "through Shadowsocks": installed with the hop, the tunnel up, and not held back.
+    var shadowsocksRoutes: [String] { phase == .on ? shadowsocks.filter { blocked[$0] == nil } : [] }
 }
 
 /// The brain of the VPN: picks a server for every route, compiles the engine config, starts the tunnel, applies
@@ -165,6 +171,8 @@ final class Connection {
     private func syncAutoTcp() {
         let now = AutoProtocol.routes.filter { id in if case .ovpn = links[id] { true } else { false } }.sorted()
         if now != state.autoTcp { state.autoTcp = now }
+        let hop = RouteText.shadowsocks(committed?.input, blocked: [:])
+        if hop != state.shadowsocks { state.shadowsocks = hop }
     }
     private var applied: Setup? { committed?.accounts == nil ? nil : running }
     private var appliedAccounts: [String: String] { committed?.accounts ?? [:] }
@@ -612,7 +620,8 @@ final class Connection {
                         retry.clear(); pauseRetry.clear(); stopAdopting()
                         pausedInput = nil; pausedProfile = nil
                         store.pause = nil
-                        state = VpnState(phase: .on, since: .now, servers: links.mapValues(\.server), blocked: picked.blocked.mapValues(\.text))
+                        state = VpnState(phase: .on, since: .now, servers: links.mapValues(\.server), blocked: picked.blocked.mapValues(\.text),
+                                         shadowsocks: RouteText.shadowsocks(committed?.input, blocked: [:]))
                         scheduleRoutes(picked.blocked, revision: revision())
                         startWatching()
                         break
@@ -2386,6 +2395,7 @@ final class Connection {
             committed?.held = true
             state.phase = .on
             state.servers = [:]
+            state.shadowsocks = []
             state.error = Self.held
             return .held
         }
@@ -2416,6 +2426,7 @@ final class Connection {
         guard g == generation else { return .blocking }
         state.phase = .on
         state.servers = [:]
+        state.shadowsocks = []
         state.error = "\(failure) \(Self.blocking)"
         armRouteRetry()
         // Once: a deny-all put back after another failure, or changed with the setup, says nothing new.
@@ -3558,7 +3569,8 @@ final class Connection {
                 stopAdopting()
                 retry.clear()
                 cancelResume()
-                state = VpnState(phase: .on, since: tunnel.connectedSince ?? .now, servers: r.links.mapValues(\.server), blocked: r.blocked.mapValues(\.text))
+                state = VpnState(phase: .on, since: tunnel.connectedSince ?? .now, servers: r.links.mapValues(\.server), blocked: r.blocked.mapValues(\.text),
+                                 shadowsocks: RouteText.shadowsocks(committed?.input, blocked: [:]))
                 scheduleRoutes(r.blocked, revision: revision())
                 settle(g)
                 startWatching()

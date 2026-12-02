@@ -130,6 +130,11 @@ nonisolated struct ProviderOption: Hashable, Sendable {
     /// IVPN: the WireGuard tunnel goes inside V2Ray, which looks like ordinary web traffic (for networks that block VPNs).
     static let disguise = ProviderOption(key: "disguise", label: "Disguise", kind: .toggle, defaultValue: "off", advanced: true,
         help: "Wraps the tunnel in V2Ray so it looks like ordinary web traffic, for networks that block VPNs. A little slower. A server without it stays off")
+    /// Mullvad: the WireGuard tunnel goes inside one UDP Shadowsocks hop (Mullvad's own Anti-censorship option). It stores
+    /// "on" like IVPN's; the mode comes from the provider (`Setup.disguiseMode`).
+    static let disguiseShadowsocks = ProviderOption(key: "disguise", label: "Disguise", kind: .toggle, defaultValue: "off", advanced: true,
+        help: "Wraps the tunnel in Shadowsocks so it looks like ordinary traffic, for networks that block VPNs. Needs UDP. A little slower. A server without it stays off",
+        affectsCountries: true)
     static let limit = ProviderOption(key: "limit", label: "Your plan's limit", kind: .number(1...999), defaultValue: "", advanced: true, affectsLinks: false)
 }
 
@@ -428,6 +433,7 @@ nonisolated extension Provider {
             result += [("adult", "Adult content"), ("gambling", "Gambling"), ("social", "Social media")].map { ProviderOption(key: $0.0, label: $0.1, kind: .toggle, defaultValue: "off", help: "Also blocked while Mullvad blocking is on") }
             result.append(ProviderOption(key: "owned", label: "Mullvad-owned servers only", kind: .toggle, defaultValue: "off", help: "Leaves out servers Mullvad rents. Servers you pinned stay", affectsCountries: true))
             result.append(ProviderOption(key: "port", label: "Port", kind: .choice([.init(value: "auto", label: "Automatic")] + [51820, 53, 123, 4500].map { .init(value: String($0), label: "UDP \($0)") }), defaultValue: "auto", advanced: true, help: "Automatic tries 51820 first, then other ports when a network blocks it"))
+            result.append(.disguiseShadowsocks)
         }
         if id == "ivpn" {
             result.append(ProviderOption(key: "list", label: "Block list", kind: .choice([.init(value: "10.0.254.2|10.0.254.3", label: "Default")]), defaultValue: "10.0.254.2|10.0.254.3"))

@@ -799,6 +799,8 @@ private struct ProviderDetail: View {
         .onChange(of: model.accounts[id] == nil, initial: true) { _, gone in if gone { path.removeAll() } }
     }
 
+    /// Under Mullvad's Disguise: the tunnel runs over one Shadowsocks entry, so the port and junk packets don't apply.
+    static let shadowsocksNote = "While it is on, Port and Junk packets don't apply. If the chosen Shadowsocks entry stops answering, the route waits and tries again; it never falls back to a plain tunnel"
     /// The picker's tag for "Another…": never a value an option saves.
     private static let another = "\u{0}another"
     private struct TypedOption: Identifiable { var option: ProviderOption; var id: String { option.key } }
@@ -823,7 +825,9 @@ private struct ProviderDetail: View {
                 TextField(option.label, text: Binding(get: { s.opt(provider.id, option.key) ?? "" }, set: { model.setOpt(provider.id, option.key, $0, offered: option) })).labelsHidden().accessibilityLabel(option.label)
             }
         case .toggle:
-            SettingsRow(title: option.label, symbol: "slider.horizontal.3") {
+            // Mullvad's Shadowsocks disguise only: what it takes over and what happens when its entry goes quiet.
+            let note = provider.disguiseMode == .shadowsocks && option.key == "disguise" ? Self.shadowsocksNote : nil
+            SettingsRow(title: option.label, caption: note, symbol: "slider.horizontal.3") {
                 Toggle("", isOn: Binding(get: { s.opt(provider.id, option.key) == "on" }, set: { model.setOpt(provider.id, option.key, $0 ? "on" : "off", offered: option) })).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel(option.label)
             }
         }

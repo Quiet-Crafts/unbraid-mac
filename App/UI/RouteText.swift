@@ -7,13 +7,27 @@ let nordGroups: [(key: String?, label: String)] = [
 
 /// The saved Via, if any, followed by the exit details or the kind of own server.
 /// `tcp`: the Automatic routes now on OpenVPN TCP (`VpnState.autoTcp`). `routes`: the setup's, to name a Via entry.
-func place(_ r: Route, _ live: [String: Server], tcp: [String] = [], routes: [Route] = [], name: String? = nil) -> String {
-    let details = placeOnly(r, live, tcp: tcp)
+func place(_ r: Route, _ live: [String: Server], tcp: [String] = [], routes: [Route] = [], name: String? = nil, shadowsocks: [String] = []) -> String {
+    let details = placeOnly(r, live, tcp: tcp, shadowsocks: shadowsocks.contains(r.id))
     guard r.via != nil || r.viaNative else { return details }
     return RouteText.line(name ?? r.name, route: r, routes: routes) + " · " + details
 }
 
 nonisolated enum RouteText {
+    /// Routes whose installed tunnel really runs behind a Shadowsocks hop: the setup is in Shadowsocks mode for the route's
+    /// provider and its installed link carries the hop. A route held back (blocked, or no link yet) or left on a plain
+    /// tunnel is not in it, so the words never promise a disguise that isn't there.
+    static func shadowsocks(_ input: Compiler.Input?, blocked: [String: String]) -> [String] {
+        guard let input else { return [] }
+        // The routes the compiler builds a tunnel for: active (apps, sites or default use them) and not held back.
+        let built = Compiler.gated(input)
+        return built.setup.activeRoutes(tailnet: built.websiteDomain).filter { r in
+            guard !r.imported, blocked[r.id] == nil, !built.blocked.contains(r.id), input.setup.disguiseMode(r.loc.provider) == .shadowsocks,
+                  case .wg(_, let peer, _, _)? = built.links[r.id] else { return false }
+            return peer.hasInstalledDisguise(.shadowsocks)
+        }.map(\.id).sorted()
+    }
+
     static func line(_ base: String, route: Route?, routes: [Route], compact: Bool = false) -> String {
         guard let route else { return base }
         guard let id = route.via else { return route.viaNative ? base + " · Via needs attention" : base }
@@ -68,12 +82,12 @@ nonisolated struct ViaField {
     }
 }
 
-private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String]) -> String {
+private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String], shadowsocks: Bool = false) -> String {
     if let own = r.ownPlace { return own }
     let nord = r.loc.provider == "nord"
     let city = r.loc.pinned?.name ?? r.loc.city ?? live[r.id]?.city.nilIfEmpty ?? "Fastest"
     let tech: String? = nord ? ["openvpn_udp": "OpenVPN", "openvpn_tcp": "OpenVPN TCP"][Nord.tech(r.loc)] : AutoProtocol.label(r, onTcp: tcp, running: live[r.id] != nil)
-    return [r.source, nord ? nordGroups.first { $0.key != nil && $0.key == r.loc.group }?.label : nil, city, tech].compactMap { $0 }.joined(separator: " · ")
+    return [r.source, nord ? nordGroups.first { $0.key != nil && $0.key == r.loc.group }?.label : nil, city, tech, shadowsocks ? "through Shadowsocks" : nil].compactMap { $0 }.joined(separator: " · ")
 }
 
 
