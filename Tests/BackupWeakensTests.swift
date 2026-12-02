@@ -121,6 +121,21 @@ final class BackupWeakensTests: XCTestCase {
         XCTAssertEqual(l.defaultRoute, .toDirect)
     }
 
+    /// A disguised provider route as the current default: the preview's stand-in tunnel carries the hop the compiler
+    /// requires (Mullvad Shadowsocks, IVPN V2Ray), so a restore to Direct is still compared and the warning is said.
+    func testADisguisedDefaultGoingDirectIsStillSaid() throws {
+        for (provider, opts) in [("mullvad", ["disguise": "on"]), ("mullvad", ["disguise": "shadowsocks"]), ("ivpn", ["disguise": "on"])] {
+            let route = Route(id: "d", loc: Location(provider: provider, countryCode: "SE"))
+            let here = Setup(routes: [route], defaultRoute: "d", apps: [:], opts: [provider: opts])
+            var next = here
+            next.defaultRoute = DIRECT
+            let l = try XCTUnwrap(RestoreTraffic.losses(here, next), "\(provider) \(opts)")
+            XCTAssertEqual(l.defaultRoute, .toDirect, "\(provider) \(opts)")
+            let notes = Backup.trafficNotes(l, current: here, filterOff: false)
+            XCTAssertTrue(notes.contains { $0.contains("goes from") && $0.contains("to Direct") }, "\(notes)")
+        }
+    }
+
     /// The tailnet's subtree under saved websites is probed by its apex and a name no saved website in it covers, and
     /// said once, for the closest website above it: a block saved at the usual probe name doesn't hide it, and two
     /// websites above it don't say it twice.

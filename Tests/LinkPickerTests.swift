@@ -681,6 +681,30 @@ final class LinkPickerTests: XCTestCase {
         }
     }
 
+    /// Disguise already on, the only route edited from plain NordVPN to Mullvad (same id): no app or default moves and no
+    /// switch changes, yet the running plain tunnel must stop at once. The interim pick holds the route (no cache), and a
+    /// lookup that then fails leaves it blocked, never on the old tunnel.
+    func testRouteEditedOntoADisguisedProviderIsHeldBeforeTheLookup() async throws {
+        let old = Setup(routes: [Route(id: "1", loc: Location(provider: "nordvpn", countryCode: "SE"))], defaultRoute: "1", apps: [:],
+                        opts: ["mullvad": ["disguise": "on"]])
+        var edited = old
+        edited.routes[0] = Route(id: "1", loc: Location(provider: "mullvad", countryCode: "SE"))
+        XCTAssertTrue(LinkPicker.needsInterim(from: old, to: edited))
+        XCTAssertFalse(LinkPicker.needsInterim(from: edited, to: edited))
+        XCTAssertFalse(LinkPicker.needsInterim(from: edited, to: old), "moving off a disguised provider restricts nothing")
+        var other = edited
+        other.routes[0].loc.countryCode = "NL"
+        XCTAssertFalse(LinkPicker.needsInterim(from: edited, to: other), "a disguised route that stays disguised")
+        let interim = try await LinkPicker.pick(edited, keep: ["1": link(a)], applied: old, appliedAccounts: ["nordvpn": "n"],
+            accounts: ["mullvad": "acc"], last: [:], offline: true) { _ in Fake(best: [self.a], failIfCalled: true, id: "mullvad") }
+        XCTAssertNil(interim.links["1"])
+        XCTAssertEqual(interim.blocked["1"], .waiting)
+        let failed = try await LinkPicker.pick(edited, keep: ["1": link(a)], applied: old, appliedAccounts: ["nordvpn": "n"],
+            accounts: ["mullvad": "acc"], last: [:]) { _ in Fake(best: [self.a], online: false, id: "mullvad") }
+        XCTAssertNil(failed.links["1"], "the old plain tunnel never comes back")
+        XCTAssertNotNil(failed.blocked["1"])
+    }
+
     func testRecoveryRefusesPlainMullvadAndItsViaExit() {
         let entry = Route(id: "entry", loc: Location(provider: "mullvad", countryCode: "SE"))
         let exit = Route(id: "exit", loc: Location(provider: "fake", countryCode: "DE"), via: entry.id)

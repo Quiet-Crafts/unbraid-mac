@@ -107,7 +107,7 @@ nonisolated enum RestoreTraffic {
         for (n, r) in s.routes.enumerated() {
             if LinkPicker.keyLeftOut(r, in: s) { blocked.insert(r.id) }
             else if let l = LinkPicker.imported(r) { links[r.id] = l }
-            else { links[r.id] = standIn(r, n) }
+            else { links[r.id] = standIn(r, n, s) }
         }
         // Routes on a Via (a provider's included) behave as they will: through an entry that has a tunnel, else refused.
         for r in s.activeRoutes where r.via != nil {
@@ -132,11 +132,22 @@ nonisolated enum RestoreTraffic {
     }
 
     /// A WireGuard tunnel of its own for provider route `r`, made up: distinct per route, so no two share one.
-    private static func standIn(_ r: Route, _ n: Int) -> Link {
+    /// With the provider's Disguise on, the tunnel carries the hop the compiler requires, made up the same way: a public
+    /// placeholder address that passes the compiler's checks and is never contacted.
+    private static func standIn(_ r: Route, _ n: Int, _ s: Setup) -> Link {
         func key(_ salt: String) -> String { Data(SHA256.hash(data: Data((salt + r.id).utf8))).base64EncodedString() }
         let host = "198.51.100.\(n % 250 + 1)"
-        let peer = WgPeer(name: r.name, privateKey: key("private"), address: ["10.5.0.2/32"], publicKey: key("public"), endpoint: "\(host):51820",
+        var peer = WgPeer(name: r.name, privateKey: key("private"), address: ["10.5.0.2/32"], publicKey: key("public"), endpoint: "\(host):51820",
                           allowedIps: ["0.0.0.0/0"])
+        switch r.imported ? nil : s.disguiseMode(r.loc.provider) {
+        case .shadowsocks?: peer.ss = SsHop(server: "1.2.3.4", port: 8388, method: "aes-256-gcm", password: "unbraid-check")
+        case .v2ray?:
+            // The compiler takes the hop from what the server offers (`disguise`), as it does for a picked tunnel.
+            let hop = Vmess(server: "1.2.3.4", port: 80, uuid: "00000000-0000-4000-8000-000000000000")
+            peer.vmess = hop
+            peer.disguise = Disguise(vmess: hop, wgPort: 15351)
+        case nil: break
+        }
         return .wg(Server(name: r.name, host: host, ip: host, publicKey: peer.publicKey, load: 0), peer)
     }
 

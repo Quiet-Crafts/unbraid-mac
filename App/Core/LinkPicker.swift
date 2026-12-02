@@ -109,6 +109,12 @@ nonisolated enum LinkPicker {
             // Disguise turned on: a running plain tunnel stops at once (the interim pick puts the disguised one in
             // its place, or holds the route when its server has none) rather than run on plain until the list is read.
             || new.activeRoutes.contains { !$0.imported && old.disguiseMode($0.loc.provider) == nil && new.disguiseMode($0.loc.provider) != nil }
+            // A running route edited onto a provider that needs a disguise (same id, so no app or default moves): its old
+            // tunnel stops at once too, whatever the provider's switch did.
+            || new.activeRoutes.contains { r in
+                guard !r.imported, let mode = new.disguiseMode(r.loc.provider), oldActive.contains(r.id), let was = old.route(r.id) else { return false }
+                return was.imported || old.disguiseMode(was.loc.provider) != mode
+            }
     }
 
     /// The change takes away something the rules running for [old] still allow: an app or the default leaving Direct
