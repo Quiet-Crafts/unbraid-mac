@@ -56,8 +56,8 @@ providers. It needs Android 13 or later.
 - Connection checks watch each provider tunnel and, after repeated failures, try another port or server. Your own
   servers are checked too, and a route that stops answering says so.
 - Send a WireGuard route *Via* another of your routes, or use IVPN's own multi-hop, so no single server sees both
-  your address and where you go. For networks that block VPNs: IVPN *Disguise*, *Junk packets* for WireGuard
-  providers, OpenVPN TCP for AirVPN and NordVPN, and *Automatic* for AirVPN. IVPN connections use a quantum-safe key.
+  your address and where you go. For networks that block VPNs: IVPN *Disguise*, Mullvad *Disguise* (WireGuard through
+  Shadowsocks, on servers that offer it; neither *Disguise* works with *Via* yet), *Junk packets* for WireGuard providers, OpenVPN TCP for AirVPN and NordVPN, and *Automatic* for AirVPN. IVPN connections use a quantum-safe key.
 - Add a SOCKS5 proxy server as a route, on this Mac or elsewhere, for the apps and websites you choose. Its password
   stays in the keychain.
 - A DNS filter of your choice for VPN routes and Direct traffic, plus the provider's own ad and tracker blocking
@@ -119,15 +119,17 @@ connect as soon as an app is assigned to them, even if that app is idle.
 The widget counts all routes it knows aren't answering. If they don't all fit in the widget, open unbraid to see
 the rest.
 
-If an automatic profile switch is refused or blocked, unbraid may wait until you change networks before trying
-again. You can still pick a profile yourself.
+If an automatic profile switch is refused or blocked, unbraid tries again when you change networks or when you add,
+remove or rename a profile. Picking a profile yourself, or using *Save As* from a saved profile, cancels the pending
+retry.
 
 The app needs macOS 26 or later, on a Mac with Apple silicon or an Intel processor. It doesn't update itself: to
 update, quit unbraid, drag the new version from the DMG over the old one and open it. Your setup stays. macOS may ask
 you to allow the updated network extension again, and the VPN reconnects for a moment. Open unbraid once after an
 update before you rely on *Connect on demand*, because a start without the app open uses the copy of your setup that
-the new version saved. Once you add a proxy server, versions before 1.4.1 can't read your settings or a backup of
-them, so going back to an older version means setting up again. *Check for updates* is on unless you turn it off (Settings › About):
+the new version saved. A setup with a SOCKS5 proxy needs unbraid 1.4.1 or
+later. If you plan to go back to 1.4.1, turn off Mullvad
+*Disguise* and save a new backup first: 1.4.1 can't open settings or restore a backup saved while that switch was on. *Check for updates* is on unless you turn it off (Settings › About):
 unbraid looks about once a day for a newer version and tells you in the window and the menu bar when one is out.
 
 ## Questions
@@ -165,6 +167,9 @@ On the Mac, remove the old server's exit routes, including any used by saved pro
 before changing the Tailscale or Headscale server. Check your default route before removing exits or signing out.
 Apps that used those exits switch to the default route, which can be *Direct*. Android removes those routes for
 you if none is a default.
+
+Enter a Headscale server as an HTTPS address without a query string or fragment. unbraid asks before opening a
+sign-in link on a different host or port.
 If you join a different tailnet on the same server with a new auth key, remove the old exit routes first. Changing
 the key keeps them. Saving a different server while the VPN is running restarts it. Wait for the server change to
 finish before restoring a backup with an exit route, or that route can end up on the new server.
@@ -196,13 +201,13 @@ app list can still use your normal connection. So can an app you moved onto a VP
 Direct as the default, if macOS starts the VPN before unbraid saves a fresh copy. See the [security notes](SECURITY.md#starting-with-an-out-of-date-setup) for the local network and
 DNS limits.
 
-### Does IVPN Disguise stay on after a connection problem?
+### Does Disguise stay on after a connection problem?
 
-If a setup change fails and unbraid goes back to the previous setup, it blocks routes that now need Disguise and
+This applies to both IVPN and Mullvad. If a setup change fails and unbraid goes back to the previous setup, it blocks routes that now need Disguise and
 would otherwise run without it. On the Mac, other restart or restore paths can still use or keep the undisguised
 connection. Android applies this protection across failed connection changes. After recovery blocks a route on
-the Mac, the window can keep showing the old IVPN server as live until the route status refreshes. Turning Disguise
-off may leave the route blocked until the next setup change. See [Known limits](SECURITY.md#ivpn-disguise) for
+the Mac, the window can keep showing the previous server as live until the route status refreshes. Turning Disguise
+off may leave the route blocked until the next setup change. See [Known limits](SECURITY.md#ivpn-and-mullvad-disguise) for
 when this can happen.
 
 ### What happens if I quit during a pause?
@@ -255,8 +260,10 @@ unbraid checks the file size before it counts the routes, so a backup over 4 MiB
 can hold up to 200 routes and 100 own servers. If yours goes over either limit, remove routes or servers from the
 original setup and make a new backup.
 
-Some internationalized Shadowsocks server names that worked in 1.4.2 may be refused during restore. A backup with
-Shadowsocks settings whose link would be too long because of an inline certificate needs 1.4.3 or later.
+A Shadowsocks server address with an invisible control or direction mark can stop a backup made with 1.4.1 from
+restoring; ordinary accented letters still work. If you go back to 1.4.1, it can refuse a backup without keys whose
+server address is longer than 253 bytes, and a backup with keys whose inline certificate makes the rebuilt link too
+long. Pasted links keep the same length limit.
 
 ## How it works
 
@@ -331,7 +338,8 @@ where you browse. A backup is a file you save yourself, locked with your passphr
 sign-ins. The
 update check is on unless you turn it off; while on, it asks unbraid.app for the newest version number and sends
 only the app's version with it, so the site sees that and your IP address, like any visit. unbraid's own requests to your providers and to
-unbraid.app use your normal connection, not the VPN. The privacy policy, with every service the app talks to, is at
+unbraid.app use your normal connection, not the VPN. If unbraid can't reach `api.mullvad.net` and your proxy settings
+allow a direct connection, it can contact Mullvad at a second address it knows, still checking Mullvad's certificate. The privacy policy, with every service the app talks to, is at
 [unbraid.app/privacy](https://unbraid.app/privacy).
 
 To report a security problem, see [SECURITY.md](SECURITY.md).

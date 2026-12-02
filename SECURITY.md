@@ -23,9 +23,10 @@ you're not sure where a problem belongs, send it here.
 
 ## Known limits
 
-### IVPN Disguise
+### IVPN and Mullvad Disguise
 
-If a setup change fails and unbraid goes back to the previous setup, it blocks routes that now need Disguise and
+This applies to IVPN's and Mullvad's *Disguise* alike. If a setup change fails and unbraid goes back to the previous
+setup, it blocks routes that now need Disguise and
 would otherwise run without it. The Mac can still use or keep the undisguised connection if a backup restore
 fails to switch tunnels, a connection check reloads the tunnel between retries, a new setup times out before it
 takes over, or unbraid reopens and takes over a running tunnel. This can also happen if you turn on Disguise
