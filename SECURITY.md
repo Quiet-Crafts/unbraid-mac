@@ -8,7 +8,8 @@ Please don't put a security problem in a public issue, discussion or pull reques
 instead: open the [Security tab](https://github.com/quiet-crafts/unbraid-mac/security) and choose *Report a
 vulnerability* ([direct link](https://github.com/quiet-crafts/unbraid-mac/security/advisories/new)). You need a free
 GitHub account. The report goes privately to the maintainer, not to the public, and the fix is discussed there. If an advisory is
-published after the fix, its summary becomes public; the discussion stays private. Please don't send security
+published after the fix, its description, affected versions and accepted credits become public; the discussion
+stays private. Please don't send security
 reports by email.
 
 Describe what you found, which version you tested (Settings, About) and, if you can, the steps to
