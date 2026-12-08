@@ -886,7 +886,7 @@ nonisolated enum Compiler {
     static func isPrivate(_ cidr: String) -> Bool { privateRanges.contains { within(cidr, $0) } }
 
     /// True when the whole of IPv4 address or network `cidr` lies inside `range`.
-    private static func within(_ cidr: String, _ range: String) -> Bool {
+    static func within(_ cidr: String, _ range: String) -> Bool {
         guard let (a, l) = ipv4(cidr), let (b, m) = ipv4(range) else { return false }
         return l >= m && (m == 0 || (a ^ b) >> UInt32(32 - m) == 0)
     }

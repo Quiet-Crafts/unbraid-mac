@@ -156,6 +156,12 @@ nonisolated enum Ownership {
     /// Staging (a start, or a reload of the running engine): anyone while nothing runs, otherwise its owner only.
     static func mayStage(_ uid: uid_t, running owner: uid_t?) -> Bool { owner == nil || owner == uid }
 
+    /// Whether a start may replace the engine that runs. A start naming a staged configuration carries the user
+    /// `mayStage` admitted, so the owner check below can tell whose it is. One naming none (Connect on Demand, System
+    /// Settings, scutil, an expired token) carries no user at all: on its own it may only run when nothing does, never
+    /// displace an engine whose owner the sealed copy names, or the check would compare that owner with itself.
+    static func mayDisplace(_ running: uid_t?, staged: Bool) -> Bool { running == nil || staged }
+
     /// Statistics, Tailscale status and changes, and tests through the engine: the running engine's owner only.
     static func mayUse(_ uid: uid_t, running owner: uid_t?) -> Bool { owner == uid }
 

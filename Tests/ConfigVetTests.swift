@@ -523,6 +523,43 @@ final class ConfigVetTests: XCTestCase {
         } })
     }
 
+    /// A plain UDP resolver may only dial an address outside this Mac's loopback, or a name with the resolver that looks
+    /// it up; its port is the engine's 53 unless given, and then a real one.
+    func testAPlainUdpResolverNeverDialsLoopback() throws {
+        func vet(_ change: (inout [[String: Any]]) -> Void) throws -> Bool {
+            var c = try example()
+            var d = try XCTUnwrap(c["dns"] as? [String: Any])
+            var s = (d["servers"] as? [[String: Any]]) ?? []
+            change(&s)
+            d["servers"] = s
+            c["dns"] = d
+            return (try? ConfigVet.check(String(decoding: try JSONSerialization.data(withJSONObject: c), as: UTF8.self))) == nil
+        }
+        func server(_ address: Any, tag: String = "x", port: Any? = nil, resolver: String? = nil) -> [String: Any] {
+            var s: [String: Any] = ["type": "udp", "tag": tag, "server": address, "detour": "direct"]
+            if let port { s["server_port"] = port }
+            if let resolver { s["domain_resolver"] = resolver }
+            return s
+        }
+        XCTAssertFalse(try vet { $0.append(server("9.9.9.9")) })
+        XCTAssertFalse(try vet { $0.append(server("192.168.178.1", port: 53)) })
+        XCTAssertTrue(try vet { $0.append(server("127.0.0.1", port: 53)) })
+        XCTAssertTrue(try vet { $0.append(server("127.255.1.2")) })
+        XCTAssertTrue(try vet { $0.append(server("0.0.0.0")) })
+        XCTAssertTrue(try vet { $0.append(server("9.9.9.9", port: 0)) })
+        XCTAssertTrue(try vet { $0.append(server("9.9.9.9", port: 70000)) })
+        XCTAssertTrue(try vet { $0.append(server("9.9.9.9", port: true)) })
+        XCTAssertTrue(try vet { $0.append(server(9)) })
+        // A name is looked up by a resolver the config has named; a boot resolver is one more server.
+        XCTAssertTrue(try vet { $0.append(server("dns.example.net")) })
+        XCTAssertFalse(try vet { $0.append(server("9.9.9.9", tag: "boot")) })
+        XCTAssertFalse(try vet { $0.append(server("dns.example.net", resolver: "local")) })
+        XCTAssertFalse(try vet { s in
+            s.append(server("9.9.9.9", tag: "boot"))
+            s.append(server("dns.example.net", resolver: "boot"))
+        })
+    }
+
     func testEachUsersEngineKeepsTailscaleInItsOwnFolder() throws {
         func tailscale(_ json: String) throws -> [[String: Any]] {
             let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
@@ -1477,6 +1514,14 @@ final class FallbackConfigTests: XCTestCase {
         for text in [#"{"config":"{}","owner":501,"fallback":1}"#, #"{"config":"{}","owner":501,"fallback":"true"}"#, #"{"config":"{}","owner":501}"#] {
             XCTAssertFalse(try XCTUnwrap(SealedPolicy.decode(Data(text.utf8))).fallback, text)
         }
+    }
+
+    /// A start that names no staged configuration carries no user: while an engine runs, it may not displace it.
+    func testAnUnstagedStartMayNotDisplaceARunningEngine() {
+        XCTAssertTrue(Ownership.mayDisplace(nil, staged: false))
+        XCTAssertTrue(Ownership.mayDisplace(nil, staged: true))
+        XCTAssertTrue(Ownership.mayDisplace(501, staged: true))
+        XCTAssertFalse(Ownership.mayDisplace(501, staged: false))
     }
 
     func testTheFallbackNeverTakesTheirPlaceFromACopyThatStartsOrIsAnotherUsers() {

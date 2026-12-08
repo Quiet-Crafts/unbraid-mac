@@ -433,8 +433,15 @@ nonisolated enum Backup {
         let was = current.prefs.effectiveFilter, now = next.prefs.effectiveFilter
         let filterOff = was.server != nil && now.server == nil
         if filterOff { out.append("The DNS filter is turned off.") }
+        else if was.server == nil, let added = now.server { out.append("The DNS filter is added: \(filterName(added)).") }
         else if was.server != nil, now.server != nil, was.server != now.server { out.append("The DNS filter changes to another server.") }
         if !current.prefs.lan && next.prefs.lan { out.append("Apps can reach the local network again.") }
+        // A proxy as the default route answers every app's connections, and this Mac's did not before.
+        if let proxy = next.route(next.defaultRoute)?.socks5,
+           !(current.route(current.defaultRoute)?.socks5.map { sameProxy(proxy, $0) } ?? false) {
+            out.append("The default route goes through the proxy server \"\(proxy.name)\": unbraid can't verify it, and connections to it aren't encrypted.")
+        }
+        out += homeRangeChanges(current, next)
         out += exitChanges(current, next)
         // Routes and choices a new install starts with aren't the user's: nothing to compare them with.
         guard setUp(current) else { return out }
@@ -446,6 +453,21 @@ nonisolated enum Backup {
             return out + ["What this restore changes for each app and website couldn't be worked out."]
         }
         return out + trafficNotes(l, current: current, filterOff: filterOff)
+    }
+
+    /// A filter server as the sheet names it: a public one by its name, NextDNS by its profile.
+    private static func filterName(_ s: FilterServer) -> String {
+        s.id == "nextdns" ? "NextDNS profile " + (s.path ?? "").trimmingCharacters(in: CharacterSet(charactersIn: "/")) : s.name
+    }
+
+    /// Private ranges the restored Home WireGuard tunnel takes from the local network that this Mac's did not: a backup
+    /// is the only place they are named, so the sheet says which ones it now sends through its own tunnel.
+    private static func homeRangeChanges(_ current: Setup, _ next: Setup) -> [String] {
+        guard let w = next.home.wg else { return [] }
+        let had = current.home.wg.map(Compiler.homeCidrs) ?? []
+        let added = Compiler.homeCidrs(w).filter { range in !had.contains { Compiler.within(range, $0) } }
+        guard !added.isEmpty else { return [] }
+        return ["The Home WireGuard tunnel now carries \(added.joined(separator: ", ")): those addresses go through it instead of straight to the local network."]
     }
 
     /// An own server, a route through one or the Home WireGuard tunnel that keeps its id or name here but connects to
@@ -735,6 +757,14 @@ nonisolated enum Backup {
             var what = String(first).hasSuffix(".") ? String(first.dropLast()) : String(first)
             if what.hasPrefix("This config ") { what = String(what.dropFirst("This config ".count)) }
             if !out.contains("\(name): \(what)") { out.append("\(name): \(what)") }
+        }
+        // A proxy server route is an exit too, and nothing verifies it: the SOCKS5 hop to it is unencrypted, and its
+        // endpoint is only the one the backup or link named.
+        let knownProxies = accepted.routes.compactMap(\.socks5)
+        for r in s.routes where !r.keyless {
+            guard let p = r.socks5, !knownProxies.contains(where: { sameProxy(p, $0) }) else { continue }
+            let what = "this SOCKS5 proxy isn't verified as the one you meant, and the connection to it isn't encrypted"
+            if !out.contains("\(r.name): \(what)") { out.append("\(r.name): \(what)") }
         }
         return out
     }

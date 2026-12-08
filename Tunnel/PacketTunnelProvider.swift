@@ -101,8 +101,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
         if let old = Self.live {
             // Another user's engine (still) runs: never replaced by a start of someone else's. One already running here (a
-            // second start of this provider, or another provider's) is stopped first, its command server with it.
-            guard Self.owner == nil || Self.owner == owner else { return completionHandler(Self.error(Ownership.otherUser)) }
+            // second start of this provider, or another provider's) is stopped first, its command server with it — but a
+            // start naming no staged configuration proves no user, so it may only start what nothing runs: otherwise any
+            // local user could stop another user's engine, and the owner check would compare that owner with itself.
+            guard Ownership.mayDisplace(Self.owner, staged: staged != nil),
+                  Self.owner == nil || Self.owner == owner else { return completionHandler(Self.error(Ownership.otherUser)) }
             old.stop()
         }
         Self.live = self

@@ -405,9 +405,43 @@ final class BackupWeakensTests: XCTestCase {
         home.prefs.lan = true
         home.home.wg = try WgConf.parse("[Interface]\nPrivateKey = \(key)\nAddress = 192.168.77.201/24\n[Peer]\nPublicKey = \(peer)\nEndpoint = home.example.org:51820\nAllowedIPs = 10.0.0.0/8\n", name: "Home")
         XCTAssertEqual(Backup.weakens(home, home.with { $0.home.wg?.allowedIps = ["10.0.0.0/16"] }), ["Part of the home network goes Direct instead of through the home tunnel."])
-        XCTAssertEqual(Backup.weakens(home, home.with { $0.home.wg?.allowedIps = ["10.0.0.0/8", "172.16.0.0/12"] }), [])
+        XCTAssertEqual(Backup.weakens(home, home.with { $0.home.wg?.allowedIps = ["10.0.0.0/8", "172.16.0.0/12"] }),
+                       ["The Home WireGuard tunnel now carries 172.16.0.0/12: those addresses go through it instead of straight to the local network."])
         XCTAssertEqual(RestoreTraffic.edges("10.0.0.0/8"), ["10.0.0.1", "10.255.255.254"])
         XCTAssertEqual(RestoreTraffic.edges("192.168.1.7/32"), ["192.168.1.7"])
+    }
+
+    /// A backup's DNS filter answers names the phone didn't have one for: the sheet names the authority it adds.
+    func testAnAddedDnsFilterIsNamed() {
+        var here = base()
+        here.prefs.filter = Filter()
+        let next = here.with { $0.prefs.filter = Filter(id: "quad9") }
+        XCTAssertEqual(Backup.weakens(here, next).filter { $0.contains("DNS filter") }, ["The DNS filter is added: Quad9."])
+    }
+
+    /// A restored Home WireGuard tunnel that takes more private ranges than this Mac's did: the ranges are named.
+    func testAHomeTunnelRestoredWithMoreLanRangesNamesThem() throws {
+        var here = base()
+        here.prefs.lan = true
+        here.home.wg = try WgConf.parse("[Interface]\nPrivateKey = \(key)\nAddress = 192.168.77.201/24\n[Peer]\nPublicKey = \(peer)\nEndpoint = home.example.org:51820\nAllowedIPs = 10.20.0.0/16\n", name: "Home")
+        var next = here
+        next.home.wg = try WgConf.parse("[Interface]\nPrivateKey = \(key)\nAddress = 192.168.77.201/24\n[Peer]\nPublicKey = \(peer)\nEndpoint = home.example.org:51820\nAllowedIPs = 10.0.0.0/8\n", name: "Home")
+        XCTAssertEqual(Backup.weakens(here, next).filter { $0.hasPrefix("The Home WireGuard tunnel now carries") },
+                       ["The Home WireGuard tunnel now carries 10.0.0.0/8: those addresses go through it instead of straight to the local network."])
+        XCTAssertTrue(Backup.weakens(here, here).isEmpty)
+    }
+
+    /// A proxy server route is an unverified, unencrypted exit: a restore that adds one, or makes it the default, says so.
+    func testAProxyServerRouteIsSaidToBeUnverifiedAndUnencrypted() {
+        let proxy = Socks5Profile(name: "Office proxy", host: "203.0.113.20", port: 1080, username: "me", item: UUID().uuidString)
+        var here = base()
+        here.routes.append(Route(id: "p1", socks5: proxy))
+        XCTAssertEqual(Backup.weak(here, accepted: base()), ["Office proxy: this SOCKS5 proxy isn't verified as the one you meant, and the connection to it isn't encrypted"])
+        XCTAssertTrue(Backup.weak(here, accepted: here).isEmpty)
+        var next = here
+        next.defaultRoute = "p1"
+        let said = Backup.weakens(base(), next)
+        XCTAssertTrue(said.contains { $0.hasPrefix("The default route goes through the proxy server \"Office proxy\"") }, said.joined(separator: " | "))
     }
 
     /// An app with two copies, one inside a blocked bundle: the other copy is walked too.

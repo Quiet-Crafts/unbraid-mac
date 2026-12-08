@@ -30,7 +30,7 @@ nonisolated enum ConfigVet {
     private static let servers: [String: [String: Field]] = [
         "fakeip": fields("type", "tag", "inet4_range"),
         "local": fields("type", "tag"),
-        "udp": fields("type", "tag", "server", "server_port", "detour"),
+        "udp": fields("type", "tag", "server", "server_port", "detour", "domain_resolver"),
         "https": fields("type", "tag", "server", "server_port", "path", "detour", "domain_resolver").merging(["tls": .object(fields("enabled", "server_name"))]) { $1 },
         "tls": fields("type", "tag", "server", "server_port", "detour", "domain_resolver").merging(["tls": .object(fields("enabled", "server_name"))]) { $1 },
         "openvpn": fields("type", "tag", "endpoint", "accept_default_resolvers", "fallback_server"),
@@ -262,6 +262,17 @@ nonisolated enum ConfigVet {
                     guard boot["detour"] as? String == detour || ["openvpn", "tailscale"].contains(type(boot)) && boot["endpoint"] as? String == detour else { throw refused }
                 } else if type(boot) != "local" { throw refused }
             }
+        }
+        // A plain UDP resolver is dialled by the engine itself: an address it sends to — never this Mac's own loopback —
+        // or a name paired with the resolver that looks it up, as the compiler writes either. The engine's port is 53
+        // unless the compiler writes one.
+        for server in servers where type(server) == "udp" {
+            guard let address = server["server"] as? String, !address.isEmpty else { throw refused }
+            if server["server_port"] != nil {
+                guard !isFlag(server["server_port"]), let port = server["server_port"] as? Int, (1...65535).contains(port) else { throw refused }
+            }
+            if ipv4(address) { guard !loopback(address) else { throw refused } }
+            else { guard server["domain_resolver"] is String else { throw refused } }
         }
         let routeRules = try objects(route["rules"]), dnsRules = try objects(dns["rules"])
         guard routeRules.allSatisfy({ routeRule($0, exits: exitTags.subtracting(hopTags)) }), dnsRules.allSatisfy(dnsRule) else { throw refused }
@@ -569,6 +580,11 @@ nonisolated enum ConfigVet {
     private static func ipv4(_ address: String) -> Bool {
         let parts = address.split(separator: ".", omittingEmptySubsequences: false)
         return parts.count == 4 && parts.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } && UInt8($0) != nil && ($0 == "0" || $0.first != "0") }
+    }
+
+    /// This Mac itself: an address a plain resolver would reach a local service on, not a server out on the network.
+    private static func loopback(_ address: String) -> Bool {
+        address == "0.0.0.0" || address.split(separator: ".").first == "127"
     }
 
     /// Each item's tag: nil if one is missing, empty or given twice.
