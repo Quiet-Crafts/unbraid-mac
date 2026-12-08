@@ -4,12 +4,17 @@ unbraid handles VPN credentials and decides where every connection goes, so secu
 
 ## Reporting a problem
 
-Please don't open a public issue for a security problem. Email info@unbraid.app instead, with "Security" in the
-subject line. Describe what you found, which version you tested (Settings, About) and, if you can, the steps to
+Please don't put a security problem in a public issue, discussion or pull request. Report it privately on GitHub
+instead: open the [Security tab](https://github.com/quiet-crafts/unbraid-mac/security) and choose *Report a
+vulnerability* ([direct link](https://github.com/quiet-crafts/unbraid-mac/security/advisories/new)). You need a free
+GitHub account. Only you and the maintainer can see the report, and the fix is discussed there. It becomes public
+only if the maintainer publishes it as an advisory once the fix is out. Please don't send security reports by email.
+
+Describe what you found, which version you tested (Settings, About) and, if you can, the steps to
 reproduce it. You'll get a reply within a few days.
 
 Please give a reasonable amount of time for a fix before you publish details. Fixed issues are mentioned in the
-release notes.
+release notes, and with your permission you're credited in the advisory.
 
 ## What counts
 
@@ -19,7 +24,7 @@ logs unencrypted, or a way for another app or another user on the Mac to read or
 its network extension.
 
 Problems in sing-box itself are best reported to the [sing-box project](https://github.com/SagerNet/sing-box). If
-you're not sure where a problem belongs, send it here.
+you're not sure where a problem belongs, report it here.
 
 ## Known limits
 

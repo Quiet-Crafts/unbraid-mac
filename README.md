@@ -342,7 +342,8 @@ unbraid.app use your normal connection, not the VPN. If unbraid can't reach `api
 allow a direct connection, it can contact Mullvad at a second address it knows, still checking Mullvad's certificate. The privacy policy, with every service the app talks to, is at
 [unbraid.app/privacy](https://unbraid.app/privacy).
 
-To report a security problem, see [SECURITY.md](SECURITY.md).
+To report a security problem, use GitHub's private [Report a vulnerability](https://github.com/quiet-crafts/unbraid-mac/security/advisories/new)
+form, as [SECURITY.md](SECURITY.md) describes. Please don't open a public issue for it.
 
 ## Check the download
 
