@@ -311,6 +311,364 @@ final class AirApiTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: dir.appending(path: "airvpn-devices.bin").path))
     }
 
+    func testUnidentifiedRenewalDefersCleanupWithoutMakingARequest() async throws {
+        let fake = FakeAir()
+        var (p, journal, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "old")
+        try await journal.add(item)
+        await journal.release(item)
+        let file = dir.appending(path: KeyRenewal.Provider.airvpn.file)
+        try Data([1]).write(to: file)
+        let calls = Mutex(0)
+        p.api = { service, key, query in
+            calls.withLock { $0 += 1 }
+            return try await fake.call(service, key, query)
+        }
+        await p.retryCleanup()
+        XCTAssertEqual(calls.withLock { $0 }, 0)
+        let left = try await journal.records()
+        XCTAssertEqual(left, [item])
+        XCTAssertEqual(try Data(contentsOf: file), Data([1]))
+        try FileManager.default.removeItem(at: file)
+        await p.retryCleanup()
+        XCTAssertGreaterThan(calls.withLock { $0 }, 0)
+        let after = try await journal.records()
+        XCTAssertTrue(after.isEmpty)
+    }
+
+    func testPurgeJoinsAnEarlierSingleSignOut() async throws {
+        enum Outcome: Sendable { case success, failed, refused, cancelled }
+        for outcome in [Outcome.success, .failed, .refused, .cancelled] {
+            let failure = outcome != .success
+            let fake = FakeAir()
+            var (p, journal, dir) = try provider(fake)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let blob = try await p.signIn(["key": key])
+            await fake.configure(deleteFails: outcome == .failed)
+            let deletes = Mutex(0)
+            let entered = AsyncStream<Void>.makeStream()
+            let proceed = AsyncStream<Void>.makeStream()
+            p.api = { service, key, query in
+                if query["action"] == "delete", deletes.withLock({ $0 += 1; return $0 }) == 1 {
+                    entered.continuation.finish()
+                    for await _ in proceed.stream {}
+                    try Task.checkCancellation()
+                    if outcome == .refused { throw AuthError("Denied") }
+                }
+                return try await fake.call(service, key, query)
+            }
+            let provider = p
+            let single = Task {
+                defer { entered.continuation.finish() }
+                return await provider.signOut(blob)
+            }
+            for await _ in entered.stream {}
+            defer { proceed.continuation.finish() }
+            let owed = try await journal.beginForgetting()
+            XCTAssertTrue(owed.isEmpty)
+            try FileManager.default.removeItem(at: dir.appending(path: "airvpn-devices.bin"))
+            _ = await provider.removeOwed(owed)
+            let full = Task { [journal] in await journal.finishReleases([]) }
+            if outcome == .cancelled { single.cancel() }
+            proceed.continuation.finish()
+            let released = await single.value
+            let failed = await full.value
+            XCTAssertEqual(released, !failure)
+            XCTAssertEqual(failed, failure ? ["AirVPN"] : [])
+            XCTAssertEqual(deletes.withLock { $0 }, 1)
+            let left = try await journal.records()
+            XCTAssertTrue(left.isEmpty)
+        }
+    }
+
+    func testSignOutCannotCompleteTheNextRemovalOrClaimAnotherKey() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "original")
+        let other = AirCleanup.Record(key: "another", id: item.id)
+        try await journal.add(item)
+        try await journal.add(other)
+        let sending = try await journal.startSignOut(item)
+        let first = try XCTUnwrap(sending)
+        let owed = try await journal.beginForgetting()
+        XCTAssertEqual(owed, [other])
+        try FileManager.default.removeItem(at: dir.appending(path: "airvpn-devices.bin"))
+        _ = try await journal.finishSignOut(first, removed: true, refused: false)
+        let failures = await journal.finishReleases([])
+        XCTAssertTrue(failures.isEmpty)
+        let erased = try await journal.records()
+        XCTAssertTrue(erased.isEmpty)
+        try await journal.add(item)
+        let later = try await journal.startSignOut(item)
+        let second = try XCTUnwrap(later)
+        let stale = try await journal.finishSignOut(first, removed: true, refused: false)
+        XCTAssertFalse(stale)
+        let kept = try await journal.records()
+        XCTAssertEqual(kept, [item])
+        let removed = try await journal.finishSignOut(second, removed: true, refused: false)
+        XCTAssertTrue(removed)
+    }
+
+    func testPurgeCannotSendTwiceForTheSameSignedInDevice() async throws {
+        let fake = FakeAir()
+        var (p, journal, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let blob = try await p.signIn(["key": key])
+        let owed = try await journal.beginForgetting()
+        XCTAssertEqual(owed.count, 1)
+        let deletes = Mutex(0)
+        await fake.configure(deleteFails: true)
+        p.api = { service, key, query in
+            if query["action"] == "delete" { deletes.withLock { $0 += 1 } }
+            return try await fake.call(service, key, query)
+        }
+        let released = await p.signOut(blob)
+        XCTAssertFalse(released)
+        _ = await p.removeOwed(owed)
+        XCTAssertEqual(deletes.withLock { $0 }, 1)
+        await journal.resumeWrites()
+    }
+
+    func testCancelledSendReturnsClaimToNextRetry() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "original")
+        try await journal.add(item)
+        await journal.release(item)
+        let queued = try await journal.owed(excluding: [])
+        let first = try XCTUnwrap(queued.first)
+        let cancelled = Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return await journal.start(first)
+        }
+        let sent = await cancelled.value
+        XCTAssertFalse(sent)
+        let next = try await journal.owed(excluding: [])
+        XCTAssertEqual(next.map(\.item), [item])
+        XCTAssertNotEqual(next.first, first)
+    }
+
+    func testPurgeTakesOnlyUnsentRowsFromBatch() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let a = AirCleanup.Record(key: key, id: "one")
+        let b = AirCleanup.Record(key: key, id: "two")
+        for item in [a, b] { try await journal.add(item); await journal.release(item) }
+        let queued = try await journal.owed(excluding: [])
+        let first = try XCTUnwrap(queued.first), last = try XCTUnwrap(queued.last)
+        let started = await journal.start(first)
+        XCTAssertTrue(started)
+        let blocked = await journal.reserveRenewal(a)
+        XCTAssertNil(blocked)
+        let unpaired = await journal.resumeWrites()
+        XCTAssertFalse(unpaired)
+        let taking = try await journal.beginForgetting()
+        XCTAssertEqual(taking, [b])
+        let repeated = await journal.start(last)
+        XCTAssertFalse(repeated)
+        let duplicate = try await journal.claimRelease(a)
+        XCTAssertFalse(duplicate)
+        _ = try await journal.complete(first, removed: true, refused: false)
+        let success = await journal.resumeWrites()
+        XCTAssertTrue(success)
+    }
+
+    func testFullSignOutReportsLockedCleanupOnceAndResumes() async throws {
+        let (_, writer, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "original")
+        try await writer.add(item)
+        for previous in [[], ["AirVPN"], ["Other"]] {
+            let journal = AirCleanup(vault: Sealed(dir: dir, key: { nil }))
+            let owed = try? await journal.beginForgetting()
+            XCTAssertNil(owed)
+            let failed = await journal.finishReleases(previous)
+            XCTAssertEqual(failed, previous == ["AirVPN"] ? previous : previous + ["AirVPN"])
+            let available = await journal.reserveRenewal(item)
+            XCTAssertNotNil(available)
+        }
+    }
+
+    func testPurgeReportsAnUnreadableJournalButAllowsAnEmptyOne() async throws {
+        for name in ["airvpn-devices.bin", "airvpn-devices.bin.bad", "absent", "empty"] {
+            let (_, journal, dir) = try provider(FakeAir())
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if name == "empty" {
+                let item = AirCleanup.Record(key: key, id: "original")
+                try await journal.add(item)
+                try await journal.remove(item)
+            } else if name != "absent" {
+                try Data([0]).write(to: dir.appending(path: name))
+            }
+            let owed = (try? await journal.beginForgetting()) ?? []
+            XCTAssertTrue(owed.isEmpty)
+            let confirmed = await journal.resumeWrites()
+            XCTAssertEqual(confirmed, name == "absent" || name == "empty", name)
+        }
+    }
+
+    func testCleanupCannotResumeOutsideFullSignOut() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let resumed = await journal.resumeWrites()
+        XCTAssertFalse(resumed)
+    }
+
+    func testAutomaticCleanupStaysOutOfFullSignOut() async throws {
+        let fake = FakeAir()
+        let (p, journal, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "old")
+        try await journal.add(item)
+        await journal.release(item)
+        let owned = try await journal.beginForgetting()
+        XCTAssertEqual(owned, [item])
+        await p.retryCleanup()
+        let names = await fake.names()
+        XCTAssertEqual(names, ["Default"])
+        let removed = await p.removeOwed(owned)
+        XCTAssertTrue(removed)
+        let after = await fake.names()
+        XCTAssertTrue(after.isEmpty)
+        await journal.resumeWrites()
+    }
+
+    func testRenewalHoldExcludesEitherIdentityAndIgnoresLateRelease() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let held = AirCleanup.Record(key: key, id: "original")
+        let sameID = AirCleanup.Record(key: "another", id: held.id)
+        let sameKey = AirCleanup.Record(key: key.uppercased(), id: "different")
+        let separate = AirCleanup.Record(key: "separate", id: "disjoint")
+        for item in [sameID, sameKey, separate] {
+            try await journal.add(item)
+            await journal.release(item)
+        }
+        let initial = await journal.reserveRenewal(held)
+        let first = try XCTUnwrap(initial)
+        await journal.releaseRenewal(first)
+        let renewal = await journal.reserveRenewal(held)
+        let second = try XCTUnwrap(renewal)
+        await journal.releaseRenewal(first)
+        let current = await journal.ownsRenewal(second)
+        XCTAssertTrue(current)
+        let allowed = try await journal.owed(excluding: [])
+        XCTAssertEqual(allowed.map(\.item), [separate])
+        let alreadyClaimed = await journal.reserveRenewal(separate)
+        XCTAssertNil(alreadyClaimed)
+        await journal.releaseRenewal(second)
+        let later = try await journal.owed(excluding: [])
+        XCTAssertEqual(later.map(\.item), [sameID, sameKey])
+        let blocked = await journal.reserveRenewal(held)
+        XCTAssertNil(blocked)
+    }
+
+    func testQueuedCleanupChecksForNewEvidenceAndCannotStartAfterPurge() async throws {
+        let (_, journal, dir) = try provider(FakeAir())
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "old")
+        try await journal.add(item)
+        await journal.release(item)
+        let queued = try await journal.owed(excluding: [])
+        let first = try XCTUnwrap(queued.first)
+        let note = dir.appending(path: KeyRenewal.Provider.airvpn.file)
+        try Data([1]).write(to: note)
+        let stale = await journal.start(first)
+        XCTAssertFalse(stale)
+        try FileManager.default.removeItem(at: note)
+        let next = try await journal.owed(excluding: [])
+        let second = try XCTUnwrap(next.first)
+        let owned = try await journal.beginForgetting()
+        XCTAssertEqual(owned, [item])
+        let success = await journal.resumeWrites()
+        XCTAssertTrue(success)
+        let again = try await journal.owed(excluding: [])
+        let current = try XCTUnwrap(again.first)
+        let delayed = await journal.start(second)
+        XCTAssertFalse(delayed)
+        let sent = await journal.start(current)
+        XCTAssertTrue(sent)
+        let late = try await journal.complete(second, removed: true, refused: false)
+        XCTAssertFalse(late)
+        let kept = try await journal.records()
+        XCTAssertEqual(kept, [item])
+        _ = try await journal.complete(current, removed: false, refused: false)
+    }
+
+    func testPurgeJoinsAlreadySentCleanupAndReportsItsFailure() async throws {
+        enum Outcome: Sendable { case success, failed, refused, cancelled, unreadable }
+        for outcome in [Outcome.success, .failed, .refused, .cancelled, .unreadable] {
+            let fake = FakeAir()
+            await fake.configure(deleteFails: outcome == .failed)
+            var (p, journal, dir) = try provider(fake)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            let item = AirCleanup.Record(key: key, id: "old")
+            try await journal.add(item)
+            await journal.release(item)
+            let other = await journal.reserveRenewal(.init(key: "other", id: "other"))
+            let claim = try XCTUnwrap(other)
+            let deletes = Mutex(0)
+            let entered = AsyncStream<Void>.makeStream()
+            let proceed = AsyncStream<Void>.makeStream()
+            p.api = { service, key, query in
+                if query["action"] == "delete" {
+                    deletes.withLock { $0 += 1 }
+                    entered.continuation.finish()
+                    for await _ in proceed.stream {}
+                    try Task.checkCancellation()
+                    if outcome == .refused { throw AuthError("Denied") }
+                }
+                return try await fake.call(service, key, query)
+            }
+            let provider = p
+            let retry = Task {
+                await provider.retryCleanup()
+                entered.continuation.finish()
+            }
+            for await _ in entered.stream {}
+            defer { proceed.continuation.finish() }
+            let path = dir.appending(path: "airvpn-devices.bin")
+            if outcome == .unreadable { try Data([0]).write(to: path) }
+            let unpaid = (try? await journal.beginForgetting()) ?? []
+            XCTAssertTrue(unpaid.isEmpty)
+            let held = await journal.ownsRenewal(claim)
+            XCTAssertFalse(held)
+            let denied = await journal.reserveRenewal(item)
+            XCTAssertNil(denied)
+            let waiting = Task { [journal] in await journal.resumeWrites() }
+            try FileManager.default.removeItem(at: path)
+            if outcome == .cancelled { retry.cancel() }
+            proceed.continuation.finish()
+            await retry.value
+            let released = await waiting.value
+            XCTAssertEqual(released, outcome == .success)
+            XCTAssertEqual(deletes.withLock { $0 }, 1)
+            let left = try await journal.records()
+            XCTAssertTrue(left.isEmpty)
+        }
+    }
+
+    func testSignInCannotRetryCleanupWhileTheRenewalOwnerIsUnknown() async throws {
+        let fake = FakeAir()
+        var (p, journal, dir) = try provider(fake)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let item = AirCleanup.Record(key: key, id: "old")
+        try await journal.add(item)
+        await journal.release(item)
+        let file = dir.appending(path: KeyRenewal.Provider.airvpn.file)
+        try Data([1]).write(to: file)
+        let deletes = Mutex(0)
+        p.api = { service, key, query in
+            if query["action"] == "delete" { deletes.withLock { $0 += 1 } }
+            return try await fake.call(service, key, query)
+        }
+        _ = try await p.signIn(["key": key, "device": "Default"])
+        XCTAssertEqual(deletes.withLock { $0 }, 0)
+        let kept = try await journal.records()
+        XCTAssertEqual(kept, [item])
+    }
+
     func testRetryGivesUpRefusedKeyAndKeepsActiveDevice() async throws {
         let fake = FakeAir(); var (p, journal, dir) = try provider(fake); defer { try? FileManager.default.removeItem(at: dir) }
         let rejected = AirCleanup.Record(key: "rejected", id: "old")
@@ -349,10 +707,14 @@ final class AirApiTests: XCTestCase {
         let (_, journal, dir) = try provider(FakeAir()); defer { try? FileManager.default.removeItem(at: dir) }
         let item = AirCleanup.Record(key: key, id: "old")
         try await journal.add(item); await journal.release(item)
-        let first = try await journal.owed(excluding: []); XCTAssertEqual(first, [item])
+        let first = try await journal.owed(excluding: []); XCTAssertEqual(first.map(\.item), [item])
         let second = try await journal.owed(excluding: []); XCTAssertTrue(second.isEmpty)
-        await journal.finishedRetry(item)
-        let later = try await journal.owed(excluding: []); XCTAssertEqual(later, [item])
+        let claim = try XCTUnwrap(first.first)
+        let started = await journal.start(claim)
+        XCTAssertTrue(started)
+        _ = try await journal.complete(claim, removed: false, refused: false)
+        let later = try await journal.owed(excluding: []); XCTAssertEqual(later.map(\.item), [item])
+        XCTAssertNotEqual(first, later)
     }
 
     func testRemovingForgottenRecordDoesNotRecreateJournal() async throws {

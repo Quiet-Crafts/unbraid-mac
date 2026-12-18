@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// IVPN over WireGuard. Account blob: account ID, session token, WireGuard private key and the tunnel address IVPN assigned.
@@ -32,7 +33,7 @@ nonisolated struct Ivpn: Provider {
         var psk: String? = nil
         /// When the key was registered, in milliseconds since 1970 (as the Android app keeps it); nil = not kept.
         var keyAt: Int64? = nil
-        /// Android's unfinished key change: read when present, never written or used here.
+        /// Android's unfinished key change. Mac renewal leaves it to Android.
         var pending: Pending? = nil
     }
 
@@ -41,6 +42,7 @@ nonisolated struct Ivpn: Provider {
         var publicKey: String
         var kemPublic: String
         var kemPrivate: String
+        var unconfirmed: Bool? = nil
     }
 
     /// Round-3 Kyber-1024 (not ML-KEM, which IVPN's servers don't accept). The engine does the work; tests replace it.
@@ -526,4 +528,95 @@ nonisolated extension Ivpn.Ports {
         self.init(wireguard: try c.decodeIfPresent([Ivpn.Port].self, forKey: .wireguard), v2ray: (try? c.decodeIfPresent(Ivpn.V2ray.self, forKey: .v2ray)) ?? nil)
     }
     enum CodingKeys: String, CodingKey { case wireguard, v2ray }
+}
+
+nonisolated extension Ivpn {
+    struct RenewalRequest: Equatable, Sendable {
+        let method = "POST"
+        let path = "/v4/session/wg/set"
+        let body: Data
+    }
+
+    enum RenewalReply: Sendable {
+        case noReply
+        case response(status: Int, body: Data)
+    }
+
+    enum RenewalOutcome: Equatable {
+        case success(Account)
+        case lostReply, busy, accountProblem, unusableSuccess
+        // Only a definite invalid-key refusal can withdraw a first attempt.
+        case permanentRefusal(discardable: Bool)
+    }
+
+    static func renewalRequest(account: Account, candidate: Pending) throws -> RenewalRequest {
+        guard !account.sessionToken.isEmpty, validRenewalKeys(candidate, replacing: account) else {
+            throw Fail("Invalid IVPN renewal candidate")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        return try RenewalRequest(body: encoder.encode([
+            "session_token": account.sessionToken, "public_key": candidate.publicKey,
+            "connected_public_key": "", "kem_public_key1": candidate.kemPublic, "kem_library_version": kemVersion
+        ]))
+    }
+
+    private struct RenewalCredentials: Decodable {
+        let ip_address: String?
+        let kem_cipher1: String?
+    }
+
+    static func renewalOutcome(_ reply: RenewalReply, account: Account, candidate: Pending,
+                               kyber: any Kyber, now: Int64) -> RenewalOutcome {
+        guard case .response(let http, let body) = reply else { return .lostReply }
+        let envelope = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any]
+        // Treat null as absent, and require an integer status before acting on the reply.
+        let status = (envelope?["status"] as? NSNumber).flatMap { number -> Int? in
+            guard CFGetTypeID(number) == CFNumberGetTypeID(), !CFNumberIsFloatType(number) else { return nil }
+            return Int(exactly: number)
+        }
+        if http == 401 || http == 601 || status == 401 || status == 601 { return .accountProblem }
+        if http == 408 || http == 429 || status == 408 || status == 429 { return .busy }
+        if (400...499).contains(http), let status, (500...599).contains(status) { return .lostReply }
+        if (400...499).contains(http) || (http == 200 && status.map((400...499).contains) == true) {
+            let invalidKey = status == 422 && (http == 200 || http == 400 || http == 422)
+            return .permanentRefusal(discardable: invalidKey)
+        }
+        guard http == 200, status == 200 else { return .lostReply }
+
+        guard let fields = try? JSONDecoder().decode(RenewalCredentials.self, from: body),
+              let psk = presharedKey(fields.kem_cipher1, candidate.kemPrivate, kyber) else { return .unusableSuccess }
+        var address = account.ipAddress
+        if let assigned = fields.ip_address {
+            guard let ip = renewalAddress(assigned) else { return .unusableSuccess }
+            address = ip
+        }
+        var updated = account
+        updated.privateKey = candidate.privateKey
+        updated.ipAddress = address
+        updated.psk = psk
+        updated.keyAt = now
+        updated.pending = nil
+        return .success(updated)
+    }
+
+    private static func validRenewalKeys(_ candidate: Pending, replacing account: Account) -> Bool {
+        guard let bytes = Data(base64Encoded: candidate.privateKey), bytes.count == 32,
+              bytes.contains(where: { $0 != 0 }),
+              let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: bytes) else { return false }
+        let previous = Data(base64Encoded: account.privateKey).flatMap {
+            try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: $0)
+        }
+        return key.publicKey.rawRepresentation != previous?.publicKey.rawRepresentation
+            && key.publicKey.rawRepresentation.base64EncodedString() == candidate.publicKey
+            && !candidate.kemPublic.isEmpty && !candidate.kemPrivate.isEmpty
+    }
+
+    private static func renewalAddress(_ address: String) -> String? {
+        let parts = address.split(separator: "/", omittingEmptySubsequences: false)
+        guard let ip = parts.first.map(String.init), Catalog.Entry.octets(ip) != nil else { return nil }
+        if parts.count == 1 { return ip }
+        guard parts.count == 2, let mask = Int(parts[1]), String(mask) == parts[1], (0...32).contains(mask) else { return nil }
+        return ip
+    }
 }

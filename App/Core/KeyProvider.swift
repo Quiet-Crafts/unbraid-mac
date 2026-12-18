@@ -18,6 +18,11 @@ nonisolated struct KeyAccount: Codable, Hashable, Sendable {
     var deviceKey: String? = nil
     var deviceId: String? = nil
     var ownDevice: Bool? = nil
+    /// Proton's permission to use the third-party (Gluetun) server list for this account (Android `KeyProvider.kt:43-44`,
+    /// `false` by default). Absent - `nil` - in every blob written before the flag: it is "never chosen", which the
+    /// upgrade rule fills in once (`ProtonCatalogueFlag`), and it reads as off, so no new sign-in starts on that list.
+    var protonCatalogue: Bool? = nil
+    var protonSessionID: UUID? = nil
 }
 
 nonisolated protocol KeyProvider: Provider {

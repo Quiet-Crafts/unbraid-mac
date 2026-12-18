@@ -132,55 +132,87 @@ struct WidgetView: View {
     }
 
     /// `short`: the note when it doesn't fit beside a dot ("5 · 2" for "5 apps · 2 websites").
-    private struct Row { var id: String, name: String, color: Color, note: String, short: String? = nil, ok: Bool? = nil }
-    private static func row(_ id: String, _ name: String, _ color: Color, apps: Int, sites: Int, ok: Bool? = nil) -> Row {
-        Row(id: id, name: name, color: color, note: Snapshot.count(apps: apps, sites: sites), short: sites == 0 ? nil : "\(apps) · \(sites)", ok: ok)
+    fileprivate enum RowID: Hashable { case route(String), saved(Int) }
+    fileprivate struct Row { var id: RowID, name: String, color: Color, note: String, short: String? = nil, ok: Bool? = nil, via: Bool = false }
+    private static func row(_ id: String, _ name: String, _ color: Color, apps: Int, sites: Int, ok: Bool? = nil, via: Bool = false) -> Row {
+        Row(id: .route(id), name: name, color: color, note: Snapshot.count(apps: apps, sites: sites), short: sites == 0 ? nil : "\(apps) · \(sites)", ok: ok, via: via)
     }
 
     /// The default route first (Direct when that is the default), then the others — every route the count uses, so one
     /// held only as another's Via entry or for a speed test is listed with the apps it carries of its own — then Direct
-    /// and Blocked when they hold any: five rows at most. Connected, each VPN route has a dot: green working, red not.
-    private var routes: some View {
+    /// and Blocked when they hold any. Saved fills any remaining space in the five rows and has no health dot.
+    var routeList: RouteList {
         let directDefault = s.defaultRoute == "direct"
         let direct = (s.direct, s.directSites ?? 0), blocked = (s.blocked, s.blockedSites ?? 0)
-        // Direct and Blocked take a row when they carry anything (Direct's own when it is the default): the routes share
-        // what is left of the five.
-        let taken = (directDefault || direct.0 + direct.1 > 0 ? 1 : 0) + (blocked.0 + blocked.1 > 0 ? 1 : 0)
-        var rows: [Row] = directDefault ? [Row(id: "direct", name: "Direct", color: Palette.direct, note: "Default")] : []
-        rows += Snapshot.rows(s.routes, cap: 5 - taken).map { r in
+        var rows: [Row] = directDefault ? [Row(id: .route("direct"), name: "Direct", color: Palette.direct, note: "Default")] : []
+        rows += Snapshot.rows(s.routes, cap: s.widgetRouteSlots).map { r in
             let ok = health == nil ? nil : r.ok
-            return r.isDefault ? Row(id: r.id, name: r.name, color: Palette.mark(r.hue), note: "Default", ok: ok)
-                : Self.row(r.id, r.name, Palette.mark(r.hue), apps: r.apps, sites: r.sites ?? 0, ok: ok)
+            let via = r.via == true && r.id != "direct" && r.id != "block"
+            return r.isDefault ? Row(id: .route(r.id), name: r.widgetName, color: Palette.mark(r.hue), note: "Default", ok: ok, via: via)
+                : Self.row(r.id, r.widgetName, Palette.mark(r.hue), apps: r.apps, sites: r.sites ?? 0, ok: ok, via: via)
         }
         if direct.0 + direct.1 > 0, !directDefault { rows.append(Self.row("direct", "Direct", Palette.direct, apps: direct.0, sites: direct.1)) }
         if blocked.0 + blocked.1 > 0 { rows.append(Self.row("block", "Blocked", Palette.block, apps: blocked.0, sites: blocked.1)) }
-        let dots = rows.contains { $0.ok != nil }
-        return VStack(alignment: .leading, spacing: 0) {
-            ForEach(rows, id: \.id) { r in
-                let down = r.ok == false
-                HStack(spacing: 8) {
-                    Slash(color: r.color, height: 13).widgetAccentable()
-                    Text(r.name).font(.system(size: 12, weight: down ? .semibold : .regular)).foregroundStyle(down && color ? Palette.block : .primary)
-                        .lineLimit(1).minimumScaleFactor(0.8)
-                    Spacer(minLength: 2)
-                    // Not working says so in words, so it reads in accented and clear rendering too; it keeps its width.
-                    Group {
-                        if down { Text("Not answering").fixedSize() }
-                        else if let short = r.short { ViewThatFits(in: .horizontal) { Text(r.note); Text(short) } }
-                        else { Text(r.note) }
-                    }
-                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(down ? (color ? Palette.block : .primary) : .secondary).lineLimit(1)
-                    if dots {
-                        Circle().fill(r.ok.map { $0 ? Self.good : Palette.block } ?? .clear).frame(width: 7, height: 7)
-                            .opacity(r.ok == nil ? 0 : 1).widgetAccentable()
-                    }
-                }
-                .frame(height: 26)
-                .accessibilityElement(children: .combine)
-            }
-            Spacer(minLength: 0)
+        rows += s.visibleSavedRoutes(live: live).enumerated().map { index, route in
+            Row(id: .saved(index), name: route.widgetName, color: Palette.mark(route.hue), note: "Saved", via: route.via == true)
         }
-        .frame(maxWidth: .infinity)
+        return RouteList(rows: rows, color: color)
+    }
+
+    struct RouteList: View {
+        fileprivate let rows: [Row]
+        let color: Bool
+
+        var isEmpty: Bool { rows.isEmpty }
+
+        var body: some View {
+            let markWidth = Slash.columnWidth(for: rows, height: 13, via: \.via)
+            let dots = rows.contains { $0.ok != nil }
+            return VStack(alignment: .leading, spacing: 0) {
+                ForEach(rows, id: \.id) { r in
+                    let down = r.ok == false
+                    HStack(spacing: 8) {
+                        Slash(color: r.color, height: 13, via: r.via, columnWidth: markWidth).widgetAccentable()
+                        Text(r.name).font(.system(size: 12, weight: down ? .semibold : .regular)).foregroundStyle(down && color ? Palette.block : .primary)
+                            .lineLimit(1).minimumScaleFactor(0.8)
+                        Spacer(minLength: 2)
+                        // Not working says so in words, so it reads in accented and clear rendering too; it keeps its width.
+                        Group {
+                            if down { Text("Not answering").fixedSize() }
+                            else if let short = r.short { ViewThatFits(in: .horizontal) { Text(r.note); Text(short) } }
+                            else { Text(r.note) }
+                        }
+                        .font(.system(size: 11)).monospacedDigit().foregroundStyle(down ? (color ? Palette.block : .primary) : .secondary).lineLimit(1)
+                        if dots {
+                            Circle().fill(r.ok.map { $0 ? WidgetView.good : Palette.block } ?? .clear).frame(width: 7, height: 7)
+                                .opacity(r.ok == nil ? 0 : 1).widgetAccentable()
+                        }
+                    }
+                    .frame(height: 26)
+                    .accessibilityElement(children: .combine)
+                }
+            }
+        }
+    }
+
+    private var routes: RoutePanel { RoutePanel(list: routeList, live: live) }
+
+    struct RoutePanel: View {
+        let list: RouteList
+        let live: Bool
+
+        var body: some View {
+            VStack(alignment: .leading, spacing: 0) {
+                if live && !list.isEmpty {
+                    SwiftUI.Link(destination: Snapshot.routesLink) { list.contentShape(Rectangle()) }
+                        .buttonStyle(.plain)
+                } else {
+                    list
+                }
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity)
+        }
     }
 
     @ViewBuilder private var week: some View {

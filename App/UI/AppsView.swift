@@ -5,12 +5,21 @@ import SwiftUI
 struct AppsView: View {
     /// nil = all apps; else a route id, DIRECT or BLOCK.
     let route: String?
+    var allAppsSearch: Binding<String>? = nil
+    var allAppsSearchFocus: Binding<Bool>? = nil
+    var allAppsSelector: AnyView? = nil
+    var showHomeDevices: ((TailnetDevices.HomeShortcut) -> Void)? = nil
     private let model = AppModel.shared
     @Environment(\.navigate) private var navigate
     @Environment(\.undoManager) private var undo
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @State private var exitWatch = UUID()
-    @State private var query = ""
+    @State private var localQuery = ""
+    private var search: Binding<String> { allAppsSearch ?? $localQuery }
+    private var query: String {
+        get { search.wrappedValue }
+        nonmutating set { search.wrappedValue = newValue }
+    }
     /// The sort and the system-apps switch outlive the page, so leaving for Traffic and coming back keeps them.
     @Bindable private var filter = AppsFilter.shared
     @State private var selection = Set<String>()
@@ -62,7 +71,8 @@ struct AppsView: View {
             }
             // One centred group: search over the list it filters (⌘F), then its filter and Add App.
             ToolbarItemGroup(placement: .principal) {
-                SearchField(text: $query, prompt: "Search apps").frame(minWidth: 150, idealWidth: 260, maxWidth: 320)
+                SearchField(text: search, prompt: "Search apps", focusOnMount: allAppsSearchFocus)
+                    .frame(minWidth: 150, idealWidth: 260, maxWidth: 320)
                 Menu {
                     Toggle("Include System Apps", isOn: $filter.showSystem)
                 } label: {
@@ -128,13 +138,21 @@ struct AppsView: View {
         if let id = route {
             // With websites on it, the line says how many of each: first on Direct and Blocked, whose line is a sentence.
             let sites = SiteEdits.applied(id, in: s).count
-            let count = sites == 0 ? nil : Snapshot.count(apps: model.apps.count(on: id), sites: sites)
+            let count: String? = if sites == 0 { nil }
+                else if id == s.defaultRoute { Snapshot.websites(sites) }
+                else { Snapshot.count(apps: model.apps.count(on: id), sites: sites) }
             let parts = id == DIRECT || id == BLOCK ? [count, about(id, s)] : [about(id, s), count]
             PageHeader(title: s.label(id), subtitle: parts.compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · "), slash: s.color(id),
+                       slashVia: s.route(id)?.viaMark == true,
                        status: model.vpn.state.health(id) == .silent ? (RouteHealth.status, Ink.failed) : nil)
         } else {
             let custom = s.apps.keys.filter { model.apps.app($0) != nil }.count
-            PageHeader(title: "All Apps", subtitle: "\(model.apps.listed.count) apps · " + (custom == 0 ? "all on the default route" : "\(custom) with their own route"))
+            let subtitle = "\(model.apps.listed.count) apps · " + (custom == 0 ? "all on the default route" : "\(custom) with their own route")
+            if let allAppsSelector {
+                PageHeader(title: "All Apps", subtitle: subtitle) { allAppsSelector }
+            } else {
+                PageHeader(title: "All Apps", subtitle: subtitle)
+            }
         }
     }
 
@@ -164,12 +182,15 @@ struct AppsView: View {
                     }
                 }
                 if s.home.tailscale || s.home.wg != nil {
-                    HomeCard()
+                    HomeCard(showDevices: showHomeDevices)
                     // Keep the sign-in and domain consent actions available where they were raised.
                     let v = model.vpn.state
-                    if s.home.tailscale && (v.tsLoginUrl != nil || model.store.tsSuffixOffered != nil
-                        || (v.phase == .on && TailscaleStatus(v.tsState) == .awaitingApproval)) {
+                    if s.home.tailscale, v.tsLoginUrl != nil || model.store.tsSuffixOffered != nil,
+                       !(v.phase == .on && TailscaleStatus(v.tsState) == .awaitingApproval) {
                         HomeRow().contentButton()
+                    }
+                    if s.home.tailscale, let offer = v.phase == .on ? model.vpn.tsSlowKeyOffer : nil {
+                        TailscaleWaitChoices(offer: offer, inSettings: false)
                     }
                 }
                 if s.activeRoutes.filter({ !$0.imported && $0.loc.provider == "nord" }).count > 6 {
@@ -220,6 +241,23 @@ struct AppsView: View {
     private func aboveParts(_ s: Setup) -> some View {
         VStack(spacing: 0) {
             header(s)
+            if let route, let current = s.route(route), let warning = model.protonRouteWarning(current) {
+                ProtonRouteWarning(message: warning)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, Layout.gutter).padding(.bottom, 10).pageWidth()
+            }
+            if route == s.defaultRoute,
+               let count = DefaultRouteAppCount(model.apps.apps, in: s, loaded: model.apps.loaded) {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(count.breakdown)
+                    if let missing = count.missingText { Text(missing).foregroundStyle(Ink.dim) }
+                }
+                .font(.system(size: 13))
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, Layout.gutter).padding(.bottom, 10).pageWidth()
+                .accessibilityElement(children: .combine)
+            }
             if let id = route {
                 // Every route's page keeps the address line's room, with or without an address (Direct, Blocked, a
                 // route still being checked or without apps), so its title, graph and list sit where the others' do.
@@ -270,7 +308,8 @@ struct AppsView: View {
     private func table(_ rows: [Row]) -> some View {
         // Icons and the tools' patterns can change without the list of apps changing.
         let _ = (model.apps.revision, model.apps.patternRevision)
-        return AppsTable(rows: rows, week: week.bytes, peak: week.peak, page: route ?? "", selection: $selection, sort: $filter.sort)
+        return AppsTable(rows: rows, week: week.bytes, peak: week.peak, page: route ?? "", viaMarks: model.setup.viaMarks,
+                         selection: $selection, sort: $filter.sort)
             .background { if rows.isEmpty { Color.clear.tourAnchor(2) } }
             // Step 3 of the tour points at the first row's route, in the Route column.
             .overlay(alignment: .topLeading) {
@@ -417,39 +456,118 @@ private struct AppsActions: View {
     var routes: [String: Int64] = [:]
 }
 
-/// Home access opens its settings from the whole row.
+/// Home access and the current tailnet directory have separate destinations.
 private struct HomeCard: View {
+    let showDevices: ((TailnetDevices.HomeShortcut) -> Void)?
     private let model = AppModel.shared
     @Environment(\.openSettings) private var openSettings
 
     var body: some View {
         let h = model.setup.home
         let v = model.vpn.state
-        let on = v.phase == .on && (h.wg != nil || (h.tailscale && TailscaleStatus(v.tsState) == .connected))
-        let via = h.tailscale ? "Tailscale" : "WireGuard · \(h.wg?.endpointHost ?? "")"
-        Button {
-            Presentation.shared.settingsTab = 6
-            openSettings()
-        } label: {
+        let rows = homeRows(home: h)
+        let shortcut = showDevices == nil ? nil : model.vpn.tsHomeDevicesShortcut
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
-                Image(systemName: "house").font(.system(size: 24)).foregroundStyle(Ink.dim).frame(width: Measure.rowIcon)
+                Image(systemName: "house").foregroundStyle(Ink.dim).frame(width: Measure.rowIcon)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Home network").font(.heading).foregroundStyle(Ink.text)
-                    Text(([via] + (h.subnets.isEmpty ? [] : [h.subnets.joined(separator: ", ")]) + ["from every app"]).joined(separator: " · "))
+                    Text(rows.count == 2 ? "Tailscale and WireGuard · from every app" : "From every app")
                         .font(.system(size: 12)).foregroundStyle(Ink.dim)
                 }
                 Spacer()
-                StatusDot(color: on ? Ink.connected : Ink.off)
-                Text(on ? "On" : "Off").font(.system(size: 12)).foregroundStyle(Ink.dim)
-                Image(systemName: "chevron.right").foregroundStyle(Ink.dim)
+                Button(action: openHomeAccess) {
+                    HStack(spacing: 5) {
+                        Text("Home access")
+                        Image(systemName: "chevron.right").accessibilityHidden(true)
+                    }.fixedSize()
+                }
+                .buttonStyle(.borderless)
+                .help("Open Home access settings")
             }
-            .padding(Layout.inset).frame(maxWidth: .infinity, alignment: .leading)
-            .background(Ink.surface, in: RoundedRectangle(cornerRadius: Corner.card, style: .continuous))
-            .contentShape(Rectangle())
+            ForEach(rows.indices, id: \.self) { i in
+                if i != 0 { Divider().padding(.leading, Measure.rowIcon + 12) }
+                switch rows[i] {
+                case let .tailscale(subnets, domain):
+                    network("Tailscale", icon: "network", status: homeStatus(v, home: h), shortcut: shortcut) {
+                        detail("Subnets", subnets.joined(separator: ", "))
+                        if let domain { detail("Domain", domain) }
+                    }
+                case let .wireGuard(host, networks):
+                    Button(action: openHomeAccess) {
+                        // The tunnel being on doesn't prove the peer answered.
+                        network("WireGuard", icon: "house", status: (v.phase == .on ? "On" : "Off", v.phase == .on)) {
+                            detail("Endpoint", host)
+                            detail("Networks", networks.joined(separator: ", "))
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityHint("Open Home access settings")
+                    .help("Open Home access settings")
+                }
+            }
         }
-        .buttonStyle(.borderless)
-        .accessibilityLabel("Home network, \(on ? "On" : "Off")")
-        .help("Open Home access settings")
+        .padding(Layout.inset).frame(maxWidth: .infinity, alignment: .leading)
+        .background(Ink.surface, in: RoundedRectangle(cornerRadius: Corner.card, style: .continuous))
+    }
+
+    private func openHomeAccess() {
+        Presentation.shared.settingsTab = 6
+        openSettings()
+    }
+
+    private func network<Content: View>(_ name: String, icon: String, status: (String, Bool),
+                                        shortcut: TailnetDevices.HomeShortcut? = nil,
+                                        @ViewBuilder content: () -> Content) -> some View {
+        let title = HStack(spacing: 6) {
+            Image(systemName: icon).foregroundStyle(Ink.dim).accessibilityHidden(true)
+            Text(name).font(.heading).foregroundStyle(Ink.text)
+        }
+        let state = HStack(spacing: 6) {
+            StatusDot(color: status.1 ? Ink.connected : Ink.off)
+            Text(status.0).foregroundStyle(Ink.dim).lineLimit(2)
+        }
+        let heading = HStack(spacing: 6) {
+            title
+            Spacer()
+            state
+        }
+        return VStack(alignment: .leading, spacing: 3) {
+            if let shortcut {
+                let peers = shortcut.peerCount(in: model.vpn.tsDeviceSession)
+                let label = peers.map { "\($0) other device\($0 == 1 ? "" : "s")" } ?? "Devices"
+                let action = Button(label) { showDevices?(shortcut) }
+                    .contentButton().fixedSize().accessibilityHint("Show Tailscale devices")
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        title.fixedSize()
+                        Spacer(minLength: 4)
+                        state.fixedSize(horizontal: true, vertical: false)
+                        action
+                    }
+                    VStack(alignment: .trailing, spacing: 4) {
+                        heading
+                        action
+                    }
+                }
+            } else {
+                heading
+            }
+            content()
+        }
+        .font(.system(size: 12))
+        .padding(.leading, Measure.rowIcon + 12)
+    }
+
+    @ViewBuilder private func detail(_ name: String, _ value: String) -> some View {
+        if !value.isEmpty {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(name).foregroundStyle(Ink.dim).frame(width: 70, alignment: .leading)
+                Text(value).monospaced().foregroundStyle(Ink.text).lineLimit(2).help(value)
+            }
+        }
     }
 }
 
@@ -568,7 +686,10 @@ private struct LiveStrip: View {
     var body: some View {
         if model.vpn.state.phase == .on && model.setup.prefs.stats {
             let series = route == DIRECT ? Stats.shared.live.direct : Stats.shared.live.down[route] ?? []
-            let week = self.week.routes[route] ?? 0, apps = model.apps.count(on: route), sites = SiteEdits.applied(route, in: model.setup).count
+            let week = self.week.routes[route] ?? 0
+            let counts = route == model.setup.defaultRoute ? nil : Snapshot.count(
+                apps: model.apps.count(on: route), sites: SiteEdits.applied(route, in: model.setup).count
+            )
             let now = Units.rate(Double(series.last ?? 0))
             HStack(spacing: 24) {
                 VStack(alignment: .leading, spacing: 4) {
@@ -580,7 +701,7 @@ private struct LiveStrip: View {
                 VStack(alignment: .trailing, spacing: 4) {
                     Text("This week").overline()
                     Figure(value: Units.bytes(week), unit: "").lineLimit(1)
-                    Text(Snapshot.count(apps: apps, sites: sites)).font(.system(size: 12)).foregroundStyle(Ink.dim)
+                    if let counts { Text(counts).font(.system(size: 12)).foregroundStyle(Ink.dim) }
                 }
             }
             .monospacedDigit().padding(.horizontal, Layout.inset).padding(.vertical, 14)

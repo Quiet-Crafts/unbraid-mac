@@ -1,4 +1,6 @@
+import CryptoKit
 import Foundation
+import Synchronization
 
 /// Defence in depth for the tunnel extension: the engine runs as root, so it runs only the shape of config unbraid's
 /// compiler writes, even if something in the app were turned against it. Every object, at every depth, may hold only the
@@ -114,6 +116,24 @@ nonisolated enum ConfigVet {
     /// (duplicates resolved differently by Foundation and Go) can't carry anything past the check.
     @discardableResult
     static func check(_ config: String) throws -> String {
+        try check(config, tailnetDNSEnabled: tailnetDNSEnabled, hasTailnetDNSCopy: true)
+    }
+
+    // The extension sees the compiled JSON only. Check complete DNS rule groups there, and also require a matching
+    // copy when the compiler supplies its input witness.
+    static let tailnetDNSEnabled = true
+
+    /// The caller supplies report presence from the same input that built the config.
+    @discardableResult
+    static func check(_ config: String, tailnetDNSEnabled: Bool, hasTailnetDNSCopy: Bool) throws -> String {
+        let allowsTailnetDNS = tailnetDNSEnabled && hasTailnetDNSCopy
+        do { return try checkBase(config, allowProtectedLocalNames: true, allowsTailnetDNS: allowsTailnetDNS) }
+        catch { return try checkLocalNames(config, production: true, allowsTailnetDNS: allowsTailnetDNS) }
+    }
+
+    @discardableResult
+    private static func checkBase(_ config: String, allowProtectedLocalNames: Bool = false,
+                                  allowsTailnetDNS: Bool = false) throws -> String {
         let refused = Fail("The configuration was refused")
         guard config.utf8.count <= 4 << 20, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
               walk(parsed, cachePathAllowed: false), let root = parsed as? [String: Any], let r = folded(root),
@@ -268,29 +288,38 @@ nonisolated enum ConfigVet {
         let fake = servers.filter { type($0) == "fakeip" }
         guard fake.count == 1, let range = fake[0]["inet4_range"] as? String else { throw refused }
         let noDrop = routeRules.filter { $0["no_drop"] != nil }
+        let dnsGuards = allowProtectedLocalNames ? routeRules.indices.filter { manualTCPGuard(routeRules[$0], production: true) } : []
+        // A protective build adds only named refusals and the TCP guard. Placed rules are checked as whole groups.
+        if let position = dnsGuards.first {
+            guard dnsGuards.count == 1, endpoints.isEmpty, routeRules.indices.contains(position + 1),
+                  protectedLocalNames(dns: dnsRules, route: routeRules, allowsTailnetDNS: allowsTailnetDNS),
+                  Set(routeRules[position + 1].keys) == ["protocol", "action"],
+                  routeRules[position + 1]["protocol"] as? String == "dns",
+                  routeRules[position + 1]["action"] as? String == "hijack-dns" else { throw refused }
+        }
         guard noDrop.allSatisfy({ rule in
+            if !dnsGuards.isEmpty, manualTCPGuard(rule, production: true) || protectedRouteScope(rule) != nil { return true }
             let keys = Set(rule.keys)
             return rule["action"] as? String == "reject" && isFlag(rule["no_drop"]) && rule["no_drop"] as? Bool == true
                 && (keys == ["action", "no_drop"] || keys == ["process_path_regex", "action", "no_drop"] || keys == ["ip_cidr", "action", "no_drop"]
                     || keys == ["domain", "domain_suffix", "action", "no_drop"])
         }) else { throw refused }
-        let cidrRefusals = noDrop.filter { $0["ip_cidr"] != nil }
         let unspecified = Set(["0.0.0.0/32", "::/128"])
-        func isUnspecified(_ rule: [String: Any]) -> Bool {
-            guard let ranges = rule["ip_cidr"] as? [String] else { return false }
-            return ranges.count == 2 && Set(ranges) == unspecified
+        let guards = routeRules.indices.filter { index in
+            let rule = routeRules[index]
+            guard rule["no_drop"] != nil, rule["ip_cidr"] != nil, !dnsGuards.contains(index) else { return false }
+            guard let ranges = rule["ip_cidr"] as? [String] else { return true }
+            return ranges.count != 2 || Set(ranges) != unspecified
         }
-        let guards = cidrRefusals.filter { !isUnspecified($0) }
         if range == "198.18.0.0/15" {
             guard guards.isEmpty else { throw refused }
         } else {
             let expected = Set(fakeRanges.filter { $0 != range })
-            guard guards.count == 1, let rule = guards.first,
-                  Set(rule.keys) == ["ip_cidr", "action", "no_drop"], rule["action"] as? String == "reject",
+            guard guards.count == 1, let position = guards.first, position == (endpoints.isEmpty ? 0 : 1) else { throw refused }
+            let rule = routeRules[position]
+            guard Set(rule.keys) == ["ip_cidr", "action", "no_drop"], rule["action"] as? String == "reject",
                   isFlag(rule["no_drop"]), rule["no_drop"] as? Bool == true,
-                  let ranges = rule["ip_cidr"] as? [String], ranges.count == 7, Set(ranges) == expected,
-                  let position = routeRules.firstIndex(where: { $0["no_drop"] != nil && $0["ip_cidr"] != nil && !isUnspecified($0) }),
-                  position == (endpoints.isEmpty ? 0 : 1) else { throw refused }
+                  let ranges = rule["ip_cidr"] as? [String], ranges.count == 7, Set(ranges) == expected else { throw refused }
         }
         // Whatever a tunnel's far side sends into it is refused before any other rule, connections and lookups alike. A
         // copy sealed by an older version without these rules is refused too, until the app seals a current one.
@@ -333,8 +362,10 @@ nonisolated enum ConfigVet {
                   let ranges = rule["ip_cidr"] as? [String] else { return false }
             return ranges.count == 7 && Set(ranges).count == 7 && Set(ranges).isSubset(of: Set(fakeRanges))
         }
-        let first = rules.first.flatMap(folded)
-        let insertion = first?["inbound"] != nil && first?["action"] as? String == "reject" ? 1 : 0
+        // Only a tunnel peer's ingress refusal precedes the stale-address guard. Without endpoints, the
+        // first rule may instead be the TCP DNS refusal for protected local names.
+        let endpoints = root.first { $0.key.lowercased() == "endpoints" }?.value as? [[String: Any]]
+        let insertion = endpoints?.isEmpty == false ? 1 : 0
         rules.insert(["ip_cidr": fakeRanges.enumerated().filter { $0.offset != block }.map(\.element),
                       "action": "reject", "no_drop": true], at: insertion)
         dns[serversKey] = servers; route[rulesKey] = rules
@@ -356,12 +387,12 @@ nonisolated enum ConfigVet {
     /// can use no account and reaches no server (no endpoint, no outbound but direct, no inbound but the tun, only the
     /// local and fake resolvers, none of `secretFields` anywhere, DNS servers aside, which are listed under "servers"), and
     /// it lets traffic out as Direct does: everything leaves through direct (routing's final) and nothing is refused but
-    /// IPv6 and stale fake addresses; no lookup is refused, and every one is answered (only address lookups go
-    /// to the fake resolver, which answers nothing else). Values aren't read: a tag or a match may hold any text, which
-    /// nothing here can send anywhere.
+    /// IPv6, stale fake addresses, and paired DNS and TUN refusals for saved local-name suffixes. Only address lookups
+    /// go to the fake resolver, which answers nothing else.
     /// [blocks]: a stale copy's fallback (`Compiler.staleFallback`) may also refuse what a rule names (blocked apps and
     /// websites), never everything: each refusal matches something, and what no rule claims still leaves through direct.
-    static func isFallback(_ checked: String, blocks: Bool = false) -> Bool {
+    /// [allowsTailnetDNS]: allows report-specific DNS refusals in a checked blocking fallback.
+    static func isFallback(_ checked: String, blocks: Bool = false, allowsTailnetDNS: Bool = tailnetDNSEnabled) -> Bool {
         guard let parsed = try? JSONSerialization.jsonObject(with: Data(checked.utf8)), let root = (parsed as? [String: Any]).flatMap(folded) else { return false }
         /// Each item of a list section, names case-folded; nil when the section isn't a list of objects.
         func items(_ v: Any?) -> [[String: Any]]? {
@@ -408,9 +439,30 @@ nonisolated enum ConfigVet {
             let list = v as? [Any] ?? [v]
             return !list.isEmpty && list.allSatisfy { ["A", "AAAA"].contains($0 as? String ?? "") }
         }
+        func dnsHijack(_ rule: [String: Any]) -> Bool {
+            guard (rule["action"] as? String)?.lowercased() == "hijack-dns" else { return false }
+            return Set(rule.keys) == ["protocol", "action"] && (rule["protocol"] as? String)?.lowercased() == "dns"
+                || Set(rule.keys) == ["port", "network", "action"] && rule["port"] as? Int == 53 && (rule["network"] as? String)?.lowercased() == "udp"
+        }
+        func staleAddressGuard(_ rule: [String: Any]) -> Bool {
+            Set(rule.keys) == ["ip_cidr", "action", "no_drop"]
+                && (rule["action"] as? String)?.lowercased() == "reject" && trueFlag(rule["no_drop"])
+                && Set(rule["ip_cidr"] as? [String] ?? []).count == 7
+                && Set(rule["ip_cidr"] as? [String] ?? []).isSubset(of: Set(fakeRanges))
+        }
+        // The emergency fallback has only one DNS refusal and its matching TUN refusal. They must come before any
+        // lookup or Direct decision. The stale-fake-address guard precedes the TCP guard and the DNS hijacks.
+        let emergencyNames = !blocks && routeRules.indices.contains(4) && staleAddressGuard(routeRules[0])
+            && manualTCPGuard(routeRules[1], production: true)
+            && dnsHijack(routeRules[2]) && routeRules[2]["protocol"] != nil
+            && dnsHijack(routeRules[3]) && routeRules[3]["port"] != nil
+            && protectedRouteScope(routeRules[4]) != nil
+            && dnsRules.first.flatMap(protectedDNSScope) != nil
+            && protectedLocalNames(dns: dnsRules, route: routeRules, allowsTailnetDNS: false)
         // Domains are resolved with the local resolver too, by default, when routing connects to them.
         guard resolvers[dns["final"] as? String ?? ""] == "local", resolvers[route["default_domain_resolver"] as? String ?? ""] == "local",
-              dnsRules.allSatisfy({ r in
+              dnsRules.enumerated().allSatisfy({ index, r in
+                  if emergencyNames, index == 0 { return true }
                   if blocks, ["reject", "predefined"].contains((r["action"] as? String)?.lowercased() ?? "") || r["type"] != nil {
                       return (matches(r) || svcb(r)) && dnsRule(r) && !routes(r)
                   }
@@ -423,22 +475,21 @@ nonisolated enum ConfigVet {
               }) else { return false }
         // Out through direct, whatever no rule claims; IPv6, stale fake addresses and unspecified addresses are refused.
         let direct = Set(outbounds.compactMap { $0["tag"] as? String })
+        let protectsLocalNames = blocks && protectedLocalNames(dns: dnsRules, route: routeRules, allowsTailnetDNS: allowsTailnetDNS)
         guard let final = route["final"] as? String, direct.contains(final),
-              routeRules.allSatisfy({ r in
+              routeRules.enumerated().allSatisfy({ index, r in
+                  if emergencyNames, index == 1 || index == 4 { return true }
+                  if protectsLocalNames, manualTCPGuard(r, production: true) { return true }
                   if blocks, (r["action"] as? String)?.lowercased() == "reject", matches(r), routeRule(r, exits: direct) { return true }
                   switch (r["action"] as? String)?.lowercased() ?? "route" {
                   case "route": return r["type"] == nil && direct.contains(r["outbound"] as? String ?? "")
                   case "reject": return Set(r.keys) == ["ip_version", "action"] && (r["ip_version"] as? Int) == 6
-                          || Set(r.keys) == ["ip_cidr", "action", "no_drop"] && r["no_drop"] as? Bool == true
-                              && Set(r["ip_cidr"] as? [String] ?? []).count == 7
-                              && Set(r["ip_cidr"] as? [String] ?? []).isSubset(of: Set(fakeRanges))
+                          || staleAddressGuard(r)
                           || Set(r.keys) == ["ip_cidr", "action", "no_drop"] && r["no_drop"] as? Bool == true
                               && (r["ip_cidr"] as? [String])?.count == 2
                               && Set(r["ip_cidr"] as? [String] ?? []) == ["0.0.0.0/32", "::/128"]
                   // Only DNS is taken for the engine's resolver, as the compiler writes it.
-                  case "hijack-dns":
-                      return Set(r.keys) == ["protocol", "action"] && (r["protocol"] as? String)?.lowercased() == "dns"
-                          || Set(r.keys) == ["port", "network", "action"] && r["port"] as? Int == 53 && (r["network"] as? String)?.lowercased() == "udp"
+                  case "hijack-dns": return dnsHijack(r)
                   // With the local resolver: the fake one would send everything to addresses that lead nowhere.
                   case "resolve": return r["type"] == nil && resolvers[r["server"] as? String ?? ""] == "local"
                   default: return false
@@ -654,6 +705,78 @@ nonisolated enum ConfigVet {
 }
 
 nonisolated extension ConfigVet {
+    /// Compare compiler-only facts with a fresh compiler result and verify the whole selected group against the bytes
+    /// staged and the effective config given to the engine.
+    static func verifyInstalled(_ proof: InstalledManifest, expected: InstalledManifest, checked: String, runtime: String,
+                                routes: Set<String>, owner: uid_t, fakeBlock block: Int) -> Bool {
+        guard proof == expected, let tag = proof.groupTag(for: routes), proof.wire[tag] != nil,
+              proof.checkedDigest == .init(checked),
+              let allowed = try? installedRuntimeMatches(runtime, checked: checked, owner: owner, block: block), allowed,
+              let root = try? installedRoot(runtime), let wire = try? installedWire(root) else { return false }
+        return wire == proof.wire
+    }
+
+    static func installedWireEvidence(_ checked: String, key: SymmetricKey? = nil) throws
+        -> (transports: [String: InstalledManifest.Digest], retryInvariant: InstalledManifest.Digest) {
+        var root = try installedRoot(checked)
+        let transports = try installedWire(root, key: key)
+        guard let outbounds = root["outbounds"] as? [[String: Any]] else { throw Fail("Invalid installed configuration") }
+        root["outbounds"] = outbounds.map { outbound in
+            guard isSsHop(outbound) else { return outbound }
+            var stable = outbound
+            stable["server"] = nil
+            stable["server_port"] = nil
+            return stable
+        }
+        return (transports, try installedDigest(root, key: key))
+    }
+
+    private static func installedRuntimeMatches(_ runtime: String, checked: String, owner: uid_t, block: Int) throws -> Bool {
+        let effective = try owned(fakeBlock(checked, block), by: owner)
+        if runtime.utf8.elementsEqual(effective.utf8) { return true }
+        // EngineOutput may suppress native text for the lifetime of the engine, including on later reloads.
+        var silent = try installedRoot(effective)
+        silent = silent.filter { $0.key.lowercased() != "log" }
+        silent["log"] = ["disabled": true]
+        let prepared = try JSONSerialization.data(withJSONObject: silent, options: [.sortedKeys])
+        return runtime.utf8.elementsEqual(prepared)
+    }
+
+    private static func installedRoot(_ config: String) throws -> [String: Any] {
+        guard let object = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
+              let root = object as? [String: Any] else { throw Fail("Invalid installed configuration") }
+        return root
+    }
+
+    private static func installedWire(_ root: [String: Any], key: SymmetricKey? = nil) throws
+        -> [String: InstalledManifest.Digest] {
+        let refused = Fail("Invalid installed configuration")
+        var seen: Set<String> = []
+        var wire: [String: InstalledManifest.Digest] = [:]
+        for section in ["endpoints", "outbounds"] {
+            guard let objects = root[section] as? [[String: Any]] else { throw refused }
+            for object in objects {
+                guard let tag = object["tag"] as? String, !tag.isEmpty, seen.insert(tag.lowercased()).inserted,
+                      let kind = object["type"] as? String else { throw refused }
+                switch kind {
+                case "wireguard":
+                    guard section == "endpoints" else { throw refused }
+                case "shadowsocks", "vmess":
+                    guard section == "outbounds" else { throw refused }
+                default: continue
+                }
+                wire[tag] = try installedDigest(object, key: key)
+            }
+        }
+        return wire
+    }
+
+    private static func installedDigest(_ object: [String: Any], key: SymmetricKey?) throws -> InstalledManifest.Digest {
+        .init(try JSONSerialization.data(withJSONObject: object, options: [.sortedKeys, .withoutEscapingSlashes]), key: key)
+    }
+}
+
+nonisolated extension ConfigVet {
     /// Whether [config] may be sealed for a start with no app open: never one that runs a proxy server, whose login the
     /// app keeps (the app seals a copy with its proxy routes refused instead).
     static func sealable(_ config: String) -> Bool {
@@ -664,5 +787,803 @@ nonisolated extension ConfigVet {
             guard let x = (item as? [String: Any]).flatMap(folded) else { return false }
             return (x["type"] as? String)?.lowercased() != "socks"
         }
+    }
+}
+
+// MARK: - The offline local-name previews
+
+nonisolated extension ConfigVet {
+    /// `check(_:)` itself, unless [allowManualPreview]: then also a config with the sections of the offline local-name
+    /// preview (`Compiler.manualConnectPreview`; `manualDNSPreview` writes the same DNS section).
+    /// Every rule is then either one of the exact shapes that preview writes (`ManualPreview`), all of a
+    /// name's rules checked together, or a rule `check(_:)` accepts in the config with the preview's rules and resolvers
+    /// taken out. Nothing is recognised by one field it carries: a preview rule that lost or changed any field is no
+    /// longer one, and a name with preview rules must have all of them, so it can't pass as an ordinary rule either.
+    @discardableResult
+    static func check(_ config: String, allowManualPreview: Bool) throws -> String {
+        guard allowManualPreview else { return try check(config) }
+        return try checkLocalNames(config, production: false, allowsTailnetDNS: true)
+    }
+
+    private static func checkLocalNames(_ config: String, production: Bool, allowsTailnetDNS: Bool) throws -> String {
+        let refused = Fail("The configuration was refused")
+        guard config.utf8.count <= 4 << 20, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
+              walk(parsed, cachePathAllowed: false), let raw = parsed as? [String: Any], var root = folded(raw) else { throw refused }
+        func section(_ key: String) throws -> [String: Any] {
+            guard let v = root[key] else { return [:] }
+            guard let o = (v as? [String: Any]).flatMap(folded) else { throw refused }
+            return o
+        }
+        func list(_ v: Any?) throws -> [Any] {
+            guard let v else { return [] }
+            guard let a = v as? [Any] else { throw refused }
+            return a
+        }
+        var dns = try section("dns"), route = try section("route")
+        let dnsRules = try list(dns["rules"]), servers = try list(dns["servers"]), routeRules = try list(route["rules"])
+        guard let manual = ManualPreview(dns: dnsRules, servers: servers, route: routeRules, final: route["final"] as? String,
+                                          endpoints: try list(root["endpoints"]), outbounds: try list(root["outbounds"]),
+                                          production: production, allowsTailnetDNS: allowsTailnetDNS)
+        else { throw refused }
+        guard !manual.isEmpty else { return try checkBase(config) }
+        func kept(_ items: [Any], _ taken: Set<Int>) -> [Any] { items.indices.filter { !taken.contains($0) }.map { items[$0] } }
+        dns["rules"] = kept(dnsRules, manual.dnsRules)
+        dns["servers"] = kept(servers, manual.servers)
+        route["rules"] = kept(routeRules, manual.routeRules)
+        root["dns"] = dns
+        root["route"] = route
+        guard let rest = try? JSONSerialization.data(withJSONObject: root) else { throw refused }
+        try checkBase(String(decoding: rest, as: UTF8.self))
+        guard let data = try? JSONSerialization.data(withJSONObject: parsed, options: [.withoutEscapingSlashes, .sortedKeys]),
+              let canonical = String(data: data, encoding: .utf8) else { throw refused }
+        return canonical
+    }
+
+    /// The local names' rules and resolvers in a preview config, each one of the exact shapes the compiler writes for
+    /// them (`Compiler.appendManualDNS`, `manualConnectionRules`, `ManualPolicy`), and the positions to take out before
+    /// `check(_:)` reads the rest. Nil when anything has the look of one without being exactly one, or they don't fit
+    /// together: every name has its whole group in DNS and in routing, in the compiler's order, one resolver of its own
+    /// through the tunnel its connections are pinned to; the scope rules name exactly these names; the TCP/53 guard comes
+    /// with them; nothing before a group can take its name, and no other rule uses its resolver.
+    private struct ManualPreview {
+        private(set) var dnsRules: Set<Int> = [], routeRules: Set<Int> = [], servers: Set<Int> = []
+        var isEmpty: Bool { dnsRules.isEmpty && routeRules.isEmpty && servers.isEmpty }
+
+        private struct Entry {
+            let name: String
+            let excluding: String?
+            let tag: String?
+            var pin: ManualPin? = nil
+        }
+
+        init?(dns: [Any], servers: [Any], route: [Any], final: String?, endpoints: [Any], outbounds: [Any],
+              production: Bool, allowsTailnetDNS: Bool) {
+            let dnsFolded = dns.map(ConfigVet.object), routeFolded = route.map(ConfigVet.object)
+            let serverFolded = servers.map(ConfigVet.object), endpointFolded = endpoints.map(ConfigVet.object)
+            // Anything that isn't an object is left to `check(_:)`, which refuses it.
+            guard !(dnsFolded + routeFolded + serverFolded + endpointFolded).contains(where: { $0 == nil }) else { return nil }
+            let d = dnsFolded.map { $0! }, r = routeFolded.map { $0! }, s = serverFolded.map { $0! }, e = endpointFolded.map { $0! }
+
+            // Each section has one run of complete groups. Every rule in a group must carry the same carve-out.
+            let lookups = d.map(ConfigVet.previewCarve)
+            let connections = r.map(ConfigVet.previewCarve)
+            var dnsEntries: [Entry] = [], dnsBlock = d.count..<d.count
+            if let start = lookups.firstIndex(where: { ConfigVet.manualDNSStart($0.rule) != nil }) {
+                var i = start
+                while i < d.count, let name = ConfigVet.manualDNSStart(lookups[i].rule) {
+                    let excluding = lookups[i].excluding
+                    if ConfigVet.manualDNSUnplaced(lookups[i].rule) {
+                        dnsEntries.append(Entry(name: name, excluding: excluding, tag: nil))
+                        i += 1
+                        continue
+                    }
+                    guard i + 5 < d.count, lookups[(i + 1)...(i + 5)].allSatisfy({ $0.excluding == excluding }),
+                          let tag = ConfigVet.manualEvaluate(lookups[i + 1].rule, name),
+                          ConfigVet.manualStandIn(lookups[i + 2].rule, name),
+                          ConfigVet.manualRespond(lookups[i + 3].rule, name),
+                          ConfigVet.manualAddressRefusal(lookups[i + 4].rule, name),
+                          ConfigVet.manualTerminal(lookups[i + 5].rule, name) == tag else { return nil }
+                    dnsEntries.append(Entry(name: name, excluding: excluding, tag: tag))
+                    i += 6
+                }
+                dnsBlock = start..<i
+            }
+            var routeEntries: [Entry] = [], routeBlock = r.count..<r.count
+            if let start = connections.firstIndex(where: { ConfigVet.manualRouteStart($0.rule) != nil }) {
+                var i = start
+                while i < r.count, let name = ConfigVet.manualRouteStart(connections[i].rule) {
+                    let excluding = connections[i].excluding
+                    if let tag = ConfigVet.manualResolve(connections[i].rule, name) {
+                        guard i + 2 < r.count, connections[i + 1].excluding == excluding, connections[i + 2].excluding == excluding,
+                              let pin = ConfigVet.manualPin(connections[i + 1].rule, name),
+                              ConfigVet.manualNameRefusal(connections[i + 2].rule, name) else { return nil }
+                        routeEntries.append(Entry(name: name, excluding: excluding, tag: tag, pin: pin))
+                        i += 3
+                    } else {
+                        routeEntries.append(Entry(name: name, excluding: excluding, tag: nil))
+                        i += 1
+                    }
+                }
+                routeBlock = start..<i
+            }
+
+            // The scope rules (process and website refusals, the ownerless refusal, the trusted names' refusal) and the
+            // guard: before their section's groups.
+            var scopes: [ManualScope] = [], protected = 0, ownerless = 0
+            var dnsTaken = Set(dnsBlock), routeTaken = Set(routeBlock)
+            for (i, rule) in d.enumerated() where !dnsBlock.contains(i) {
+                guard let scope = ConfigVet.manualDNSScope(rule) else { continue }
+                guard i < dnsBlock.lowerBound else { return nil }
+                scopes.append(scope)
+                dnsTaken.insert(i)
+            }
+            for (i, rule) in r.enumerated() where !routeBlock.contains(i) {
+                guard let (scope, kind) = ConfigVet.manualRouteScope(rule) else { continue }
+                guard i < routeBlock.lowerBound else { return nil }
+                scopes.append(scope)
+                if kind == .protected { protected += 1 }
+                if kind == .ownerless { ownerless += 1 }
+                routeTaken.insert(i)
+            }
+            let guards = r.indices.filter { ConfigVet.manualTCPGuard(r[$0], production: production) }
+            routeTaken.formUnion(guards)
+            let resolvers = s.indices.filter { (s[$0]["tag"] as? String)?.hasPrefix("dns-rule-") == true }
+
+            let names = dnsEntries.map(\.name)
+            guard names == routeEntries.map(\.name) else { return nil }
+            guard !names.isEmpty else {
+                // No local names: nothing of theirs may be left either, and `check(_:)` reads the whole config.
+                guard dnsTaken.isEmpty, routeTaken.isEmpty, resolvers.isEmpty else { return nil }
+                return
+            }
+            let reverseNames = names.filter(ConfigVet.previewReverse)
+            // The two report lists each have a cap of 64, in addition to the 32 saved rules.
+            guard reverseNames.count <= 64, names.count - reverseNames.count <= 96, Set(names).count == names.count,
+                  zip(names, names.dropFirst()).allSatisfy({ a, b in (-a.utf8.count, a) < (-b.utf8.count, b) }) else { return nil }
+
+            var pins: [String: ManualPin] = [:]
+            let full = ["0.0.0.0/0"]
+            let tailnet = e.first { $0["tag"] as? String == "home-ts" && $0["type"] as? String == "tailscale" }
+            // An exit-only Tailscale endpoint leaves home access off. Home access also emits this exact resolver.
+            let hasTailnetAccess = tailnet != nil && s.contains {
+                Set($0.keys) == ["type", "tag", "endpoint", "accept_default_resolvers"]
+                    && $0["type"] as? String == "tailscale" && $0["tag"] as? String == "dns-tailnet"
+                    && $0["endpoint"] as? String == "home-ts"
+                    && ConfigVet.isFlag($0["accept_default_resolvers"]) && $0["accept_default_resolvers"] as? Bool == false
+            }
+            let tailnetRanges = tailnet?["exit_node"] == nil ? ConfigVet.previewPrivateRanges : full
+            let allowsReportRules = allowsTailnetDNS && hasTailnetAccess
+            if production, !allowsReportRules {
+                guard names.count <= 32, names.allSatisfy(ConfigVet.storedPreviewName),
+                      dnsEntries.allSatisfy({ $0.excluding == nil }) else { return nil }
+            }
+            for (k, (lookup, connection)) in zip(dnsEntries, routeEntries).enumerated() {
+                guard lookup.tag == connection.tag, lookup.excluding == connection.excluding,
+                      lookup.excluding.map({ $0.hasSuffix("." + lookup.name) && !ConfigVet.previewReverse(lookup.name) }) ?? true
+                else { return nil }
+                guard let tag = lookup.tag else { continue }
+                guard let pin = connection.pin, !ConfigVet.previewReverse(lookup.name) else { return nil }
+                if pin.endpoint == "home-wg", lookup.excluding != nil { return nil }
+                if tag == "dns-tailnet" {
+                    guard pin.endpoint == "home-ts", allowsReportRules, pin.ranges == tailnetRanges else { return nil }
+                } else {
+                    guard tag == "dns-rule-\(k)", ConfigVet.storedPreviewName(lookup.name) else { return nil }
+                    pins[tag] = pin
+                }
+            }
+            guard resolvers.count == pins.count, Set(resolvers.compactMap { s[$0]["tag"] as? String }) == Set(pins.keys),
+                  resolvers.allSatisfy({ i in
+                      let server = s[i]
+                      guard Set(server.keys) == ["type", "tag", "server", "detour"], server["type"] as? String == "udp",
+                            let address = server["server"] as? String, ConfigVet.localNameServer(address),
+                            let tag = server["tag"] as? String, let pin = pins[tag], server["detour"] as? String == pin.endpoint
+                      else { return false }
+                      switch pin.endpoint {
+                      case "home-wg":
+                          return e.contains { $0["tag"] as? String == pin.endpoint && $0["type"] as? String == "wireguard" }
+                      case "home-ts":
+                          return hasTailnetAccess && pin.ranges == tailnetRanges
+                      default:
+                          guard allowsReportRules, pin.endpoint == final, pin.ranges == full,
+                                ConfigVet.previewOutsideResolver(address) else { return false }
+                          return e.contains { $0["tag"] as? String == pin.endpoint && ["wireguard", "openvpn"].contains($0["type"] as? String ?? "") }
+                              || outbounds.compactMap(ConfigVet.object).contains {
+                                  $0["tag"] as? String == pin.endpoint && $0["type"] as? String == "shadowsocks" && $0["network"] == nil
+                              }
+                      }
+                  }),
+                  // The stand-in addresses come from the one fake resolver.
+                  s.contains(where: { $0["type"] as? String == "fakeip" && $0["tag"] as? String == "fake" }) else { return nil }
+
+            // One scope throughout, naming every local name; trusted names exactly when the DNS section hands the
+            // tailnet's names to it (or refuses them while it is off), with their refusal in routing.
+            func overlapsReverse(_ trusted: [String]) -> Bool {
+                trusted.contains { suffix in
+                    reverseNames.contains { $0 == suffix || $0.hasSuffix("." + suffix) || suffix.hasSuffix("." + $0) }
+                }
+            }
+            let earlyTrusted = ConfigVet.manualTrusted(Array(d[..<dnsBlock.lowerBound]))
+            guard earlyTrusted.map({ !overlapsReverse($0) }) ?? true else { return nil }
+            let deferred = d.indices.contains(dnsBlock.upperBound)
+                ? ConfigVet.manualTrusted([d[dnsBlock.upperBound]]).flatMap { overlapsReverse($0) ? $0 : nil }
+                : nil
+            let trusted = earlyTrusted ?? deferred
+            // The ownerless refusal exactly when an app is blocked or held (`Compiler.manualConnectionRules`): its refusal
+            // is the one before DNS (Block) or the one after the groups (a held route's), both every time.
+            let blocksApps = r.contains { rule in
+                let keys = Set(rule.keys)
+                return (keys == ["process_path_regex", "action"] || keys == ["process_path_regex", "action", "no_drop"] && ConfigVet.trueFlag(rule["no_drop"]))
+                    && rule["action"] as? String == "reject" && (rule["process_path_regex"] as? [String]).map { !$0.isEmpty } == true
+            }
+            let exclusions = dnsEntries.compactMap { entry in entry.excluding.map { [entry.name, $0] } }
+                .sorted { $0[0] < $1[0] }
+            guard scopes.allSatisfy({ $0 == scopes[0] }) || scopes.isEmpty, ownerless == (blocksApps ? 1 : 0),
+                  scopes.first.map({ $0.names == names.sorted() && $0.trusted == trusted && $0.exclusions == exclusions }) ?? true,
+                  protected == (trusted == nil ? 0 : 1) else { return nil }
+
+            // The guard: once, before the groups, just before DNS is taken (by protocol, then UDP to port 53), and nothing
+            // anywhere else takes DNS.
+            guard guards.count == 1, let g = guards.first, g + 2 < r.count, g < routeBlock.lowerBound,
+                  Set(r[g + 1].keys) == ["protocol", "action"], r[g + 1]["protocol"] as? String == "dns",
+                  Set(r[g + 2].keys) == ["port", "network", "action"], !ConfigVet.isFlag(r[g + 2]["port"]), r[g + 2]["port"] as? Int == 53,
+                  r[g + 2]["network"] as? String == "udp",
+                  r.indices.filter({ r[$0]["action"] as? String == "hijack-dns" }) == [g + 1, g + 2] else { return nil }
+
+            // `check(_:)` reads the first rules by position (what comes in through a tunnel, stale stand-ins): none of
+            // these may come before them.
+            let dnsFloor = e.isEmpty ? 0 : 1, routeFloor = e.isEmpty ? 1 : 2
+            guard dnsTaken.allSatisfy({ $0 >= dnsFloor }), routeTaken.allSatisfy({ $0 >= routeFloor }) else { return nil }
+
+            // The rest is ordinary: no rule uses a local name's resolver, and none before the groups takes a local name
+            // (or anything, beyond refusing, the tailnet and stand-ins in DNS; programs, other inbounds and DNS in routing).
+            // No rule has an own rule matching nothing but its inverse either: what is left of a scope rule whose names
+            // were taken out (`check(_:)` takes one, and the compiler never writes one).
+            let own = Set(pins.keys), mentioned = Set(names + names.map { "." + $0 })
+            guard !(d.indices.filter { !dnsTaken.contains($0) }.map { d[$0] } + r.indices.filter { !routeTaken.contains($0) }.map { r[$0] })
+                .contains(where: ConfigVet.manualHollow) else { return nil }
+            // Before the groups, each rule is one of the exact shapes the compiler writes there (`ManualPreview.dnsBefore`,
+            // `routeBefore`): a rule of any other shape could take a local name's lookups or connections (a parent's, a
+            // child's, every app's) before its group, even one ordinary validation takes. After the groups nothing can.
+            var tailnetRules = 0, reverseRules = 0
+            for (i, rule) in d.enumerated() where !dnsTaken.contains(i) {
+                guard !ConfigVet.manualUses(rule, own) else { return nil }
+                guard i < dnsBlock.lowerBound else { continue }
+                // The tailnet's own rule may name a local name: one that is the tailnet's suffix (its names are exactly
+                // the trusted names, and the scope leaves that name to the tailnet, its connections refused in routing).
+                guard let kind = Self.dnsBefore(rule, trusted: earlyTrusted), kind == .tailnet || !ConfigVet.manualMentions(rule, mentioned)
+                else { return nil }
+                if kind == .tailnet { tailnetRules += 1 }
+                if kind == .reverse {
+                    guard reverseNames.isEmpty else { return nil }
+                    reverseRules += 1
+                }
+            }
+            for (i, rule) in r.enumerated() where !routeTaken.contains(i) {
+                guard !ConfigVet.manualUses(rule, own) else { return nil }
+                guard i < routeBlock.lowerBound else { continue }
+                guard !ConfigVet.manualMentions(rule, mentioned), Self.routeBefore(rule) else { return nil }
+            }
+            // The tailnet's names once (the trusted names themselves), its reverse zones once.
+            guard tailnetRules <= 1, reverseRules <= 1 else { return nil }
+            dnsRules = dnsTaken
+            routeRules = routeTaken
+            self.servers = Set(resolvers)
+        }
+
+        enum Before { case refusal, tailnet, reverse }
+
+        /// A DNS rule the compiler writes before the local names' groups (`Compiler.dns`), but their scope rules: what
+        /// comes in through a tunnel or from a blocked app, refused; the tailnet's names handed to it, or refused while it
+        /// is off (the trusted names, [trusted]); its reverse zones handed to it.
+        static func dnsBefore(_ rule: [String: Any], trusted: [String]?) -> Before? {
+            let keys = Set(rule.keys)
+            if keys == ["inbound", "action", "rcode"] || keys == ["process_path_regex", "action", "rcode"] {
+                guard let list = (rule["inbound"] ?? rule["process_path_regex"]) as? [String], !list.isEmpty, !list.contains("tun"),
+                      rule["action"] as? String == "predefined", rule["rcode"] as? String == "REFUSED" else { return nil }
+                return .refusal
+            }
+            guard let names = rule["domain_suffix"] as? [String] else { return nil }
+            switch keys {
+            case ["domain_suffix", "server"]:
+                guard rule["server"] as? String == "dns-tailnet" else { return nil }
+                if names == ConfigVet.tailnetReverse { return .reverse }
+                return trusted != nil && names == trusted ? .tailnet : nil
+            case ["domain_suffix", "action", "rcode"]:
+                guard rule["action"] as? String == "predefined", rule["rcode"] as? String == "NXDOMAIN", names.count == 1,
+                      trusted != nil, names == trusted else { return nil }
+                return .tailnet
+            default: return nil
+            }
+        }
+
+        /// A routing rule the compiler writes before the local names' scope rules and groups (`Compiler.routingRules`
+        /// with no fallback, which the previews never have): refusals (what comes in through a tunnel, stale stand-ins,
+        /// unspecified addresses, ping, blocked apps' and held proxies'; a deny-all's refusal of other programs is
+        /// only in the protection previews, never here), DNS taken for the engine's resolver, blocked apps' local network let out, and the app's own tests
+        /// (never from the tun).
+        static func routeBefore(_ rule: [String: Any]) -> Bool {
+            let keys = Set(rule.keys)
+            let action = rule["action"] as? String
+            func strings(_ key: String) -> [String]? {
+                guard let list = rule[key] as? [String], !list.isEmpty else { return nil }
+                return list
+            }
+            switch keys {
+            case ["inbound", "action"]:
+                return action == "reject" && strings("inbound").map { !$0.contains("tun") } == true
+            case ["ip_cidr", "action", "no_drop"]:
+                return action == "reject" && strings("ip_cidr") != nil && ConfigVet.trueFlag(rule["no_drop"])
+            case ["network", "action"]:
+                return action == "reject" && rule["network"] as? String == "icmp"
+            case ["process_path_regex", "action"], ["process_path_regex", "ip_cidr", "action"]:
+                return action == "reject" && strings("process_path_regex") != nil && (keys.count == 2 || strings("ip_cidr") != nil)
+            case ["process_path_regex", "port", "action"]:
+                return action == "reject" && strings("process_path_regex") != nil && rule["port"] as? [Int] == [53, 853]
+                    && !(rule["port"] as? [Any] ?? []).contains(where: { ConfigVet.isFlag($0) })
+            case ["process_path_regex", "ip_cidr", "outbound"]:
+                return strings("process_path_regex") != nil && rule["outbound"] as? String == "direct"
+                    && strings("ip_cidr").map { Set($0) == ConfigVet.localNetworks && $0.count == ConfigVet.localNetworks.count } == true
+            case ["protocol", "action"]:
+                return action == "hijack-dns" && rule["protocol"] as? String == "dns"
+            case ["port", "network", "action"]:
+                return action == "hijack-dns" && !ConfigVet.isFlag(rule["port"]) && rule["port"] as? Int == 53 && rule["network"] as? String == "udp"
+            case ["inbound", "auth_user", "action", "server"], ["inbound", "auth_user", "outbound"]:
+                guard let inbound = rule["inbound"] as? String, inbound != "tun", strings("auth_user")?.count == 1 else { return false }
+                return keys.contains("server") ? action == "resolve" && rule["server"] is String : rule["outbound"] is String
+            default: return false
+            }
+        }
+    }
+
+    // The extension can't see the compiler or the stored rules: copies of their rules, pinned equal by
+    // `ConfigVetTests.testPreviewVetMirrorsTheCompilersRules`.
+
+    /// The tailnet's reverse zones (`Compiler.tailnetReverse`), handed to its resolver before the local names' groups.
+    static let tailnetReverse = ["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"] + (64...127).map { "\($0).100.in-addr.arpa" }
+
+    /// Whether [s] is a tailnet domain as `Compiler.tsSuffix` returns it: two labels at least, never ts.net itself or a
+    /// country's public suffix of the usual form.
+    static func tailnetSuffix(_ s: String) -> Bool {
+        s.wholeMatch(of: /[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+/) != nil && s != "ts.net"
+            && s.wholeMatch(of: /(co|com|net|org|gov|edu|ac|or|ne|go)\.[a-z]{2}/) == nil
+    }
+
+    /// Whether [s] is a resolver address a local-name rule may store (`DnsRules.server`): one IPv4 address in its plain
+    /// spelling, never 0/8, loopback, multicast, Tailscale's own resolver or the broadcast address.
+    static func localNameServer(_ s: String) -> Bool {
+        let fields = s.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 4, fields.allSatisfy({ octet in
+            (1...3).contains(octet.utf8.count) && octet.utf8.allSatisfy { (48...57).contains($0) } && UInt8(octet).map { String($0) == octet } == true
+        }), let first = fields.first.flatMap({ UInt8($0) }) else { return false }
+        return first != 0 && first != 127 && !(224...239).contains(first) && s != "100.100.100.100" && s != "255.255.255.255"
+    }
+
+    private static func object(_ v: Any) -> [String: Any]? { (v as? [String: Any]).flatMap(folded) }
+    private static func trueFlag(_ v: Any?) -> Bool { isFlag(v) && v as? Bool == true }
+    static let localNameActionKeys = ["action", "server", "rcode", "outbound", "rewrite_ttl", "no_drop",
+                                      "strategy", "disable_cache", "disable_optimistic_cache"]
+    private static let previewPrivateRanges = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10"]
+
+    static func previewOutsideResolver(_ address: String) -> Bool {
+        guard localNameServer(address) else { return false }
+        let octets = address.split(separator: ".").compactMap { Int($0) }
+        return !(octets[0] == 10 || octets[0] == 172 && (16...31).contains(octets[1])
+            || octets[0] == 192 && octets[1] == 168 || octets[0] == 100 && (64...127).contains(octets[1]))
+    }
+
+    static func previewReverse(_ name: String) -> Bool {
+        ["in-addr.arpa", "ip6.arpa"].contains { name == $0 || name.hasSuffix("." + $0) }
+    }
+
+    /// The compiler puts a carved rule's action on the outer AND and keeps the original predicate as its first child.
+    /// Other logical rules keep their original shape.
+    static func previewCarve(_ rule: [String: Any]) -> (rule: [String: Any], excluding: String?) {
+        guard rule["type"] as? String == "logical", rule["mode"] as? String == "and",
+              let own = rule["rules"] as? [Any], own.count == 2, var match = object(own[0]),
+              let outside = object(own[1]), Set(outside.keys) == ["domain_suffix", "invert"], trueFlag(outside["invert"]),
+              let excluding = nameList(outside["domain_suffix"]), excluding.count == 1,
+              Set(rule.keys).subtracting(["type", "mode", "rules"]).isSubset(of: localNameActionKeys),
+              Set(match.keys).isDisjoint(with: localNameActionKeys) else { return (rule, nil) }
+        for key in localNameActionKeys { match[key] = rule[key] }
+        return (match, excluding[0])
+    }
+
+    private static let addressQueries = ["A", "AAAA"]
+
+    private static func manualName(_ v: Any?) -> String? {
+        guard let names = v as? [String], names.count == 1, let name = names.first, plainName(name),
+              name != "ts.net", !name.hasSuffix(".ts.net") else { return nil }
+        return name
+    }
+
+    private static func storedPreviewName(_ name: String) -> Bool {
+        func under(_ zone: String) -> Bool { name == zone || name.hasSuffix("." + zone) }
+        return !under("localhost") && (!under("arpa") || under("home.arpa"))
+    }
+
+    private static func plainName(_ name: String) -> Bool {
+        name.utf8.count <= 253 && name.split(separator: ".", omittingEmptySubsequences: false).allSatisfy {
+            $0.utf8.count <= 63 && $0.wholeMatch(of: /[a-z0-9]([a-z0-9-]*[a-z0-9])?/) != nil
+        }
+    }
+
+    /// A list of plain names, sorted and each once, as the compiler writes a scope.
+    private static func nameList(_ v: Any?) -> [String]? {
+        guard let names = v as? [String], !names.isEmpty, names.allSatisfy(plainName),
+              zip(names, names.dropFirst()).allSatisfy({ $0 < $1 }) else { return nil }
+        return names
+    }
+
+    // The DNS group of a name carried by a tunnel: HTTPS/SVCB answered empty, A/AAAA evaluated at its resolver, a
+    // stand-in only for an evaluated answer with addresses, any other evaluated answer as it came, no answer refused,
+    // then every other type asked at its resolver, never cached. A name no tunnel carries: refused.
+
+    /// The name a DNS group starts with: its HTTPS/SVCB rule, or the refusal of a name no tunnel carries.
+    private static func manualDNSStart(_ rule: [String: Any]) -> String? {
+        if manualDNSUnplaced(rule) { return manualName(rule["domain_suffix"]) }
+        guard Set(rule.keys) == ["domain_suffix", "query_type", "action", "rcode"], rule["query_type"] as? [String] == ["HTTPS", "SVCB"],
+              rule["action"] as? String == "predefined", rule["rcode"] as? String == "NOERROR" else { return nil }
+        return manualName(rule["domain_suffix"])
+    }
+
+    private static func manualDNSUnplaced(_ rule: [String: Any]) -> Bool {
+        Set(rule.keys) == ["domain_suffix", "action"] && rule["action"] as? String == "reject" && manualName(rule["domain_suffix"]) != nil
+    }
+
+    private static func manualAddressMatch(_ rule: [String: Any], _ name: String) -> Bool {
+        manualName(rule["domain_suffix"]) == name && rule["query_type"] as? [String] == addressQueries
+    }
+
+    /// The resolver an evaluation asks.
+    private static func manualEvaluate(_ rule: [String: Any], _ name: String) -> String? {
+        guard Set(rule.keys) == ["domain_suffix", "query_type", "action", "server", "disable_optimistic_cache"],
+              manualAddressMatch(rule, name), rule["action"] as? String == "evaluate", trueFlag(rule["disable_optimistic_cache"]) else { return nil }
+        return rule["server"] as? String
+    }
+
+    private static func manualStandIn(_ rule: [String: Any], _ name: String) -> Bool {
+        guard Set(rule.keys) == ["type", "mode", "rules", "server", "rewrite_ttl"], rule["type"] as? String == "logical",
+              rule["mode"] as? String == "and", rule["server"] as? String == "fake", !isFlag(rule["rewrite_ttl"]), rule["rewrite_ttl"] as? Int == 1,
+              let own = rule["rules"] as? [Any], own.count == 2, let match = object(own[0]), let evidence = object(own[1]) else { return false }
+        return Set(match.keys) == ["domain_suffix", "query_type"] && manualAddressMatch(match, name)
+            && Set(evidence.keys) == ["match_response", "ip_accept_any"] && trueFlag(evidence["match_response"]) && trueFlag(evidence["ip_accept_any"])
+    }
+
+    private static func manualRespond(_ rule: [String: Any], _ name: String) -> Bool {
+        Set(rule.keys) == ["domain_suffix", "query_type", "match_response", "action"] && manualAddressMatch(rule, name)
+            && trueFlag(rule["match_response"]) && rule["action"] as? String == "respond"
+    }
+
+    private static func manualAddressRefusal(_ rule: [String: Any], _ name: String) -> Bool {
+        Set(rule.keys) == ["domain_suffix", "query_type", "action"] && manualAddressMatch(rule, name) && rule["action"] as? String == "reject"
+    }
+
+    /// The resolver the other types are asked at.
+    private static func manualTerminal(_ rule: [String: Any], _ name: String) -> String? {
+        guard Set(rule.keys) == ["domain_suffix", "server", "disable_cache"], manualName(rule["domain_suffix"]) == name,
+              trueFlag(rule["disable_cache"]) else { return nil }
+        return rule["server"] as? String
+    }
+
+    // The routing group of a name carried by a tunnel: resolved at its resolver (IPv4, never from the optimistic cache),
+    // connected through that tunnel only to the ranges it carries, else refused. A name no tunnel carries: refused.
+
+    private static func manualTun(_ rule: [String: Any], _ name: String) -> Bool {
+        rule["inbound"] as? String == "tun" && manualName(rule["domain_suffix"]) == name
+    }
+
+    /// The name a routing group starts with: its resolution, or the refusal of a name no tunnel carries.
+    private static func manualRouteStart(_ rule: [String: Any]) -> String? {
+        guard let name = manualName(rule["domain_suffix"]) else { return nil }
+        return manualResolve(rule, name) != nil || manualNameRefusal(rule, name) ? name : nil
+    }
+
+    private static func manualResolve(_ rule: [String: Any], _ name: String) -> String? {
+        guard Set(rule.keys) == ["inbound", "domain_suffix", "action", "server", "strategy", "disable_optimistic_cache"],
+              manualTun(rule, name), rule["action"] as? String == "resolve", rule["strategy"] as? String == "ipv4_only",
+              trueFlag(rule["disable_optimistic_cache"]) else { return nil }
+        return rule["server"] as? String
+    }
+
+    /// The home tunnel a name's connections are pinned to.
+    private struct ManualPin {
+        let endpoint: String
+        let ranges: [String]
+    }
+
+    private static func manualPin(_ rule: [String: Any], _ name: String) -> ManualPin? {
+        guard Set(rule.keys) == ["type", "mode", "rules", "outbound"], rule["type"] as? String == "logical", rule["mode"] as? String == "and",
+              let own = rule["rules"] as? [Any], own.count == 2, let match = object(own[0]), let ranges = object(own[1]),
+              Set(match.keys) == ["inbound", "domain_suffix"], manualTun(match, name),
+              Set(ranges.keys) == ["ip_cidr"], let cidrs = ranges["ip_cidr"] as? [String], !cidrs.isEmpty,
+              let outbound = rule["outbound"] as? String else { return nil }
+        return ManualPin(endpoint: outbound, ranges: cidrs)
+    }
+
+    private static func manualNameRefusal(_ rule: [String: Any], _ name: String) -> Bool {
+        Set(rule.keys) == ["inbound", "domain_suffix", "action", "no_drop"] && manualTun(rule, name)
+            && rule["action"] as? String == "reject" && trueFlag(rule["no_drop"])
+    }
+
+    /// TCP to the resolver the system is given: refused, never taken as DNS (`Compiler.manualTCPResolverRefusal`).
+    private static func manualTCPGuard(_ rule: [String: Any], production: Bool) -> Bool {
+        let fromTun = production ? rule["inbound"] as? [String] == ["tun"] : rule["inbound"] as? String == "tun"
+        return Set(rule.keys) == ["inbound", "network", "port", "ip_cidr", "action", "no_drop"] && fromTun
+            && rule["network"] as? String == "tcp" && !isFlag(rule["port"]) && rule["port"] as? Int == 53
+            && rule["ip_cidr"] as? [String] == ["172.19.0.2/32", "fdfe:dcba:9876::2/128"]
+            && rule["action"] as? String == "reject" && trueFlag(rule["no_drop"])
+    }
+
+    private struct ProtectedScope: Equatable {
+        let names: [String]
+        let excluding: String?
+    }
+
+    private static func protectedScope(_ rule: [String: Any], excluding: String?) -> ProtectedScope? {
+        guard let names = rule["domain_suffix"] as? [String], !names.isEmpty,
+              names.allSatisfy(plainName),
+              excluding.map({ names.count == 1 && $0.hasSuffix("." + names[0]) }) ?? true
+        else { return nil }
+        return .init(names: names, excluding: excluding)
+    }
+
+    private static func protectedRouteScope(_ original: [String: Any]) -> ProtectedScope? {
+        let (rule, excluding) = previewCarve(original)
+        guard Set(rule.keys) == ["domain_suffix", "inbound", "action", "no_drop"],
+              rule["inbound"] as? String == "tun", rule["action"] as? String == "reject", trueFlag(rule["no_drop"])
+        else { return nil }
+        return protectedScope(rule, excluding: excluding)
+    }
+
+    private static func protectedDNSScope(_ original: [String: Any]) -> ProtectedScope? {
+        let (rule, excluding) = previewCarve(original)
+        guard Set(rule.keys) == ["domain_suffix", "action", "rcode"],
+              rule["action"] as? String == "predefined", rule["rcode"] as? String == "REFUSED"
+        else { return nil }
+        return protectedScope(rule, excluding: excluding)
+    }
+
+    /// A pause, deny-all or fallback has no home resolver to route through. Its DNS and TUN refusals
+    /// cover the same suffixes, including any carve-outs supplied by a tailnet report.
+    private static func protectedLocalNames(dns: [[String: Any]], route: [[String: Any]], allowsTailnetDNS: Bool) -> Bool {
+        let routes = route.compactMap(protectedRouteScope)
+        guard !routes.isEmpty else { return false }
+        let lookups = dns.compactMap(protectedDNSScope)
+        let names = routes.flatMap(\.names)
+        guard lookups == routes, Set(names).count == names.count else { return false }
+        if !allowsTailnetDNS {
+            return routes.count == 1 && routes[0].excluding == nil && names.count <= 32 && names.allSatisfy(storedPreviewName)
+        }
+        return names.filter(previewReverse).count <= 64 && names.filter { !previewReverse($0) }.count <= 96
+    }
+
+    // The scope (`ManualPolicy.scope`): the local names, but those under a trusted name of the tailnet's.
+
+    private struct ManualScope: Equatable {
+        let names: [String]
+        let exclusions: [[String]]
+        let trusted: [String]?
+    }
+
+    private static func manualCoverage(_ o: [String: Any], trusted: [String]? = nil) -> ManualScope? {
+        if Set(o.keys) == ["domain_suffix"] {
+            return nameList(o["domain_suffix"]).map { ManualScope(names: $0, exclusions: [], trusted: trusted) }
+        }
+        guard Set(o.keys) == ["type", "mode", "rules"], o["type"] as? String == "logical", o["mode"] as? String == "or",
+              let own = o["rules"] as? [Any], !own.isEmpty else { return nil }
+        var names: [String] = [], exclusions: [[String]] = []
+        for (i, child) in own.enumerated() {
+            guard let predicate = object(child) else { return nil }
+            let (match, excluding) = previewCarve(predicate)
+            guard Set(match.keys) == ["domain_suffix"], let list = nameList(match["domain_suffix"]) else { return nil }
+            if let excluding {
+                guard list.count == 1, exclusions.last.map({ $0[0] < list[0] }) ?? true else { return nil }
+                exclusions.append([list[0], excluding])
+            } else if i != 0 { return nil }
+            names += list
+        }
+        guard !exclusions.isEmpty, Set(names).count == names.count else { return nil }
+        return ManualScope(names: names.sorted(), exclusions: exclusions, trusted: trusted)
+    }
+
+    private enum ManualScopeKind { case refusal, ownerless, protected }
+
+    private static func manualScope(_ v: Any) -> ManualScope? {
+        guard let o = object(v) else { return nil }
+        if let scope = manualCoverage(o) { return scope }
+        guard Set(o.keys) == ["type", "mode", "rules"], o["type"] as? String == "logical", o["mode"] as? String == "and",
+              let own = o["rules"] as? [Any], own.count == 2, let names = object(own[0]), let trusted = object(own[1]),
+              Set(trusted.keys) == ["domain_suffix", "invert"], trueFlag(trusted["invert"]),
+              let trustedList = nameList(trusted["domain_suffix"]) else { return nil }
+        return manualCoverage(names, trusted: trustedList)
+    }
+
+    /// The scope's inverse (`ManualPolicy.outsideScope`).
+    private static func manualOutside(_ v: Any) -> ManualScope? {
+        guard var o = object(v), trueFlag(o["invert"]) else { return nil }
+        o["invert"] = nil
+        return manualScope(o)
+    }
+
+    /// The local names under a trusted name (`ManualPolicy.protectedNames`).
+    private static func manualProtected(_ v: Any) -> ManualScope? {
+        guard let o = object(v), Set(o.keys) == ["type", "mode", "rules"], o["type"] as? String == "logical", o["mode"] as? String == "and",
+              let own = o["rules"] as? [Any], own.count == 2, let names = object(own[0]), let trusted = object(own[1]),
+              Set(trusted.keys) == ["domain_suffix"], let trustedList = nameList(trusted["domain_suffix"]) else { return nil }
+        return manualCoverage(names, trusted: trustedList)
+    }
+
+    /// A website's match as the compiler writes it: the names and everything under them.
+    private static func manualSite(_ v: Any, inverted: Bool = false) -> Bool {
+        guard let o = object(v), Set(o.keys) == (inverted ? ["domain", "domain_suffix", "invert"] : ["domain", "domain_suffix"]),
+              !inverted || trueFlag(o["invert"]), let names = o["domain"] as? [String], !names.isEmpty else { return false }
+        return o["domain_suffix"] as? [String] == names.map { "." + $0 }
+    }
+
+    private static func manualProcesses(_ v: Any) -> Bool {
+        guard let o = object(v), Set(o.keys) == ["process_path_regex"], let list = o["process_path_regex"] as? [String] else { return false }
+        return !list.isEmpty
+    }
+
+    /// In DNS: a held proxy app's or a proxy's helper's lookups of local names, or those of a blocked website's names,
+    /// refused; and the blocked website's own three rules, which leave the local names to their groups.
+    private static func manualDNSScope(_ rule: [String: Any]) -> ManualScope? {
+        guard rule["type"] as? String == "logical", rule["mode"] as? String == "and", let own = rule["rules"] as? [Any],
+              (2...3).contains(own.count) else { return nil }
+        if Set(rule.keys) == ["type", "mode", "rules", "action"], rule["action"] as? String == "reject" {
+            if own.count == 2, manualProcesses(own[1]) { return manualScope(own[0]) }
+            guard manualSite(own[0]), own.count == 2 || manualSite(own[2], inverted: true) else { return nil }
+            return manualScope(own[1])
+        }
+        guard var site = object(own[0]), own.count == 2 || manualSite(own[1], inverted: true), let scope = manualOutside(own[own.count - 1])
+        else { return nil }
+        let types = site.removeValue(forKey: "query_type").map { $0 as? [String] }
+        guard manualSite(site) else { return nil }
+        switch Set(rule.keys) {
+        case ["type", "mode", "rules", "server", "rewrite_ttl"]:
+            guard rule["server"] as? String == "fake", !isFlag(rule["rewrite_ttl"]), rule["rewrite_ttl"] as? Int == 1,
+                  types == .some(addressQueries) else { return nil }
+        case ["type", "mode", "rules", "action", "rcode"]:
+            guard rule["action"] as? String == "predefined",
+                  rule["rcode"] as? String == "NOERROR" && types == .some(["HTTPS", "SVCB"]) || rule["rcode"] as? String == "REFUSED" && types == nil
+            else { return nil }
+        default: return nil
+        }
+        return scope
+    }
+
+    /// In routing, all from the tun only: a proxy app's or helper's connections to local names, a blocked website's,
+    /// those with no program (the ownerless refusal), and those to local names under a trusted name, refused.
+    private static func manualRouteScope(_ rule: [String: Any]) -> (ManualScope, ManualScopeKind)? {
+        guard Set(rule.keys) == ["type", "mode", "rules", "action", "no_drop"], rule["type"] as? String == "logical",
+              rule["mode"] as? String == "and", rule["action"] as? String == "reject", trueFlag(rule["no_drop"]),
+              let own = rule["rules"] as? [Any], (2...4).contains(own.count), let tun = object(own[0]),
+              Set(tun.keys) == ["inbound"], tun["inbound"] as? String == "tun" else { return nil }
+        let rest = Array(own.dropFirst())
+        if rest.count == 1 { return manualProtected(rest[0]).map { ($0, .protected) } }
+        if rest.count == 2, manualProcesses(rest[1]) { return manualScope(rest[0]).map { ($0, .refusal) } }
+        if manualSite(rest[0]), rest.count == 2 || manualSite(rest[2], inverted: true) { return manualScope(rest[1]).map { ($0, .refusal) } }
+        guard rest.count == 3, let network = object(rest[1]), Set(network.keys) == ["network"], network["network"] as? [String] == ["tcp", "udp"],
+              let programs = object(rest[2]), Set(programs.keys) == ["process_path_regex", "invert"], trueFlag(programs["invert"]),
+              programs["process_path_regex"] as? [String] == ["."] else { return nil }
+        return manualScope(rest[0]).map { ($0, .ownerless) }
+    }
+
+    /// The tailnet's names the DNS section hands to the tailnet (`Compiler.tailnetDomains`), or the tailnet's own domain
+    /// it refuses while Tailscale is off: the scope's trusted names. Its reverse zones aren't among them.
+    private static func manualTrusted(_ rules: [[String: Any]]) -> [String]? {
+        for rule in rules {
+            guard let names = rule["domain_suffix"] as? [String], !names.isEmpty else { continue }
+            // The tailnet's names (`Compiler.tailnetDomains`): ts.net, its suffix, or both; not its reverse zones.
+            if Set(rule.keys) == ["domain_suffix", "server"], rule["server"] as? String == "dns-tailnet", names != tailnetReverse {
+                guard let list = nameList(names), list.count <= 2, list.allSatisfy({ $0 == "ts.net" || tailnetSuffix($0) }),
+                      list.count(where: { $0 != "ts.net" }) <= 1 else { return nil }
+                return list
+            }
+            // The tailnet's suffix while Tailscale is off.
+            if Set(rule.keys) == ["domain_suffix", "action", "rcode"], rule["action"] as? String == "predefined", rule["rcode"] as? String == "NXDOMAIN" {
+                return names.count == 1 && tailnetSuffix(names[0]) ? names : nil
+            }
+        }
+        return nil
+    }
+
+    /// Whether one of [rule]'s own rules, at any depth, matches on nothing (inverted or not).
+    private static func manualHollow(_ rule: [String: Any]) -> Bool {
+        (rule["rules"] as? [Any] ?? []).contains { child in
+            guard let o = object(child) else { return true }
+            return Set(o.keys).subtracting(["invert"]).isEmpty || manualHollow(o)
+        }
+    }
+
+    /// Whether [rule] or one of its own rules names one of [resolvers].
+    private static func manualUses(_ rule: [String: Any], _ resolvers: Set<String>) -> Bool {
+        if let server = rule["server"] as? String, resolvers.contains(server) { return true }
+        return (rule["rules"] as? [Any] ?? []).contains { object($0).map { manualUses($0, resolvers) } ?? true }
+    }
+
+    /// Whether [rule] or one of its own rules matches one of [names] (as a name or a suffix, inverted or not).
+    private static func manualMentions(_ rule: [String: Any], _ names: Set<String>) -> Bool {
+        for key in ["domain", "domain_suffix"] {
+            let values = rule[key] as? [String] ?? (rule[key] as? String).map { [$0] } ?? []
+            if values.contains(where: names.contains) { return true }
+        }
+        return (rule["rules"] as? [Any] ?? []).contains { object($0).map { manualMentions($0, names) } ?? true }
+    }
+}
+
+/// One command server's outward text policy. Its debug buffer and callbacks can outlive a service reload.
+nonisolated final class EngineOutput: Sendable {
+    enum Failure: String {
+        case configuration = "The connection engine rejected this setup."
+        case start = "The tunnel couldn't start. Try again."
+        case reload = "The tunnel couldn't apply the change."
+    }
+
+    private struct NativeFailure: LocalizedError, CustomNSError {
+        let category: Failure
+        let errorCode: Int
+        var errorDescription: String? { category.rawValue }
+        var errorUserInfo: [String: Any] { [NSLocalizedDescriptionKey: category.rawValue] }
+    }
+
+    private let restricted = Mutex(false)
+
+    var rawTextAllowed: Bool { restricted.withLock { !$0 } }
+
+    /// The caller passes the exact config for this operation. A default endpoint can also load an assigned node name.
+    static func protects(_ config: String) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any] else { return true }
+        return root.contains { field in
+            guard field.key.lowercased() == "endpoints" || field.key.lowercased() == "outbounds" else { return false }
+            guard let endpoints = field.value as? [[String: Any]] else { return true }
+            return endpoints.contains { endpoint in
+                let types = endpoint.filter { $0.key.lowercased() == "type" }
+                guard types.count == 1, let type = types.first?.value as? String, !type.isEmpty else { return true }
+                return type.lowercased() == "tailscale"
+            }
+        }
+    }
+
+    /// Mark at admission, even if the operation cannot reach the engine.
+    func restrict(for config: String) {
+        if rawTextAllowed, Self.protects(config) { restricted.withLock { $0 = true } }
+    }
+
+    /// The override stays on the trusted side of ConfigVet and is never sealed.
+    func prepare(_ checked: String) throws -> String {
+        restrict(for: checked)
+        guard !rawTextAllowed else { return checked }
+        guard var root = try JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any]
+        else { throw Fail(Failure.configuration.rawValue) }
+        root = root.filter { $0.key.lowercased() != "log" }
+        root["log"] = ["disabled": true]
+        return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    /// Only call around a native producer. Work such as vetting or file I/O keeps its own error and guidance.
+    func native<T>(_ category: Failure, cacheRefused: ((Bool) -> Void)? = nil, _ body: () throws -> T) throws -> T {
+        do { return try body() }
+        catch {
+            if let cacheRefused { cacheRefused(FakePool.refusedCache(error.localizedDescription)) }
+            guard !rawTextAllowed else { throw error }
+            throw NativeFailure(category: category, errorCode: (error as NSError).code)
+        }
+    }
+
+    /// The engine sees the runtime override; only errors from its invocation are categorized.
+    func runConfiguration<T>(_ checked: String, _ category: Failure, cacheRefused: ((Bool) -> Void)? = nil,
+                             _ body: (String) throws -> T) throws -> T {
+        let runtime = try prepare(checked)
+        return try native(category, cacheRefused: cacheRefused) { try body(runtime) }
+    }
+
+    func trace(_ text: @autoclosure () -> String) -> String? {
+        rawTextAllowed ? text() : nil
+    }
+
+    /// No reading or truncating an engine message when its origin is private.
+    static func failure(_ text: @autoclosure () -> String?, protect: Bool, category: Failure) -> String {
+        protect ? category.rawValue : Redact.clean(text())
     }
 }

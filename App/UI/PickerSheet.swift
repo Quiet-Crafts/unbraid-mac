@@ -40,6 +40,8 @@ struct PickerSheet: View {
     @Environment(\.addProvider) private var addProvider
     @Environment(\.openSettings) private var openSettings
     @State private var chosen: String?
+    @State private var protonBrowsing: ProtonSourceIdentity.Source?
+    @State private var protonFlow: ProtonSignInFlow?
     @State private var query = ""
     @State private var groupChoice: String?
     @State private var protocolChoice: String?
@@ -80,11 +82,13 @@ struct PickerSheet: View {
         _mine = State(initialValue: route?.imported == true || signed.isEmpty && (s.tailscale || !s.servers.isEmpty || !s.proxyServers.isEmpty))
         _viaChoice = State(initialValue: ViaChoice(entry: route?.via, native: route?.viaNative ?? false))
         _groupChoice = State(initialValue: current?.group)
+        if let current, m.protonSetup(current.provider) != nil {
+            _protonBrowsing = State(initialValue: ProtonSetup.savedSource(current))
+        }
         _protocolChoice = State(initialValue: current?.proto)
         // Preselect the current place with the protocol the rows will carry, so its row is highlighted.
         var l = current.flatMap { stale($0) ? nil : $0 }
-        let proto = effectiveProtocol(l?.provider, group: l?.group, choice: l?.proto)
-        l?.proto = proto
+        if let place = l { l?.proto = effectiveProtocol(place.provider, group: place.group, choice: place.proto) }
         _selection = State(initialValue: l.map(Choice.loc) ?? route.flatMap { r in r.own.map(Choice.own) ?? r.socks5.map { Choice.proxy($0.item) } ?? r.tsExit.map { Choice.ts(ip: $0, name: r.tsName ?? $0) } })
     }
 
@@ -99,7 +103,34 @@ struct PickerSheet: View {
     }
     private var group: String? { provider?.id == "nord" ? groupChoice : nil }
     private var proto: String? { effectiveProtocol(provider?.id, group: group, choice: protocolChoice) }
-    private var catalog: [Country] { provider.map { model.countries[$0.id] ?? [] } ?? [] }
+    private var protonSetup: ProtonSetup? { provider.flatMap { model.protonSetup($0.id) } }
+    private var protonAccount: KeyAccount? {
+        guard let plan = provider as? any ProtonPlan, protonSetup != nil, let blob = model.accounts[plan.id] else { return nil }
+        return try? plan.keyAccount(blob)
+    }
+    private var protonSourceText: ProtonSourceText? {
+        protonSetup?.sourceText(thirdParty: protonAccount?.protonCatalogue == true, browsing: protonBrowsing)
+    }
+    private var catalog: [Country] {
+        if let protonSetup {
+            guard let source = protonSourceText?.source else { return [] }
+            if source == .firstParty {
+                guard let catalogue = protonSetup.catalogue,
+                      catalogue.authenticated.scope.account == protonAccount?.protonSessionID else { return [] }
+                return catalogue.countries
+            }
+        }
+        return provider.map { model.countries[$0.id] ?? [] } ?? []
+    }
+
+    private func tagProton(_ location: Location) -> Location {
+        ProtonSetup.location(location, source: protonSourceText?.source)
+    }
+
+    private var selectionIsBrowsable: Bool {
+        guard !mine, protonSetup != nil, let selectedLocation else { return true }
+        return !catalog.isEmpty && protonSourceText?.canSelect(selectedLocation) == true
+    }
     /// Specialty groups exist in a few countries only: list just those.
     private var countries: [Country] { allowed.map { a in catalog.filter { a.contains($0.code) } } ?? catalog }
     private var hasLoad: Bool { provider?.hasLoad == true }
@@ -113,18 +144,32 @@ struct PickerSheet: View {
     private func proxy(_ item: String) -> Socks5Profile? { proxies.first { $0.item == item } }
 
     private func place(_ country: Country, _ city: City? = nil) -> Location {
-        Location(provider: provider?.id ?? "", countryId: country.id, countryCode: country.code, country: country.name,
-                 cityId: city?.id, city: city?.name, region: city?.key, group: group, proto: proto)
+        tagProton(Location(provider: provider?.id ?? "", countryId: country.id, countryCode: country.code, country: country.name,
+                           cityId: city?.id, city: city?.name, region: city?.key, group: group, proto: proto))
     }
 
-    private var anywhere: Location { Location(provider: provider?.id ?? "", group: group, proto: proto) }
+    private var anywhere: Location { tagProton(Location(provider: provider?.id ?? "", group: group, proto: proto)) }
 
     // MARK: Body
 
     var body: some View {
         SheetFrame(title: title, subtitle: subtitle, width: SheetWidth.browser) {
             sourceRow
-            if !mine { controls }
+            if !mine {
+                controls
+                if let protonSourceText {
+                    ProtonSourceLine(sourceText: protonSourceText) { source in
+                        protonBrowsing = source
+                        selection = nil
+                        expanded = []
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, Layout.gutter).padding(.bottom, 10)
+                    if protonSourceText.source == .firstParty, protonSetup?.status == .unavailable, !catalog.isEmpty {
+                        Button("Retry Proton's Server List") { retryProton() }
+                            .disabled(retrying).padding(.horizontal, Layout.gutter).padding(.bottom, 10)
+                    }
+                }
+            }
             if mine { searchRow }
             if route != nil { viaRow }
             Divider()
@@ -134,7 +179,7 @@ struct PickerSheet: View {
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(applying)
             Button(existingRoute != nil ? "Show \(picked ?? "…")" : "Use \(picked ?? "…")") { apply() }
-                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || viaField.problem != nil)
+                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || viaField.problem != nil || !selectionIsBrowsable)
         }
         .frame(height: 620)
         .task(id: "\(provider?.id ?? "")\(group ?? "")") {
@@ -146,21 +191,41 @@ struct PickerSheet: View {
                 allowed = countries
             }
         }
-        .task(id: "\(provider?.id ?? "")\(catalog.isEmpty)") { await load() }
+        .task(id: "\(provider?.id ?? "")\(catalog.isEmpty)\(protonSourceText?.title ?? "")") { await load() }
+        .protonSignInSheet($protonFlow)
         // After saving, the new server is selected, so "Use [Name]" applies it.
         .sheet(isPresented: $addingProxy) { ProxySheet { addedProxy = $0; selection = .proxy($0.profile.item); return nil } }
         .onChange(of: selection) { proxyError = nil }
+        // Asked here while the picker is open: the main window can't show an alert behind this sheet, and Use waits for it.
+        .limitAlert(shown: true)
     }
 
     /// An empty catalogue is fetched; a fetch that never lands is reported after a while.
     private func load() async {
         timedOut = false
         guard let p = provider, catalog.isEmpty else { return }
+        if let protonSetup {
+            guard let source = protonSourceText?.source else { return }
+            if source == .firstParty {
+                if retrying, let id = protonAccount?.protonSessionID { await protonSetup.reload(for: id) }
+                retrying = false
+                return
+            }
+        }
         model.refreshCountries(p.id)
         // Cancelled by a switch to another provider: that one's own wait decides, not this late wake-up.
         guard (try? await Task.sleep(for: .seconds(10))) != nil else { return }
         timedOut = true
         retrying = false
+    }
+
+    private func retryProton() {
+        guard let protonSetup, let id = protonAccount?.protonSessionID, !retrying else { return }
+        retrying = true
+        Task {
+            await protonSetup.reload(for: id)
+            retrying = false
+        }
     }
 
     private var title: String {
@@ -211,7 +276,7 @@ struct PickerSheet: View {
             HStack(spacing: 12) {
                 if let p = provider {
                     Menu {
-                        Picker("Provider", selection: Binding(get: { p.id }, set: { chosen = $0; expanded = []; protocolChoice = current?.provider == $0 ? current?.proto : nil; keepSelection(mine: false, provider: $0) })) {
+                        Picker("Provider", selection: Binding(get: { p.id }, set: { chosen = $0; protonBrowsing = nil; expanded = []; protocolChoice = current?.provider == $0 ? current?.proto : nil; keepSelection(mine: false, provider: $0) })) {
                             ForEach(signed, id: \.id) { Text($0.name).tag($0.id) }
                         }.pickerStyle(.inline)
                         Divider()
@@ -389,9 +454,17 @@ struct PickerSheet: View {
     }
 
     @ViewBuilder private var locations: some View {
-        if catalog.isEmpty {
+        if protonSetup != nil, protonSourceText == nil, let provider {
             VStack(spacing: 10) {
-                if catalogFailed || timedOut {
+                Text(ProtonSourceText.signInToChooseLocation)
+                    .foregroundStyle(.secondary)
+                Button("Sign In to Proton…") { protonFlow = model.protonSignIn(provider.id) }
+            }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if catalog.isEmpty {
+            VStack(spacing: 10) {
+                if protonSourceText?.source == .firstParty
+                    ? protonSetup?.status == .unavailable && !retrying
+                    : catalogFailed || timedOut {
                     Text(provider.map { "Couldn't get \($0.name)'s server list." } ?? "Couldn't get the server list.").foregroundStyle(.secondary)
                     Button("Retry") { retrying = true; Task { await load() } }
                 } else { ProgressView("Loading locations") }
@@ -405,8 +478,7 @@ struct PickerSheet: View {
 
     @ViewBuilder private var browse: some View {
         Label { Text(hasLoad ? "Fastest anywhere" : "Automatic") } icon: { Image(systemName: "bolt.fill").foregroundStyle(Ink.dim) }.tag(Choice.loc(anywhere)).help("Any country, picked on connect")
-        let favs = favourites
-        if !favs.isEmpty { Section("Favourites") { ForEach(favs, id: \.favKey) { f in favourite(f) } } }
+        favouriteRows(favourites)
         Section("All Countries · \(countries.count)") {
             ForEach(countries) { c in
                 country(c, open: Binding(get: { expanded.contains(c.id) }, set: { if $0 { expanded.insert(c.id) } else { expanded.remove(c.id) } }))
@@ -417,13 +489,15 @@ struct PickerSheet: View {
 
     /// Search covers favourites, countries and cities of the chosen provider.
     @ViewBuilder private var results: some View {
-        let favs = favourites.filter { hit($0.label) }
+        let allFavourites = favourites
+        let favs = allFavourites.locations.filter { hit($0.label) }
         let byName = countries.filter { hit($0.name) || hit($0.code) }
         let cities = countries.filter { c in !byName.contains(c) }.flatMap { c in c.cities.filter { hit($0.name) }.map { (c, $0) } }
+        // The hint about earlier favourites is for browsing, never above search results.
+        favouriteRows((favs, nil))
         if favs.isEmpty && byName.isEmpty && cities.isEmpty {
             Text("No matches").foregroundStyle(.secondary)
         } else {
-            if !favs.isEmpty { Section("Favourites") { ForEach(favs, id: \.favKey) { favourite($0) } } }
             Section("Locations") {
                 ForEach(byName) { country($0, open: nil) }
                 ForEach(cities, id: \.1.id) { c, ct in city(ct, in: c, subtitle: c.name) }
@@ -431,16 +505,32 @@ struct PickerSheet: View {
         }
     }
 
-    private var favourites: [Location] {
+    private var favourites: (locations: [Location], hint: String?) {
+        let providerID = provider?.id
+        let saved = model.setup.favorites.filter { $0.provider == providerID && !stale($0) }
+        let visible: (locations: [Location], hint: String?) =
+            protonSetup == nil ? (saved, nil) : (protonSourceText?.favourites(saved) ?? ([], nil))
         var seen = Set<Location>()
-        return model.setup.favorites.filter { $0.provider == provider?.id && !stale($0) && seen.insert($0.favKey).inserted }
+        return (visible.locations.filter { seen.insert($0.favKey).inserted }, visible.hint)
+    }
+
+    @ViewBuilder private func favouriteRows(_ favourites: (locations: [Location], hint: String?)) -> some View {
+        if !favourites.locations.isEmpty {
+            Section("Favourites") { ForEach(favourites.locations, id: \.favKey) { favourite($0) } }
+        } else if let hint = favourites.hint {
+            Text(hint).foregroundStyle(.secondary)
+        }
     }
 
     private func favourite(_ f: Location) -> some View {
         var l = f
-        l.group = group
-        l.proto = proto
-        return PlaceRow(loc: l, title: f.label, code: f.code, source: source, selected: selectedLocation) { choose($0) }.tag(Choice.loc(l))
+        if protonSetup == nil {
+            l.group = group
+            l.proto = proto
+        }
+        l = tagProton(l)
+        return PlaceRow(loc: l, title: f.label, code: f.code, source: source, selected: selectedLocation, savedFavourite: f) { choose($0) }
+            .tag(Choice.loc(l))
     }
 
     private func country(_ c: Country, open: Binding<Bool>?) -> some View {
@@ -561,6 +651,7 @@ struct PickerSheet: View {
 
     /// Follows Android: "" adds a route, a route id changes it, "app:<key>" adds one and moves the app onto it.
     private func apply() {
+        guard selectionIsBrowsable else { return }
         switch selection {
         case .loc(var l):
             // A Nord server found over OpenVPN may have no NordLynx key: it is kept only where it can be used.
@@ -605,11 +696,13 @@ private struct PlaceRow: View {
     var expanded: Binding<Bool>?
     let source: (any Provider, String)?
     let selected: Location?
+    var savedFavourite: Location?
     let onServer: (Location) -> Void
     @State private var servers = false
 
     var body: some View {
-        let fav = model.setup.favorites.contains { $0.favKey == loc.favKey }
+        let favourite = savedFavourite ?? loc
+        let fav = model.setup.favorites.contains { $0.favKey == favourite.favKey }
         HStack(spacing: 8) {
             if let expanded {
                 Button { withAnimation(reduceMotion ? nil : .smooth(duration: 0.18)) { expanded.wrappedValue.toggle() } } label: {
@@ -638,7 +731,7 @@ private struct PlaceRow: View {
                     }
             }
             if count > 0 { Text("\(count.formatted()) servers").font(.callout).foregroundStyle(.secondary) }
-            Button { model.toggleFavorite(loc) } label: { Image(systemName: fav ? "star.fill" : "star") }
+            Button { model.toggleFavorite(favourite) } label: { Image(systemName: fav ? "star.fill" : "star") }
                 .buttonStyle(.quiet).foregroundStyle(fav ? AnyShapeStyle(Ink.warningText) : AnyShapeStyle(.secondary))
                 .help(fav ? "Remove from Favourites" : "Add to Favourites")
                 .accessibilityLabel("\(fav ? "Remove" : "Add") \(loc.label) \(fav ? "from" : "to") Favourites")

@@ -55,7 +55,7 @@ struct ConnectionDock: View {
         switch v.phase {
         case .off:
             let failed = RunState.OffStatus(error: v.error) == .failed
-            Button { model.connect() } label: { wide(failed ? "Try Again" : "Connect", failed ? "arrow.clockwise" : "power") }
+            Button { model.connect(observeKey: true) } label: { wide(failed ? "Try Again" : "Connect", failed ? "arrow.clockwise" : "power") }
                 .modifier(DockButtonStyle(compact: compact, prominent: true)).keyboardShortcut("k")
         case .connecting:
             Button { model.disconnect() } label: { wide("Cancel", "xmark") }
@@ -78,7 +78,7 @@ struct ConnectionDock: View {
             } }
         case .paused:
             GlassEffectContainer(spacing: 6) { HStack(spacing: 6) {
-                Button { model.connect() } label: { wide("Resume", "play.fill") }.modifier(DockButtonStyle(compact: compact, prominent: true))
+                Button { model.connect(observeKey: true) } label: { wide("Resume", "play.fill") }.modifier(DockButtonStyle(compact: compact, prominent: true))
                 options { Button("Disconnect", role: .destructive) { model.disconnect() } }
             } }
         }
@@ -122,10 +122,17 @@ struct RouteBadge: View {
         }
         .frame(width: size, height: size)
         .overlay(alignment: .bottomTrailing) {
-            if let c = route?.color {
-                Capsule().fill(c).frame(width: size * 0.16, height: size * 0.42)
-                    .rotationEffect(.degrees(22)).offset(x: size * 0.06, y: size * 0.04)
-                    .shadow(color: .black.opacity(0.15), radius: 0.5)
+            if let route {
+                Group {
+                    if route.viaMark {
+                        DoubleSlash(color: route.color, height: size * 0.42, barWidth: size * 0.16, angle: 22)
+                    } else {
+                        Capsule().fill(route.color).frame(width: size * 0.16, height: size * 0.42)
+                            .rotationEffect(.degrees(22))
+                    }
+                }
+                .offset(x: size * 0.06, y: size * 0.04)
+                .shadow(color: .black.opacity(0.15), radius: 0.5)
             }
         }
         .saturation(dimmed ? 0.7 : 1)
@@ -157,6 +164,7 @@ struct RouteBadge: View {
 struct SearchField: NSViewRepresentable {
     @Binding var text: String
     var prompt = "Search"
+    var focusOnMount: Binding<Bool>? = nil
 
     func makeNSView(context: Context) -> NSSearchField {
         let f = NSSearchField()
@@ -168,6 +176,15 @@ struct SearchField: NSViewRepresentable {
         f.target = context.coordinator
         f.action = #selector(Coordinator.changed(_:))
         context.coordinator.observe(f)
+        if let focusOnMount, focusOnMount.wrappedValue {
+            DispatchQueue.main.async { [weak f] in
+                guard focusOnMount.wrappedValue else { return }
+                focusOnMount.wrappedValue = false
+                guard let f, let window = f.window, window.isKeyWindow,
+                      window.attachedSheet == nil, window.sheetParent == nil else { return }
+                window.makeFirstResponder(f)
+            }
+        }
         return f
     }
 

@@ -7,6 +7,19 @@ import os
 nonisolated enum Log {
     private static let log = Logger(subsystem: "app.unbraid", category: "unbraid")
 
+    /// Only known backend states can become public log facts.
+    static func tailscaleBackendTransition(from previous: String?, to current: String) -> String? {
+        func label(_ state: String) -> String {
+            switch state {
+            case "NoState", "InUseOtherUser", "NeedsLogin", "NeedsMachineAuth", "Stopped", "Starting", "Running": state
+            default: "Unknown"
+            }
+        }
+        let old = previous.map(label) ?? "Unobserved"
+        let new = label(current)
+        return old == new ? nil : "\(old) -> \(new)"
+    }
+
     /// A message written in the code: public.
     static func info(_ s: StaticString) { log.info("\(s.description, privacy: .public)") }
     static func error(_ s: StaticString) { log.error("\(s.description, privacy: .public)") }

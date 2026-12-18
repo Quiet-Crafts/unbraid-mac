@@ -15,6 +15,32 @@ final class EngineSimTests: XCTestCase {
     private let key = "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI="
     private let otherKey = "5p4RkybdRU5uaDi90eu4KZPTFif0lKCg4Qp6t1c4F30="
 
+    func testTrafficLogWaitAcceptsLateRoutingDecision() {
+        let inbound = EngineSim.Went(from: alpha, to: nowhere)
+        for decision in [EngineSim.Went(from: alpha, to: nowhere, outbound: "direct"),
+                         EngineSim.Went(from: alpha, to: nowhere, refusedBy: "ip_cidr=127.0.0.0/8")] {
+            let start = ContinuousClock.now
+            var now = start
+            let record = EngineSim.waitForTraffic(lookup: false, now: { now },
+                                                  pause: { now += .milliseconds(40) }) {
+                [now < start + .seconds(6) ? inbound : decision]
+            }
+            XCTAssertEqual(record, decision)
+            XCTAssertEqual(now, start + .seconds(6))
+        }
+    }
+
+    func testTrafficLogWaitTimesOutWithoutRoutingDecision() {
+        let start = ContinuousClock.now
+        var now = start
+        let record = EngineSim.waitForTraffic(lookup: false, now: { now },
+                                              pause: { now += .milliseconds(40) }) {
+            [EngineSim.Went(from: alpha, to: nowhere)]
+        }
+        XCTAssertNil(record)
+        XCTAssertEqual(now, start + .seconds(12))
+    }
+
     // MARK: - The setups
 
     /// A realistic setup: three provider routes, a VPN route as the default, an app each on a route, one blocked, one
@@ -466,6 +492,132 @@ final class EngineSimTests: XCTestCase {
 
     // MARK: - Lookups
 
+    private let localRule = DnsRule(names: "lab.test", server: "192.168.178.53", via: .wireGuard)
+    private let coveredName = "printer.lab.test"
+    private let uncoveredName = "printer.notlab.test"
+
+    private func localNamesSetup() -> Setup {
+        let home = Home(wg: WgPeer(name: "Lab", privateKey: key, address: ["192.168.178.1/24"],
+                                   publicKey: otherKey, endpoint: "192.0.2.1:51820", allowedIps: ["192.168.178.0/24"]))
+        var setup = Setup(routes: [], defaultRoute: DIRECT, home: home)
+        setup.prefs.dnsRules = [localRule]
+        return setup
+    }
+
+    private func localResolverTag(in config: String) throws -> String {
+        let dns = try XCTUnwrap(try EngineSim.json(config)["dns"] as? [String: Any])
+        let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let server = try XCTUnwrap(servers.first { $0["server"] as? String == localRule.server })
+        XCTAssertEqual(server["type"] as? String, "udp")
+        XCTAssertEqual(server["detour"] as? String, "home-wg")
+        return try XCTUnwrap(server["tag"] as? String)
+    }
+
+    func testLocalNameLookupUsesItsCompiledHomeResolver() throws {
+        let input = input(localNamesSetup())
+        let config = try ConfigVet.check(Compiler.compile(input))
+        let tag = try localResolverTag(in: config)
+        let fixedAddress = "192.168.178.70"
+        let responder = try EngineSim.Responder(tag: tag, answerAddress: fixedAddress)
+        let sim = try EngineSim.start(config: config, input: input, responderOverrides: [tag: responder])
+        defer { sim.stop() }
+
+        let covered = try sim.lookup(coveredName)
+        XCTAssertEqual(responder.received, 1, "The covered query reached its own resolver once")
+        XCTAssertTrue(sim.logText().split(separator: "\n").contains {
+            $0.contains("exchanged A \(coveredName). ") && $0.hasSuffix(" IN A \(fixedAddress)")
+        }, "sing-box received the fixed A record for the covered name")
+        // The compiler gives the client a stand-in address so later connections retain the requested name.
+        XCTAssertEqual(covered.went.server, "fake")
+        XCTAssertNotNil(covered.answer.wholeMatch(of: /127\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7])\.\d+\.\d+/))
+
+        let uncovered = try sim.lookup(uncoveredName)
+        XCTAssertEqual(uncovered.went.server, "fake")
+        XCTAssertFalse(uncovered.answer.isEmpty)
+        XCTAssertEqual(responder.received, 1, "The uncovered query never went to the local resolver")
+    }
+
+    func testLocalNameConnectionUsesHomeAndUncoveredNameFollowsDefault() throws {
+        var setup = localNamesSetup()
+        setup.routes = [route("b", 228, "US", "United States")]
+        setup.defaultRoute = "b"
+        // The extra AllowedIPs range only matches the named rule, never the ordinary private Home subnet rule.
+        // Both resolvers return the same loopback IP, so the address alone cannot explain a different outbound.
+        let extraRange = "203.0.113.0/24"
+        setup.home.wg?.allowedIps.append(extraRange)
+        let input = input(setup)
+        let config = try ConfigVet.check(Compiler.compile(input))
+        let tag = try localResolverTag(in: config)
+        let responder = try EngineSim.Responder(tag: tag)
+        let sim = try EngineSim.start(config: config, input: input, cidrStandIns: [extraRange: ["127.0.0.1/32"]],
+                                      responderOverrides: [tag: responder])
+        defer { sim.stop() }
+
+        let covered = try sim.standIn(coveredName)
+        let uncovered = try sim.standIn(uncoveredName)
+        XCTAssertEqual(responder.received, 1, "Only the covered lookup reached the Home resolver")
+        XCTAssertNotEqual(covered, uncovered, "The names must have distinct fake addresses")
+        for (address, outbound, domain) in [(covered, "home-wg", coveredName), (uncovered, "r-b", uncoveredName)] {
+            guard EngineWalk.inCidr(address, "127.64.0.0/10") else {
+                XCTFail("Expected an address in the simulator's fake pool")
+                continue
+            }
+            // Dial the IP alone. The engine has to recover the name from its earlier DNS answer.
+            let result = try sim.connect(address)
+            XCTAssertEqual(result.went.outbound, outbound, result.went.described)
+            XCTAssertEqual(result.went.domain, domain, result.went.described)
+            XCTAssertEqual(result.code, "200", result.went.described)
+        }
+    }
+
+    func testEmergencyDirectRefusesCoveredLocalNames() throws {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.prefs.dnsRules = [localRule]
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: app("unbraid"))
+        let config = try ConfigVet.check(Compiler.fallback(prefs: setup.prefs, selfPattern: input.selfPattern))
+        XCTAssertTrue(ConfigVet.isFallback(config))
+        let sim = try EngineSim.start(config: config, input: input)
+        defer { sim.stop() }
+
+        XCTAssertEqual(try sim.lookupStatus(coveredName), "REFUSED")
+        XCTAssertEqual(try sim.lookupStatus(uncoveredName), "NOERROR")
+        XCTAssertEqual(try sim.lookup(uncoveredName, "TXT").answer, "resolver-local")
+    }
+
+    private func assertLocalNamesRefused(_ sim: EngineSim, as key: String = EngineSim.unowned,
+                                         file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(try sim.lookupStatus(coveredName, as: key), "REFUSED", file: file, line: line)
+        XCTAssertEqual(try sim.lookupStatus(coveredName, "TXT", as: key), "REFUSED", file: file, line: line)
+        XCTAssertEqual(try sim.lookupStatus(uncoveredName, as: key), "NOERROR", file: file, line: line)
+        XCTAssertEqual(try sim.lookup(uncoveredName, "TXT", as: key).answer, "resolver-local", file: file, line: line)
+    }
+
+    func testPausedRefusesCoveredLocalNames() throws {
+        let sim = try EngineSim.start(Compiler.pausedInput(input(localNamesSetup())))
+        defer { sim.stop() }
+        try assertLocalNamesRefused(sim)
+    }
+
+    func testDenyAllRefusesCoveredLocalNamesForDirectApps() throws {
+        var setup = setup()
+        let local = localNamesSetup()
+        setup.home = local.home
+        setup.prefs.dnsRules = local.prefs.dnsRules
+        let input = input(setup)
+        let sim = try EngineSim.start(config: try Compiler.denyAll(input), input: input)
+        defer { sim.stop() }
+        try assertLocalNamesRefused(sim, as: gamma)
+    }
+
+    func testStaleFallbackRefusesCoveredLocalNames() throws {
+        let setup = localNamesSetup()
+        let input = input(setup)
+        let config = try Compiler.staleFallback(setup, selfPattern: input.selfPattern, apps: input.apps)
+        let sim = try EngineSim.start(config: config, input: input)
+        defer { sim.stop() }
+        try assertLocalNamesRefused(sim)
+    }
+
     func testLookupsComeFromTheRouteResolvers() throws {
         let sim = try EngineSim.start(input(setup()))
         defer { sim.stop() }
@@ -607,6 +759,7 @@ final class EngineSimTests: XCTestCase {
     @MainActor
     func testRefreshedFallbackHoldsVpnDnsAndRemoteHomeButKeepsLan() async throws {
         var s = setup()
+        s.prefs.dnsRules = [localRule]
         s.home.wg = WgPeer(name: "Home", privateKey: "", address: [], publicKey: "", endpoint: "home.example:51820",
                            allowedIps: ["192.168.77.0/24"])
         var i = input(s)
@@ -633,6 +786,7 @@ final class EngineSimTests: XCTestCase {
                         "192.168.77.0/24": ["\(home)/32"]]
         let sim = try EngineSim.start(config: note.fallback, input: i, cidrStandIns: standIns)
         defer { sim.stop() }
+        try assertLocalNamesRefused(sim)
         for app in [alpha, omega] {
             try assertRefused(sim, app: app)
             XCTAssertEqual(try sim.lan(app).outbound, "direct")
@@ -729,6 +883,156 @@ final class EngineSimTests: XCTestCase {
             try assertRefused(sim, app: name == nil ? alpha : gamma)
             try assertConnection(sim, app: name == nil ? delta : alpha, outbound: "r-a", resolver: "dns-r-a")
             try assertConnection(sim, app: name == nil ? gamma : delta, outbound: "direct", resolver: "local")
+        }
+    }
+
+    @MainActor
+    func testAppExitRestoresOnlyItsOwnTrial() throws {
+        let provider = TrialProvider()
+        let run = try XCTUnwrap(try provider.startTrial())
+        XCTAssertNil(provider.staging.cancelTrial(ownedBy: UUID()))
+        XCTAssertTrue(provider.staging.mayCheckTrial(run.ticket, running: run, authorized: provider.authorized))
+        XCTAssertEqual(provider.config, "candidate")
+
+        let ticket = try XCTUnwrap(provider.staging.cancelTrial(ownedBy: provider.basis.session))
+        XCTAssertEqual(ticket, run.ticket)
+        try provider.restoreIfNeeded(ticket)
+        try provider.restoreIfNeeded(ticket)
+        XCTAssertEqual(provider.config, "predecessor")
+        XCTAssertEqual(provider.restorations, 1)
+    }
+
+    @MainActor
+    func testIneligibleEngineLifecyclesNeverPropose() async throws {
+        enum Event: CaseIterable { case pause, restart, recovery, unattendedStart }
+        for event in Event.allCases {
+            let fixture = try await disguiseFixture()
+            var trial = fixture.healthTrial()
+            let initialCheck = await trial.beginConfirmedCheck()
+            let check = try XCTUnwrap(initialCheck)
+            let failure = await check.probeForTesting { false }
+            let proposal = await trial.resolveConfirmed(check, result: try XCTUnwrap(failure))
+            XCTAssertNotNil(proposal, "An attended baseline is eligible")
+            let before = try fixture.identity()
+
+            switch event {
+            case .pause, .recovery:
+                // The protective config has no eligible group evidence.
+                fixture.engine.current = nil
+            case .restart:
+                // A fresh engine process cannot reuse the observation from before restart.
+                fixture.engine.current = try fixture.identity(processSession: UUID())
+            case .unattendedStart:
+                // A sealed start can have an install stamp without an attended observation.
+                fixture.engine.current = try fixture.identity(processSession: before.installed.stamp.processSession, starts: 2)
+                fixture.engine.observed = nil
+            }
+
+            let staleInstall = await trial.beginInstall(try XCTUnwrap(proposal))
+            let newCheck = await trial.beginConfirmedCheck()
+            XCTAssertNil(staleInstall, "\(event)")
+            XCTAssertNil(newCheck, "\(event)")
+        }
+    }
+
+    @MainActor
+    func testUnknownTrialAnswerExpiresAndRestoresPredecessor() async throws {
+        let fixture = try await disguiseFixture()
+        let predecessor = try XCTUnwrap(fixture.engine.current)
+        var trial = fixture.healthTrial()
+        _ = try await DisguiseTrialTests.installHealthTrial(fixture, in: &trial)
+        let installed = try XCTUnwrap(fixture.engine.current)
+        let check = try DisguiseTrialTests.trialCheck(&trial)
+        let answer = await check.probeForTesting { nil }
+        var history = MullvadRecovery.FailureHistory()
+        XCTAssertEqual(trial.resolveTrial(check, result: try XCTUnwrap(answer), history: &history), .retry)
+        XCTAssertEqual(fixture.engine.current, installed)
+
+        try await fixture.expireTrialInProvider()
+
+        let restored = try XCTUnwrap(fixture.engine.current)
+        XCTAssertEqual(restored.publication, predecessor.publication)
+        XCTAssertEqual(restored.installed.revision, predecessor.installed.revision)
+        XCTAssertEqual(restored.installed.stamp.starts, installed.installed.stamp.starts + 1)
+        XCTAssertEqual(trial.beginTrialCheck(), .trialEnded)
+        XCTAssertEqual(fixture.publicationAttempts, 0)
+    }
+
+    @MainActor
+    func testFailedTrialSwapRestoresAuthorizedPredecessor() throws {
+        for superseded in [false, true] {
+            let provider = TrialProvider()
+            XCTAssertThrowsError(try provider.startTrial(install: { _ in
+                provider.config = nil
+                if superseded {
+                    provider.authorized = .init(namespace: UUID(), generation: 1, nonce: UUID())
+                    provider.config = "winner"
+                }
+                throw Fail("Simulated native swap failure")
+            }))
+            XCTAssertEqual(provider.config, superseded ? "winner" : "predecessor")
+            XCTAssertEqual(provider.restorations, superseded ? 0 : 1)
+            if !superseded { XCTAssertNotNil(try provider.startTrial()) }
+        }
+    }
+
+    @MainActor
+    func testNoOpTrialSwapCannotClaimAnInstall() throws {
+        let provider = TrialProvider()
+        XCTAssertNil(try provider.startTrial { _ in provider.basis.install })
+        XCTAssertEqual(provider.config, "predecessor")
+        XCTAssertEqual(provider.restorations, 0)
+        XCTAssertNotNil(try provider.startTrial())
+    }
+
+    @MainActor
+    private func disguiseFixture() async throws -> DisguiseTrialTests.Fixture {
+        let fixture = try await DisguiseTrialTests.Fixture.make()
+        addTeardownBlock { try await fixture.cleanUp() }
+        let committed = await fixture.authority.commit(fixture.receipt)
+        XCTAssertTrue(committed)
+        return fixture
+    }
+
+    /// The provider's serial queue is represented by the main actor. No real engine or connection is opened.
+    @MainActor
+    private final class TrialProvider {
+        let staging = Staging()
+        var basis = Staging.TrialBasis.testing(session: UUID(), uid: 424242,
+            install: .init(processSession: UUID(), starts: 1),
+            publication: .init(namespace: UUID(), generation: 1, nonce: UUID()))
+        lazy var authorized = Optional(basis.publication)
+        var config: String? = "predecessor"
+        private(set) var restorations = 0
+        private var run: Staging.TrialRun?
+
+        func startTrial(install: ((Staging.Entry) throws -> InstallStamp)? = nil) throws -> Staging.TrialRun? {
+            let staged = try XCTUnwrap(staging.stageTrial("candidate", replacing: basis, epoch: staging.epoch(for: basis.uid)))
+            XCTAssertTrue(staging.takeTrial(staged.token, ticket: staged.ticket, current: basis))
+            run = try staging.swapTrial(staged.ticket, current: basis, authorized: { authorized },
+                                        install: install ?? installCandidate, restore: restore)
+            return run
+        }
+
+        private func installCandidate(_ entry: Staging.Entry) -> InstallStamp {
+            config = entry.config
+            return .init(processSession: basis.install.processSession, starts: basis.install.starts + 1)
+        }
+
+        func restoreIfNeeded(_ ticket: Staging.TrialTicket) throws {
+            if let predecessor = staging.takeTrialRestoration(ticket, running: run, authorized: authorized) {
+                try restore(predecessor)
+            }
+        }
+
+        private func restore(_ predecessor: Staging.TrialBasis) throws {
+            XCTAssertEqual(predecessor, basis)
+            restorations += 1
+            config = "predecessor"
+            run = nil
+            basis = .testing(session: predecessor.session, uid: predecessor.uid,
+                             install: .init(processSession: predecessor.install.processSession, starts: predecessor.install.starts + 1),
+                             publication: predecessor.publication)
         }
     }
 

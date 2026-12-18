@@ -75,7 +75,7 @@ final class SpeedTest {
     /// A test is under way (Tailscale may be on its test node on purpose).
     var testing: Bool { (run.map { [.preparing, .download, .upload].contains($0.phase) } ?? false) || (all.map { [.preparing, .deciding, .download, .upload].contains($0.phase) } ?? false) }
     /// A Tailscale node test is under way: Tailscale is on its test node on purpose.
-    var testingNode: Bool { testing && run?.exit.hasPrefix(Self.node) == true }
+    var testingNode: Bool { TsTestRecovery.ownsTemporaryExit(testing: testing, exit: run?.exit) }
     var phase: Phase? { run?.phase }
     /// The user agreed to M-Lab's terms (results, with the exit's IP address, are published); `start` refuses without.
     var consented: Bool {
@@ -93,9 +93,9 @@ final class SpeedTest {
     /// Tailscale exit nodes the test can switch to: online, and not already carrying a route (those test as the route).
     static func nodes() -> [TsNode] {
         // The setup that runs: an edit the engine didn't take doesn't move Tailscale's exit node.
-        let c = Connection.shared, s = c.running ?? Store.shared.setup
-        if !c.tags.values.contains(Compiler.tsTag) && !s.tailscale { return [] }
-        return c.state.tsExitNodes.filter { $0.online && !$0.id.isEmpty && $0.ip != s.tsExit }
+        let c = Connection.shared
+        guard c.state.phase == .on, let routing = c.routing, routing.tailscale else { return [] }
+        return c.state.tsExitNodes.filter { $0.online && !$0.id.isEmpty && $0.ip != routing.tsExit }
     }
 
     /// The exit a running test measures through tunnel `tag`, so its traffic is counted there; nil = none.
@@ -145,6 +145,7 @@ final class SpeedTest {
                       via: node != nil ? "Tailscale" : route?.source ?? "", name: node?.name ?? vpnServer?.name ?? route?.name ?? "",
                       ip: node?.ip ?? vpnServer?.ip ?? "", epoch: Stats.shared.epoch, mine: attempt, recordAs: StatsMath.idOf(exit, setup: setup))
         job.strict = !anywhere
+        let selectedEngine = conn.engineEpoch
         run = Run(exit: exit, nodeName: node?.name)
         nodeEngine = nil
         trace.reset()
@@ -161,24 +162,28 @@ final class SpeedTest {
                 await measure(job)
                 return
             }
-            store.tsTestNode = true
             // Measured only through the configuration it switched: a reload or a pause meanwhile ends the test.
             var job = job
-            job.engine = Connection.shared.engineEpoch
+            job.engine = selectedEngine
             job.tunnelEngine = await Connection.shared.tunnel.engineCount()
             if attempt != job.mine { return }
-            var (ok, sent) = await switchNode(node.id, job.mine)
-            // No answer in time: it may still land, or not. Tailscale's status says which (for a few seconds).
-            if ok == nil, let sent, attempt == job.mine, await Self.shown(node.id, after: sent, within: .seconds(5)) { ok = true }
-            let switched = ok == true
+            let result = await switchNode(node, job.mine, engine: selectedEngine)
+            var switched = false
+            if case let .sent(ok, sent) = result {
+                switched = ok == true
+                // An unanswered switch may still land. Give Tailscale's status a few seconds to confirm it.
+                if ok == nil, let sent, attempt == job.mine {
+                    switched = await Self.shown(node.id, after: sent, within: .seconds(5))
+                }
+            }
             // Switching is a blocking call; give Tailscale a moment to reach the new node before measuring.
             if switched { try? await Task.sleep(for: .milliseconds(1500)) }
             if attempt != job.mine { return }
             if switched { nodeEngine = job.engine; await measure(job) } else {
-                run = Run(exit: exit, phase: .failed, error: ok == false ? "Tailscale couldn't switch to \(node.name)." : "Tailscale didn't confirm the switch to \(node.name).")
+                run = Run(exit: exit, phase: .failed, error: result.failureMessage(node: node.name))
             }
             // A test stopped meanwhile was put back by `cancel()`; this one mustn't undo the next test's switch.
-            if attempt == job.mine { await restoreNode() }
+            if case .sent = result, attempt == job.mine { await restoreNode() }
         }
         return true
     }
@@ -540,6 +545,8 @@ final class SpeedTest {
     /// extension cuts one off only after 5 seconds, and even then it may still be made): until then a restore is repeated now and then, so a late one can't leave the routed
     /// apps on the test node; and how long nothing is sent after one went unanswered.
     private var tsr = TsRestore()
+    private var recovery = TsTestRecovery()
+    private var lastRecovery: TsTestRecovery.Key?
     /// When the last switch or restore was sent.
     private var lastCall: ContinuousClock.Instant?
     private var followUp: Task<Void, Never>?
@@ -547,18 +554,34 @@ final class SpeedTest {
     /// The app is quitting: no new test starts.
     private var settling = false
 
-    /// True done, false refused (or skipped: the test was stopped while the switch waited its turn), nil no answer; and
-    /// when it was sent.
-    private func switchNode(_ id: String, _ mine: Int) async -> (Bool?, ContinuousClock.Instant?) {
+    /// Distinguish a failed note save from a sent switch. An unanswered switch can still land.
+    private func switchNode(_ node: TsNode, _ mine: Int, engine: [Int]) async -> TsTestRecovery.SwitchResult {
         await serial { [self] in
-            guard attempt == mine, !settling else { return (false, nil) }
-            // Asked again once no engine change is under way: the test may have been stopped while it waited.
-            return await Connection.shared.steady { _ -> (Bool?, ContinuousClock.Instant?) in
-                guard attempt == mine, !settling else { return (false, nil) }
-                let r = await set(id, switching: true)
-                return (r, lastCall)
-            } ?? (false, nil)
+            let conn = Connection.shared, store = Store.shared
+            @MainActor func current() -> Bool {
+                attempt == mine && !settling && !store.extensionWipePending && conn.engineEpoch == engine && conn.tsStatus?.state == "Running" &&
+                Self.nodes().contains { $0.id == node.id && $0.ip == node.ip }
+            }
+            guard current() else { return .skipped }
+            return await conn.steady { _ -> TsTestRecovery.SwitchResult in
+                guard current(), let routing = conn.routing else { return .skipped }
+                if store.tsTestNode {
+                    guard await putBack(routing.tsExit, before: mine), current() else { return .skipped }
+                }
+                // Refuse the test unless we know where to go back and can prove the record survived the write.
+                guard let back = target(routing.tsExit), back != node.id else { return .skipped }
+                guard let note = store.beginNodeTest() else { return .noteSaveFailed }
+                guard current() else { store.clearNodeTest(note); return .skipped }
+                recovery = TsTestRecovery()
+                let result = await set(node.id, switching: true)
+                guard attempt == mine, conn.engineEpoch == engine, store.nodeTestNote() == note else { return .sent(false, at: lastCall) }
+                return .sent(result, at: lastCall)
+            } ?? .skipped
         }
+    }
+
+    private func target(_ routed: String?) -> String? {
+        TsTestRecovery.target(routed, Connection.shared.state.tsExitNodes.map { ($0.id, $0.ip, $0.name) })
     }
 
     /// Whether a status of Tailscale's received after [after] shows exit node [id] within [limit].
@@ -598,27 +621,60 @@ final class SpeedTest {
 
     /// Between engine changes: put back on what the configuration running then routes through.
     private func putBack() async -> Bool {
-        await Connection.shared.steady { [self] running in await putBack(running?.tsExit) } ?? false
+        await Connection.shared.steady { [self] _ in
+            guard let routing = Connection.shared.routing, routing.tailscale else { return false }
+            return await putBack(routing.tsExit)
+        } ?? false
     }
 
-    /// [routed]: the exit node of the configuration that runs, not of an edit the engine hasn't taken.
-    private func putBack(_ routed: String?) async -> Bool {
-        // The routed node isn't listed (yet): no exit node at all, so the routed apps lose the internet rather than use
-        // the test node; the flag stays and the next Tailscale status puts the routed node back.
-        let node = routed.flatMap { ip in Connection.shared.state.tsExitNodes.first { $0.ip == ip && !$0.id.isEmpty } }
-        // Never under a node test that started since this restore was asked for: its own end puts the node back.
-        guard !testingNode else { return false }
-        let want = node?.id ?? "", shows = Connection.shared.tsShows(want, after: lastCall)
+    /// Called only under serial and steady. A waiting test may finish its predecessor's restore
+    /// before writing its own note, never after sending its switch.
+    private func putBack(_ routed: String?, before mine: Int? = nil) async -> Bool {
+        let conn = Connection.shared, store = Store.shared
+        guard !testingNode || mine == attempt, conn.state.phase == .on, conn.tsStatus?.state == "Running" else { return false }
+        let note = store.nodeTestNote(), node = target(routed)
+        let key = TsTestRecovery.Key(engine: conn.engineEpoch, commit: conn.commits, routed: routed, target: node, note: note)
+        let want = key.want
+        func current() -> Bool {
+            conn.engineEpoch == key.engine && conn.routing?.tailscale == true && conn.routing?.tsExit == routed &&
+            conn.tsStatus?.state == "Running" && target(routed) == node && store.nodeTestNote() == note
+        }
+        let shows = conn.tsShows(want, after: lastCall)
+        if node != nil, recovery.confirmed(key, shows: shows) { return finishRecovery(note) }
+        recovery.restored = nil
+        if shows != true, recovery.waiting(key, now: .now) { return false }
+        if key != lastRecovery { tsr.forgetConfirmation(); lastRecovery = key }
         let ok: Bool, seen: Bool
         switch tsr.next(want: want, shows: shows, now: .now) {
         case .skip(let done): ok = done; seen = shows == true
-        // Shown only by a status after this answer: the next one comes back here.
-        case .send(let want): ok = await set(want, switching: false) == true; seen = false
+        case .send:
+            let answer = await set(want, switching: false)
+            guard current() else { return false }
+            let latest = conn.tsShows(want, after: lastCall)
+            if answer == false, latest != true, recovery.deferRetry(key, now: .now) {
+                // Never clear a node a fresh status has already confirmed.
+                if !want.isEmpty, await set("", switching: false) == true {
+                    if current(), recovery.exhausted(key) { conn.nodeRecoveryFailed() }
+                    return false
+                }
+                if current(), let action = recovery.request(key) { await conn.recoverNodeTest(action, note: note) }
+                return false
+            }
+            ok = latest ?? (answer == true)
+            seen = latest == true
         }
         let (done, pending) = tsr.final(ok: ok, routed: routed != nil, listed: node != nil, seen: seen, now: .now)
-        if done { Store.shared.tsTestNode = false }
         if pending { repeatRestore() }
-        return done
+        guard done else { return false }
+        recovery.restored = key
+        return finishRecovery(note)
+    }
+
+    private func finishRecovery(_ note: Store.NodeTestNote) -> Bool {
+        guard Store.shared.clearNodeTest(note) else { return false }
+        recovery = TsTestRecovery()
+        Connection.shared.nodeRecoveryFinished()
+        return true
     }
 
     /// Restores again a little later while an unanswered switch may still land, a few times at most; a test started

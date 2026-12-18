@@ -112,7 +112,8 @@ struct SitesTable: View {
 
     var body: some View {
         let week = Self.week(WeekBytes.shared.bytes)
-        AppsTable(rows: rows, week: week, peak: week.values.max() ?? 0, page: "sites", selection: $selection, sort: $sort, sites: true)
+        AppsTable(rows: rows, week: week, peak: week.values.max() ?? 0, page: "sites", viaMarks: AppModel.shared.setup.viaMarks,
+                  selection: $selection, sort: $sort, sites: true)
             .frame(maxHeight: Self.height(rows.count)).pageWidth()
     }
 }
@@ -207,7 +208,7 @@ struct AddWebsiteSheet: View {
         let name = s.label(id) + (id == s.defaultRoute ? " · Default" : "")
         return Button { choice = id } label: {
             HStack(spacing: 8) {
-                Slash(color: s.color(id)).frame(width: Measure.slashColumn)
+                Slash(color: s.color(id), via: s.route(id)?.viaMark == true).frame(width: Measure.slashColumn)
                 Text(name).lineLimit(1)
                 Spacer(minLength: 8)
                 if chosen { Image(systemName: "checkmark").font(.system(size: 12, weight: .semibold)).foregroundStyle(Ink.accentText) }

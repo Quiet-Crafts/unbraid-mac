@@ -1,6 +1,293 @@
 import XCTest
 
 final class SnapshotTests: XCTestCase {
+    func testWidgetOffersUnusedSharedRoutesAlongsideTheCurrentProfile() throws {
+        let spare = Route(id: "spare", loc: .init(countryCode: "SE"))
+        let desk = Profile(name: "Desk", defaultRoute: nl.id)
+        let travel = Profile(name: "Travel", defaultRoute: us.id)
+        var current = Setup(routes: [nl, us, spare], defaultRoute: nl.id, profiles: [desk, travel], profile: desk.name)
+
+        func connected(_ setup: Setup) -> Snapshot {
+            Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false, edited: setup, running: setup,
+                          exits: 1, week: [], silent: [spare.id], answering: [nl.id, us.id], savedSetupReady: true)
+        }
+
+        let on = connected(current)
+        let decoded = try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(on))
+        XCTAssertEqual(decoded.routes.map(\.id), [nl.id])
+        XCTAssertEqual(decoded.visibleSavedRoutes(live: true).map(\.widgetName), ["Sweden"])
+        XCTAssertEqual(decoded.health?.working, 1)
+        XCTAssertEqual(decoded.health?.total, 1)
+        XCTAssertEqual(decoded.unchecked, 0)
+        XCTAssertNil(decoded.failing)
+
+        current.use(travel.name)
+        let switched = connected(current)
+        XCTAssertEqual(switched.routes.map(\.id), [us.id])
+        XCTAssertEqual(switched.visibleSavedRoutes(live: true).map(\.widgetName), ["Sweden"])
+
+        current.apps["example.app"] = spare.id
+        current.sites["example.com"] = spare.id
+        let assigned = connected(current)
+        XCTAssertEqual(assigned.routes.map(\.id), [us.id, spare.id])
+        XCTAssertTrue(assigned.visibleSavedRoutes(live: true).isEmpty)
+        XCTAssertEqual(assigned.health?.total, 2)
+        XCTAssertEqual(assigned.failing?.id, spare.id)
+    }
+
+    func testWidgetPublishesSavedRowsForTheConfirmedProfileOnly() throws {
+        let entry = Route(id: "entry", loc: .init(countryCode: "DE"), hue: 2)
+        let saved = Route(id: "saved", loc: .init(countryCode: "SE"), hue: 3, via: entry.id)
+        let elsewhere = Route(id: "elsewhere", loc: .init(countryCode: "FR"), hue: 4)
+        let desk = Profile(name: "Desk", defaultRoute: nl.id, sites: ["device.local": saved.id])
+        let travel = Profile(name: "Travel", defaultRoute: us.id, sites: ["device.local": elsewhere.id])
+        var running = Setup(routes: [nl, us, entry, saved, elsewhere], defaultRoute: nl.id, sites: desk.sites,
+                            profiles: [desk, travel], profile: desk.name)
+        XCTAssertTrue(Sites.applied(running).isEmpty)
+        let edited = Setup(routes: running.routes, defaultRoute: us.id, sites: travel.sites, profiles: [desk, travel], profile: travel.name)
+
+        func snapshot(_ phase: Snapshot.Phase, running applied: Setup?, held: Bool = false, ready: Bool = true) -> Snapshot {
+            Snapshot.make(phase: phase, since: nil, pausedUntil: nil, failed: true, edited: edited, running: applied,
+                          exits: 1, week: [], profileGeneration: "generation", settingsHeld: held, savedSetupReady: ready)
+        }
+        func hues(_ s: Snapshot) throws -> [Int] {
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any])
+            return (json["savedRoutes"] as? [[String: Any]] ?? []).compactMap { $0["hue"] as? Int }
+        }
+
+        let on = snapshot(.on, running: running)
+        XCTAssertEqual(on.profile, "Desk")
+        XCTAssertEqual(on.profileGeneration, "generation")
+        XCTAssertEqual(on.profiles, ["Desk", "Travel"])
+        XCTAssertEqual(on.routes.map(\.id), [nl.id])
+        XCTAssertEqual(try hues(on), [entry.hue, saved.hue])
+        for phase in [Snapshot.Phase.off, .paused] {
+            let stopped = snapshot(phase, running: running)
+            XCTAssertEqual(stopped.profile, "Travel")
+            XCTAssertEqual(stopped.profileGeneration, "generation")
+            XCTAssertEqual(try hues(stopped), [elsewhere.hue])
+        }
+        for state in [snapshot(.on, running: nil), snapshot(.on, running: running, held: true), snapshot(.connecting, running: running), snapshot(.off, running: nil, ready: false)] {
+            XCTAssertTrue(try hues(state).isEmpty)
+        }
+        running.apps["synthetic.app"] = saved.id
+        let nowActive = snapshot(.on, running: running)
+        XCTAssertEqual(nowActive.routes.map(\.id), [nl.id, entry.id, saved.id])
+        XCTAssertTrue(try hues(nowActive).isEmpty)
+    }
+
+    func testWidgetKeepsProfileSlotsDuringUnconfirmedSetup() throws {
+        let desk = Profile(name: "Desk", defaultRoute: nl.id)
+        let travel = Profile(name: "Travel", defaultRoute: us.id)
+        let generation = String(repeating: "a", count: 64)
+        let running = Setup(routes: [nl, us], defaultRoute: nl.id, profiles: [desk, travel], profile: desk.name)
+        var edited = running
+        XCTAssertTrue(edited.beginProfileSwitch(travel.name, id: UUID(), running: running, engine: nil))
+
+        let scenarios: [(Snapshot.Phase, Setup?, Bool)] = [(.on, running, false), (.on, nil, false),
+                                                          (.off, nil, true), (.off, nil, false), (.paused, nil, false)]
+        for (phase, applied, held) in scenarios {
+            let s = Snapshot.make(phase: phase, since: nil, pausedUntil: nil, failed: false,
+                                  edited: edited, running: applied, exits: 1, week: [],
+                                  profileGeneration: generation, settingsHeld: held)
+            XCTAssertEqual(s.profileGeneration, generation)
+            XCTAssertEqual(s.profiles, [desk.name, travel.name])
+            let slot = WidgetAction.profileSlot(1, names: s.profiles, generation: s.profileGeneration)
+            XCTAssertEqual(slot?.name, travel.name)
+            XCTAssertEqual(slot?.generation, generation)
+            let json = String(decoding: try JSONEncoder().encode(s), as: UTF8.self)
+            XCTAssertFalse(json.contains(#""savedRoutes""#))
+            if phase == .on && applied == nil { XCTAssertNil(s.profile) }
+        }
+    }
+
+    func testWidgetReadinessRequiresTrustedEvidenceForTheCurrentPhase() {
+        func ready(_ phase: Snapshot.Phase, held: Bool = false, wipe: Bool = false,
+                   standIn: RunState.StandIn = .none, routing: Bool = true, stored: Bool = true) -> Bool {
+            Snapshot.widgetSetupIsReady(phase: phase, settingsHeld: held, wipePending: wipe,
+                                        standIn: standIn, hasRouting: routing, storedSetupReady: stored)
+        }
+
+        XCTAssertTrue(ready(.on, stored: false))
+        XCTAssertFalse(ready(.on, held: true))
+        XCTAssertFalse(ready(.on, wipe: true))
+        XCTAssertFalse(ready(.on, routing: false))
+        for standIn in [RunState.StandIn.denyAll, .pause, .fallback, .foreign] {
+            XCTAssertFalse(ready(.on, standIn: standIn))
+        }
+        for phase in [Snapshot.Phase.off, .paused] {
+            XCTAssertTrue(ready(phase, standIn: .pause, routing: false))
+            XCTAssertFalse(ready(phase, held: true))
+            XCTAssertFalse(ready(phase, wipe: true))
+            XCTAssertFalse(ready(phase, stored: false))
+        }
+        XCTAssertFalse(ready(.connecting))
+
+        let edited = Setup(routes: [nl, us], defaultRoute: DIRECT)
+        let s = Snapshot.make(phase: .off, since: nil, pausedUntil: nil, failed: false,
+                              edited: edited, running: nil, exits: 0, week: [])
+        XCTAssertNil(s.savedRoutes, "An omitted readiness argument never publishes Saved")
+    }
+
+    func testWidgetUsesPublicProviderLabelsWithoutACountry() {
+        for provider in Providers.all {
+            let expected = Providers.short(provider.id)
+            let route = Route(id: "provider", loc: .init(provider: provider.id, country: "synthetic-private-country"))
+            let on = Setup(routes: [route], defaultRoute: route.id)
+            let off = Setup(routes: [route], defaultRoute: DIRECT)
+            let active = make(.on, edited: on, running: on)
+            let saved = make(.off, edited: off, running: nil)
+            XCTAssertEqual(active.routes.first?.name, expected, provider.id)
+            XCTAssertEqual(active.withPublicRouteLabels().routes.first?.widgetName, expected, provider.id)
+            XCTAssertEqual(saved.visibleSavedRoutes(live: true).first?.widgetName, expected, provider.id)
+            XCTAssertEqual(active.routes.first?.code, "··", provider.id)
+        }
+    }
+
+    func testWidgetSavedViaEntriesRequireAnEligibleTwoTunnelRoute() {
+        let entry = Route(id: "entry", loc: .init(countryCode: "DE"), hue: 1)
+        let valid = Route(id: "valid", hue: 2, via: entry.id)
+        let invalidEntry = Route(id: "invalid-entry", tsExit: "100.64.0.5")
+        let invalid = Route(id: "invalid", hue: 3, via: invalidEntry.id)
+        let nativeEntry = Route(id: "native-entry", loc: .init(provider: "ivpn", countryCode: "GB"))
+        let native = Route(id: "native", loc: .init(provider: "ivpn", countryCode: "CA"), hue: 4, via: nativeEntry.id, viaNative: true)
+        let sites = ["valid.local": valid.id, "invalid.local": invalid.id, "native.local": native.id]
+        let desk = Profile(name: "Desk", defaultRoute: DIRECT, sites: sites)
+        let travel = Profile(name: "Travel", defaultRoute: DIRECT, sites: ["travel.local": entry.id])
+        var setup = Setup(routes: [invalidEntry, nativeEntry, entry, valid, invalid, native],
+                          defaultRoute: DIRECT, sites: sites, profiles: [desk, travel], profile: desk.name)
+        XCTAssertNil(setup.viaProblem(valid))
+        XCTAssertNotNil(setup.viaProblem(invalid))
+        XCTAssertNil(setup.viaProblem(native))
+        XCTAssertTrue(Sites.applied(setup).isEmpty)
+        let matched = make(.off, edited: setup, running: nil)
+        XCTAssertEqual(matched.visibleSavedRoutes(live: true).map(\.hue), [1, 2, 3, 4])
+        XCTAssertTrue(setup.beginProfileSwitch(travel.name, id: UUID(), running: nil, engine: nil))
+        let pending = make(.paused, edited: setup, running: nil)
+        XCTAssertTrue(pending.visibleSavedRoutes(live: true).isEmpty)
+    }
+
+    func testWidgetSerializesPublicRouteLabels() throws {
+        let name = "synthetic-private-name-canary"
+        let address = "synthetic-private-address.invalid"
+        let wg = WgPeer(name: name, privateKey: "synthetic-key", address: ["192.0.2.1/32"],
+                        publicKey: "synthetic-peer", endpoint: "\(address):51820", allowedIps: [])
+        let manual = Route(id: "manual", wg: wg)
+        let node = Route(id: "node", tsExit: "100.64.0.5", tsName: name)
+        let mislabeled = Route(id: "official", loc: .init(countryCode: "US", country: name))
+        let malformed = Route(id: "unknown", loc: .init(provider: name, countryCode: address, country: name))
+        let running = Setup(routes: [manual, node, mislabeled, malformed], defaultRoute: manual.id,
+                             apps: ["synthetic.one": node.id, "synthetic.two": mislabeled.id, "synthetic.three": malformed.id])
+        let s = make(.on, edited: running, running: running)
+        XCTAssertEqual(s.routes.map(\.name), ["WireGuard", "Tailscale", "United States", "VPN route"])
+        let encoded = String(decoding: try JSONEncoder().encode(s), as: UTF8.self)
+        for privateValue in [name, address, "100.64.0.5", "synthetic-key", "synthetic-peer"] {
+            XCTAssertFalse(encoded.contains(privateValue), privateValue)
+        }
+    }
+
+    func testWidgetSavedRowsLeaveCapAndActiveCountsAlone() throws {
+        let privatePeer = WgPeer(name: "synthetic-private-name", privateKey: "synthetic-key", address: [],
+                                 publicKey: "synthetic-peer", endpoint: "synthetic.invalid:51820", allowedIps: [])
+        let first = Route(id: "synthetic-first", wg: privatePeer)
+        let second = Route(id: "synthetic-second", wg: privatePeer)
+        let off = Setup(routes: [Route(id: BLOCK), first, first, second, nl, us, Route(id: "overflow")], defaultRoute: DIRECT)
+        var s = make(.off, edited: off, running: nil)
+        XCTAssertTrue(s.routes.isEmpty)
+        XCTAssertNil(s.health)
+        XCTAssertEqual(s.widgetRouteSlots, 4)
+        XCTAssertEqual(s.visibleSavedRoutes(live: true).map(\.widgetName), ["WireGuard", "WireGuard", "Netherlands", "United States"])
+        let saved = try XCTUnwrap(s.savedRoutes)
+        XCTAssertEqual(saved.rows.count, 4, "The serialized list stops at the remaining row cap")
+        let bytes = String(decoding: try JSONEncoder().encode(saved), as: UTF8.self)
+        for value in ["synthetic-first", "synthetic-second", "synthetic-private-name", "synthetic.invalid", #""id""#, #""ok""#, #""apps""#] {
+            XCTAssertFalse(bytes.contains(value), value)
+        }
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        s.updated = now
+        XCTAssertTrue(s.visibleSavedRoutes(live: s.fresh(at: now.addingTimeInterval(Snapshot.trusted + 1))).isEmpty)
+        XCTAssertTrue(make(.off, edited: off, running: nil).visibleSavedRoutes(live: false).isEmpty)
+        s.held = true
+        XCTAssertTrue(s.visibleSavedRoutes(live: true).isEmpty)
+
+        let reserved = Setup(routes: [Route(id: DIRECT), Route(id: BLOCK), nl, us], defaultRoute: nl.id)
+        XCTAssertEqual(make(.off, edited: reserved, running: nil).visibleSavedRoutes(live: true).map(\.widgetName), ["United States"])
+
+        let on = Setup(routes: [nl, us, first, second, Route(id: "spare")], defaultRoute: nl.id,
+                       apps: ["synthetic.one": us.id, "synthetic.two": DIRECT, "synthetic.three": BLOCK])
+        let active = Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false,
+                                   edited: on, running: on, exits: 2, week: [.init(date: now, bytes: ["nl": 5, "us": 6, "spare": 99])],
+                                   silent: [us.id], answering: [nl.id], savedSetupReady: true)
+        XCTAssertEqual(active.widgetRouteSlots, 3)
+        XCTAssertEqual(Snapshot.rows(active.routes, cap: active.widgetRouteSlots).map(\.id), [nl.id, us.id])
+        XCTAssertEqual(active.visibleSavedRoutes(live: true).map(\.widgetName), ["WireGuard"])
+        XCTAssertEqual(active.visibleSavedRoutes(live: true).count + active.routes.count + 2, 5)
+        XCTAssertEqual(active.health?.working, 1)
+        XCTAssertEqual(active.health?.total, 2)
+        XCTAssertEqual(active.exits, 2)
+        XCTAssertEqual(active.failing?.id, us.id)
+        XCTAssertEqual(active.week.first?.bytes, ["nl": 5, "us": 6, "spare": 99])
+        XCTAssertEqual(active.routes.map(\.id), [nl.id, us.id])
+    }
+
+    func testWidgetRejectsMalformedSavedRowsAndLegacyPrivateLabels() throws {
+        let rawName = "synthetic-private-name"
+        let text = #"{"phase":"on","exits":1,"routes":[{"id":"legacy","name":"\#(rawName)","code":"WG","hue":0,"apps":1,"isDefault":true,"ok":true}],"direct":0,"blocked":0,"week":[],"updated":0,"savedRoutes":[{"source":"\#(rawName)","hue":0}]}"#
+        let s = try JSONDecoder().decode(Snapshot.self, from: Data(text.utf8))
+        XCTAssertEqual(s.routes.first?.widgetName, "WireGuard")
+        XCTAssertEqual(s.health?.working, 1)
+        XCTAssertTrue(s.visibleSavedRoutes(live: true).isEmpty)
+        let wrongShape = text.replacingOccurrences(of: #"{"source":"\#(rawName)","hue":0}"#, with: "false")
+        let malformed = try JSONDecoder().decode(Snapshot.self, from: Data(wrongShape.utf8))
+        XCTAssertEqual(malformed.health?.working, 1)
+        XCTAssertTrue(malformed.visibleSavedRoutes(live: true).isEmpty)
+
+        var legacy = s
+        legacy.routes[0].country = rawName
+        legacy.routes.append(Snapshot.Route(id: "unknown", name: rawName, code: rawName, hue: 0, apps: 0, isDefault: false))
+        legacy.savedRoutes = Snapshot.SavedRoutes(rows: [.init(source: .wireGuard, hue: 0, country: rawName)])
+        let safe = legacy.withPublicRouteLabels()
+        let rewritten = String(decoding: try JSONEncoder().encode(safe), as: UTF8.self)
+        XCTAssertFalse(rewritten.contains(rawName))
+        XCTAssertEqual(safe.routes.map(\.id), ["legacy", "unknown"])
+        XCTAssertEqual(safe.routes.first?.name, "WireGuard")
+        XCTAssertEqual(safe.health?.working, 1)
+    }
+
+
+    func testSnapshotViaMarkFollowsAppliedRouteAndOldRowsDefaultToSingle() throws {
+        let entry = Route(id: "entry")
+        let native = Route(id: "native", viaNative: true)
+        let edited = Setup(routes: [Route(id: "home"), entry, native], defaultRoute: "home", apps: ["synthetic.app": "native"])
+        var running = edited
+        running.routes[0].via = entry.id
+        func rows(_ s: Snapshot) throws -> [String: [String: Any]] {
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any])
+            let routes = try XCTUnwrap(json["routes"] as? [[String: Any]])
+            return Dictionary(uniqueKeysWithValues: routes.compactMap { row in
+                (row["id"] as? String).map { ($0, row) }
+            })
+        }
+        let live = Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false,
+                                 edited: edited, running: running, exits: 3, week: [])
+        let online = try rows(live)
+        XCTAssertEqual(online["home"]?["via"] as? Bool, true)
+        XCTAssertNil(online["entry"]?["via"])
+        XCTAssertNotNil(online["native"])
+        XCTAssertNil(online["native"]?["via"])
+        XCTAssertEqual(try JSONDecoder().decode(Snapshot.self, from: JSONEncoder().encode(live)), live)
+
+        let paused = Snapshot.make(phase: .paused, since: nil, pausedUntil: nil, failed: false,
+                                   edited: edited, running: running, exits: 3, week: [])
+        XCTAssertNil(try rows(paused)["home"]?["via"])
+        let awaitingRunning = Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false,
+                                            edited: running, running: nil, exits: 3, week: [])
+        XCTAssertNil(try rows(awaitingRunning)["home"]?["via"])
+        let legacy = Data(#"{"phase":"off","exits":1,"routes":[{"id":"home","name":"Own Server","code":"WG","hue":0,"apps":1,"isDefault":true}],"direct":0,"blocked":0,"week":[],"updated":0}"#.utf8)
+        XCTAssertNil(try rows(JSONDecoder().decode(Snapshot.self, from: legacy))["home"]?["via"])
+    }
+
+
     func testConfirmedProtectionUsesAppliedRoutesAndBlockedRoutes() {
         let nl = Route(id: "nl", loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands"))
         let direct = Setup(routes: [nl], defaultRoute: DIRECT, apps: [:])
@@ -73,7 +360,7 @@ final class SnapshotTests: XCTestCase {
     private let us = Route(id: "us", loc: Location(countryId: 228, countryCode: "US", country: "United States"), hue: 1)
 
     private func make(_ phase: Snapshot.Phase, failed: Bool = false, edited: Setup, running: Setup?) -> Snapshot {
-        Snapshot.make(phase: phase, since: nil, pausedUntil: nil, failed: failed, edited: edited, running: running, exits: 1, week: [])
+        Snapshot.make(phase: phase, since: nil, pausedUntil: nil, failed: failed, edited: edited, running: running, exits: 1, week: [], savedSetupReady: true)
     }
 
     func testConnectedShowsWhatTheTunnelRunsNotARefusedEdit() {
@@ -545,6 +832,136 @@ final class SnapshotTests: XCTestCase {
                     "unbraid://route/nl?connect=1", "unbraid://route/nl#x", "https://route/nl", "unbraid://pause/nl", "unbraid://route/NL"] {
             XCTAssertNil(Snapshot.linkedRoute(URL(string: bad)!, routes: ids), bad)
         }
+    }
+
+    func testRouteLinkRejectsCredentialsAndPorts() {
+        let routes = ["nl"]
+        for malformed in ["unbraid://viewer@route/nl", "unbraid://viewer:placeholder@route/nl", "unbraid://route:443/nl"] {
+            XCTAssertNil(Snapshot.linkedRoute(URL(string: malformed)!, routes: routes), malformed)
+        }
+        XCTAssertEqual(Snapshot.linkedRoute(Snapshot.routeLink("nl"), routes: routes), "nl")
+    }
+
+    func testWidgetRouteListUsesOnlyOneParameterlessDestination() {
+        let link = Snapshot.routesLink
+        let legacy = Snapshot.routeLink("nl")
+        XCTAssertEqual(link.absoluteString, "unbraid://routes")
+        XCTAssertEqual(Snapshot.widgetDestination([link], routes: []), .allApps)
+        XCTAssertEqual(Snapshot.widgetDestination([link, link], routes: ["nl"]), .allApps)
+        XCTAssertEqual(Snapshot.widgetDestination([legacy], routes: ["nl"]), .route("nl"))
+        XCTAssertNil(Snapshot.widgetDestination([legacy], routes: []))
+        XCTAssertNil(Snapshot.widgetDestination([link, legacy], routes: ["nl"]))
+        XCTAssertNil(Snapshot.widgetDestination([legacy, Snapshot.routeLink("us")], routes: ["nl", "us"]))
+        let open = URL(string: "unbraid://open")!
+        XCTAssertNil(Snapshot.widgetDestination([open], routes: []))
+        XCTAssertNil(Snapshot.widgetDestination([open, link], routes: []))
+        for bad in ["unbraid://routes/", "unbraid://routes/nl", "unbraid://routes?profile=Desk", "unbraid://routes#nl",
+                    "unbraid://viewer@routes", "unbraid://routes:443", "https://routes"] {
+            XCTAssertNil(Snapshot.widgetDestination([URL(string: bad)!], routes: ["nl"]), bad)
+        }
+    }
+
+    func testWidgetLinksNavigateInTheCurrentSetup() throws {
+        let now = ContinuousClock.now
+        let routes = ["live-route"]
+        let links: [(URL, Snapshot.WidgetDestination)] = [
+            (Snapshot.routesLink, .allApps),
+            (Snapshot.routeLink("live-route"), .route("live-route")),
+        ]
+        for (url, expected) in links {
+            let target = try XCTUnwrap(Snapshot.widgetDestination([url], routes: routes))
+            let request = WidgetRouteNavigation.Request(target: target, generation: "live",
+                                                        deadline: now.advanced(by: .seconds(2)), mayWait: false)
+            XCTAssertEqual(request.resolve(now: now, generation: "live", readiness: .running,
+                                           busy: false, routes: routes), .show(expected), url.absoluteString)
+            XCTAssertEqual(request.resolve(now: now, generation: "switched", readiness: .running,
+                                           busy: false, routes: routes), .discard, url.absoluteString)
+        }
+    }
+
+    func testWidgetLinksDiscardNavigationWhileAFormIsOpen() throws {
+        let now = ContinuousClock.now
+        let routes = ["live-route"]
+        let readinessStates: [WidgetRouteNavigation.Readiness] = [.running, .waiting]
+        for url in [Snapshot.routesLink, Snapshot.routeLink("live-route")] {
+            let target = try XCTUnwrap(Snapshot.widgetDestination([url], routes: routes))
+            let request = WidgetRouteNavigation.Request(target: target, generation: "live",
+                                                        deadline: now.advanced(by: .seconds(2)), mayWait: true)
+            for readiness in readinessStates {
+                XCTAssertEqual(request.resolve(now: now, generation: "live", readiness: readiness,
+                                               busy: true, routes: routes), .discard, url.absoluteString)
+            }
+        }
+    }
+
+    func testGenericWidgetOpenDoesNotRequestNavigation() throws {
+        let url = try XCTUnwrap(URL(string: "unbraid://open"))
+        XCTAssertNil(Snapshot.widgetDestination([url], routes: ["live-route"]))
+    }
+
+    func testWidgetNavigationRequiresMatchingAdoptedRouting() {
+        func ready(_ phase: Snapshot.Phase, _ status: Lifecycle.Status?, standIn: RunState.StandIn = .none,
+                   saved: Bool = true, confirmed: Bool = true, matches: Bool = true,
+                   confirmedPause: Bool = false) -> WidgetRouteNavigation.Readiness {
+            WidgetRouteNavigation.readiness(phase: phase, status: status, standIn: standIn, storedSetupReady: saved,
+                                            confirmedRunning: confirmed, runningMatches: matches, confirmedPause: confirmedPause)
+        }
+        XCTAssertEqual(ready(.off, nil), .waiting)
+        XCTAssertEqual(ready(.off, .connected), .waiting)
+        XCTAssertEqual(ready(.connecting, .connected), .waiting)
+        XCTAssertEqual(ready(.off, .connected, standIn: .foreign), .blocked)
+        XCTAssertEqual(ready(.on, .connected, saved: false), .running)
+        XCTAssertEqual(ready(.on, .connected, matches: false), .blocked)
+        XCTAssertEqual(ready(.on, .connected, confirmed: false), .blocked)
+        XCTAssertEqual(ready(.on, .connected, standIn: .denyAll), .blocked)
+        XCTAssertEqual(ready(.on, .stopped), .blocked)
+        XCTAssertEqual(ready(.on, .stopping), .blocked)
+        XCTAssertEqual(ready(.off, .stopped, confirmed: false), .inactive)
+        XCTAssertEqual(ready(.off, .stopped, saved: false), .blocked)
+        XCTAssertEqual(ready(.paused, .stopped), .inactive)
+        XCTAssertEqual(ready(.paused, .connected, standIn: .pause, confirmedPause: true), .inactive)
+        XCTAssertEqual(ready(.paused, .connected, standIn: .pause), .blocked)
+        XCTAssertEqual(ready(.paused, .connected, confirmedPause: true), .blocked)
+        XCTAssertEqual(ready(.paused, .connected, standIn: .pause, saved: false, confirmedPause: true), .blocked)
+    }
+
+    func testWidgetNavigationWaitsOnlyForColdAdoptionAndRechecksAtUse() {
+        let now = ContinuousClock.now
+        let deadline = now.advanced(by: .seconds(2))
+        let cold = WidgetRouteNavigation.Request(target: .allApps, generation: "initial", deadline: deadline, mayWait: true)
+        let warm = WidgetRouteNavigation.Request(target: .allApps, generation: "initial", deadline: deadline, mayWait: false)
+        XCTAssertEqual(cold.resolve(now: now, generation: "initial", readiness: .waiting, busy: false, routes: []), .wait)
+        XCTAssertEqual(warm.resolve(now: now, generation: "initial", readiness: .waiting, busy: false, routes: []), .discard)
+        for request in [cold, warm] {
+            XCTAssertEqual(request.resolve(now: now, generation: "initial", readiness: .running, busy: false, routes: []), .show(.allApps))
+            XCTAssertEqual(request.resolve(now: now, generation: "initial", readiness: .inactive, busy: false, routes: []), .show(.allApps))
+            XCTAssertEqual(request.resolve(now: now, generation: "initial", readiness: .running, busy: true, routes: []), .discard)
+            XCTAssertEqual(request.resolve(now: now, generation: "initial", readiness: .blocked, busy: false, routes: []), .discard)
+            XCTAssertEqual(request.resolve(now: now, generation: "after-logout", readiness: .running, busy: false, routes: []), .discard)
+            XCTAssertEqual(request.resolve(now: deadline, generation: "initial", readiness: .running, busy: false, routes: []), .discard)
+        }
+        let legacy = WidgetRouteNavigation.Request(target: .route("nl"), generation: "initial", deadline: deadline, mayWait: true)
+        XCTAssertEqual(legacy.resolve(now: now, generation: "initial", readiness: .running, busy: false, routes: ["nl"]), .show(.route("nl")))
+        XCTAssertEqual(legacy.resolve(now: now, generation: "initial", readiness: .running, busy: false, routes: ["us"]), .discard)
+    }
+
+    func testWidgetLegacyRouteRequiresVerifiedRunningSetupAndCurrentRoute() {
+        let now = ContinuousClock.now
+        let request = WidgetRouteNavigation.Request(target: .route("nl"), generation: "initial",
+                                                    deadline: now.advanced(by: .seconds(2)), mayWait: false)
+        func resolve(_ phase: Snapshot.Phase, _ status: Lifecycle.Status, standIn: RunState.StandIn = .none,
+                     confirmed: Bool = true, matches: Bool = true, routes: [String] = ["nl"]) -> WidgetRouteNavigation.Outcome {
+            let readiness = WidgetRouteNavigation.readiness(phase: phase, status: status, standIn: standIn, storedSetupReady: true,
+                                                            confirmedRunning: confirmed, runningMatches: matches, confirmedPause: true)
+            return request.resolve(now: now, generation: "initial", readiness: readiness, busy: false, routes: routes)
+        }
+        XCTAssertEqual(resolve(.on, .connected), .show(.route("nl")))
+        XCTAssertEqual(resolve(.off, .stopped), .discard)
+        XCTAssertEqual(resolve(.paused, .stopped), .discard)
+        XCTAssertEqual(resolve(.paused, .connected, standIn: .pause), .discard)
+        XCTAssertEqual(resolve(.on, .connected, confirmed: false), .discard)
+        XCTAssertEqual(resolve(.on, .connected, matches: false), .discard)
+        XCTAssertEqual(resolve(.on, .connected, routes: ["us"]), .discard)
     }
 
     // MARK: Units

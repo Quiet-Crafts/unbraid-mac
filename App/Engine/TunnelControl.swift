@@ -237,7 +237,7 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
         if r["foreign"] != nil { throw Unstaged(errorDescription: Ownership.otherUser, foreign: true) }
         guard let token = r["token"], let revision = r["revision"] else {
             // Engine errors can quote the config, keys included: logged redacted, never shown.
-            Log.error("stage", detail: Redact.clean(r["error"]))
+            Log.error("stage", detail: EngineOutput.failure(r["error"], protect: EngineOutput.protects(config), category: .configuration))
             Diagnostics.noteRejection(r["error"], config: config)
             throw Unstaged(errorDescription: "The connection engine rejected this setup.")
         }
@@ -330,7 +330,7 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
             throw Unsealed(errorDescription: "The connection engine didn't answer", unanswered: true)
         }
         if let durable = r["durable"] { return durable }
-        Log.error("seal", detail: Redact.clean(r["error"]))
+        Log.error("seal", detail: EngineOutput.failure(r["error"], protect: EngineOutput.protects(config), category: .configuration))
         throw Unsealed(errorDescription: r["foreign"] != nil ? Ownership.otherUser : "The tunnel couldn't save its configuration",
                        foreign: r["foreign"] != nil, withdrawn: r["invalid"] != nil)
     }
@@ -368,6 +368,16 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
         guard try await send(Data([2]) + Data(token.utf8)) == EngineAck.done else { throw Fail("The tunnel did not acknowledge the change") }
     }
 
+    /// Ask only extensions that support an identity-only reset. An older extension needs the full reset.
+    func resetUnusedIdentity(while current: () -> Bool) async -> TailscaleServerChange.IdentityErase {
+        guard let status = await EngineLink.call(timeout: 5, { $0.revisions(reply: $1) }),
+              status["unused-identity-reset"] == "1", let engine = status["engine"].flatMap(Int.init),
+              current() else { return .unavailable }
+        let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
+        let result = await EngineLink.call(timeout: 10) { $0.resetUnusedIdentity(engine, before: deadline, reply: $1) }
+        return .init(reply: result)
+    }
+
     /// The extension's running and sealed revisions, and whether it has a sealed copy anyone's unattended start runs
     /// (`Ownership.revisions`); nil when it didn't answer. This user's credential-free fallback (`sealFallback`) isn't
     /// theirs to start: told as [fallback] instead (no durable revision, nothing startable), and [fallbackRunning] while
@@ -403,10 +413,14 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
         }
     }
 
+    enum FallbackSealResult { case skipped, failed, sealed }
+
     /// Seals [config], the credential-free fallback (`Compiler.fallback`), in place of a copy that was removed while Connect
-    /// on Demand couldn't be turned off (`PacketTunnelProvider.sealFallback`). Its sealing; nil when not sealed (something
-    /// else is sealed, another user's engine runs, a failure, or no answer).
-    func sealFallback(_ config: String) async -> String? {
+    /// on Demand couldn't be turned off (`PacketTunnelProvider.sealFallback`). An unchanged scope must still authorize
+    /// dispatch. Once sent, an absent reply waits out the extension's deadline.
+    func sealFallback(_ config: String, begin: () -> Bool) async -> FallbackSealResult {
+        // EngineLink invokes the request inline before suspension. Check on this actor just before calling it.
+        guard begin() else { return .skipped }
         // The extension seals nothing after 10 s, well before this stops waiting: no answer means none was sealed after.
         let deadline = DispatchTime.now().uptimeNanoseconds + 10_000_000_000
         let r = await EngineLink.call(timeout: 15) { $0.sealFallback(config, before: deadline, reply: $1) }
@@ -418,7 +432,7 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
             }
         }
         if let error = r?["error"] { Log.error("fallback", detail: Redact.clean(error)) }
-        return r?["durable"] == nil ? nil : r?["seal"]
+        return r?["durable"] == nil || r?["seal"] == nil ? .failed : .sealed
     }
 
     /// Drops the fallback sealed as [seal] once Connect on Demand is off (`PacketTunnelProvider.dropFallback`): true when

@@ -48,6 +48,24 @@ nonisolated enum Backup {
         var summary: Summary
         /// With keys: proxy server passwords by keychain item (`Socks5Profile.item`), as `read` named them anew.
         var passwords: [String: String] = [:]
+        var skippedSites = SkippedSites()
+    }
+
+    /// Old website rules in the backup which won't be applied. An ending can have a rule in several profiles.
+    struct SkippedSites: Equatable, Sendable {
+        var endings: Set<String> = []
+        var ruleCount = 0
+        var blocked = false
+
+        mutating func remove(from sites: [String: String]) -> [String: String] {
+            sites.filter { ending, route in
+                guard Sites.shared(ending) else { return true }
+                endings.insert(ending)
+                ruleCount += 1
+                blocked = blocked || route == BLOCK
+                return false
+            }
+        }
     }
 
     /// What a setup holds, as the save and restore sheets count it.
@@ -76,7 +94,9 @@ nonisolated enum Backup {
     /// The setup a backup of `s` holds (see the type's comment for what is left out).
     static func contents(_ s: Setup, keys: Bool) -> Setup {
         var c = s
+        // The last tailnet DNS report belongs to this Mac, like the Tailscale sign-in.
         c.home = Home(wg: keys ? s.home.wg : nil)
+        c.localTailscaleName = nil
         c.prefs.stats = false
         c.pendingSwitch = nil; c.profileSalt = nil; c.testing = []; c.blockedForLostRoute = 0
         c = named(c)
@@ -89,15 +109,20 @@ nonisolated enum Backup {
 
     /// [passwords]: proxy server passwords by keychain item. With keys, a proxy route whose login has none here waits for
     /// it after a restore, as it would without keys.
-    static func export(_ setup: Setup, app: String, created: Date, keys: Bool, passwords: [String: String] = [:]) -> Data {
+    /// Portable DNS settings use format 11 when needed, with or without keys. [localRules] can be disabled to
+    /// reproduce the old format limit. A backup cannot hold DNS settings kept by a pending switch.
+    static func export(_ setup: Setup, app: String, created: Date, keys: Bool, passwords: [String: String] = [:], localRules: Bool = true) -> Data {
+        guard !setup.pendingHoldsFormat11DNS else { return Data() }
         var mac = contents(setup, keys: keys), kept: [String: String] = [:]
+        let format11 = mac.format == Setup.localRulesFormat
+        guard !format11 || localRules else { return Data() }
         for i in mac.routes.indices where keys {
             guard let x = mac.routes[i].socks5, x.username != nil else { continue }
             if let p = passwords[x.item] { kept[x.item] = p } else { mac.routes[i].keyless = true }
         }
         let body = Body(format: format, platform: platform, app: app, created: Int64((created.timeIntervalSince1970 * 1000).rounded()), keys: keys,
                         mac: mac, socks5: kept.isEmpty ? nil : kept)
-        let encoder = JSONEncoder()
+        let encoder = format11 ? Setup.localRulesEncoder(trusted: false) : JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // Every part of a setup encodes; a failure here would be a bug, and an empty file is never written for it.
         return (try? encoder.encode(body)) ?? Data()
@@ -120,7 +145,10 @@ nonisolated enum Backup {
     /// `l` with its pinned server kept by name and host only (see `named`).
     private static func bare(_ l: Location) -> Location {
         var l = l
-        l.pinned = l.pinned.map { Server(name: $0.name, host: $0.host, ip: "", publicKey: "", load: -1, city: $0.city, country: $0.country) }
+        l.pinned = l.pinned.map {
+            Server(name: $0.name, host: $0.host, ip: "", publicKey: "", load: -1, city: $0.city, country: $0.country,
+                   protonChoice: $0.protonChoice)
+        }
         return l
     }
 
@@ -168,20 +196,26 @@ nonisolated enum Backup {
         var mac: S
     }
 
-    /// `plain` read and checked whole (`valid`); throws `Failure` and changes nothing.
-    static func read(_ plain: Data) throws -> Content {
+    /// `plain` read and checked whole (`valid`); throws `Failure` and changes nothing. [localRules] can be disabled to
+    /// reproduce the old format limit. Formats 9 and 10 are unsupported.
+    static func read(_ plain: Data, localRules: Bool = true) throws -> Content {
         guard plain.count <= BackupFile.maxSize, let head = try? JSONDecoder().decode(Head.self, from: plain) else { throw Failure.damaged }
         if head.android || head.platform != platform { throw Failure.otherPlatform }
         guard let f = head.format, f >= 1 else { throw Failure.damaged }
-        if f > format || (head.version ?? 1) > Setup.format { throw Failure.newer }
+        let stamp = head.version ?? 1
+        let format11 = localRules && stamp == Setup.localRulesFormat
+        if f > format || (stamp > Setup.format && !format11) { throw Failure.newer }
         guard let tree = try? JSONSerialization.jsonObject(with: plain) else { throw Failure.damaged }
         guard sane(tree) else { throw Failure.invalid("it holds more than unbraid keeps") }
         let body: Body, raw: Raw
         do {
             // Strictly: a value that is there and can't be read fails the backup instead of taking a default.
-            body = try SavedDecoding.$strict.withValue(true) { try JSONDecoder().decode(Body.self, from: plain) }
+            let decoder = format11 ? Setup.localRulesDecoder(trusted: false) : JSONDecoder()
+            body = try SavedDecoding.$strict.withValue(true) { try decoder.decode(Body.self, from: plain) }
             raw = try JSONDecoder().decode(Raw.self, from: plain)
         } catch is Setup.Newer { throw Failure.newer } catch { throw Failure.damaged }
+        // A restore keeps neither pending DNS settings nor another device's copy.
+        if body.mac.pendingHoldsFormat11DNS || body.mac.home.tsDns != nil { throw Failure.damaged }
         var s = named(body.mac)
         s.defaultRoute = raw.mac.defaultRoute ?? s.defaultRoute; s.apps = raw.mac.apps ?? [:]; s.sites = raw.mac.sites ?? [:]
         s.profiles = (raw.mac.profiles ?? []).map { Profile(name: $0.name, defaultRoute: $0.defaultRoute, apps: $0.apps ?? [:], sites: $0.sites ?? [:]) }
@@ -195,11 +229,16 @@ nonisolated enum Backup {
         let passwords = body.socks5 ?? [:]
         try need((body.keys || passwords.isEmpty) && Set(passwords.keys).isSubset(of: items) && passwords.values.allSatisfy { $0.utf8.count <= 255 },
                  "a proxy server's password is damaged")
+        // Check the file as written before leaving out any old rules that cover a shared ending.
+        var skipped = SkippedSites()
+        setup.sites = skipped.remove(from: setup.sites)
+        for i in setup.profiles.indices { setup.profiles[i].sites = skipped.remove(from: setup.profiles[i].sites) }
+        if skipped.ruleCount > 0 { setup = try valid(setup) }
         // New keychain items: a restore never writes over a password this Mac keeps for a route of its own.
         let renamed = Dictionary(uniqueKeysWithValues: Set(setup.routes.compactMap { $0.socks5?.item }).map { ($0, UUID().uuidString) })
         for i in setup.routes.indices { if let old = setup.routes[i].socks5?.item { setup.routes[i].socks5?.item = renamed[old]! } }
         return Content(setup: setup, app: version(body.app), created: Date(timeIntervalSince1970: Double(body.created) / 1000), keys: body.keys,
-                       summary: Summary(setup), passwords: Dictionary(uniqueKeysWithValues: passwords.map { (renamed[$0.key]!, $0.value) }))
+                       summary: Summary(setup), passwords: Dictionary(uniqueKeysWithValues: passwords.map { (renamed[$0.key]!, $0.value) }), skippedSites: skipped)
     }
 
     nonisolated(unsafe) private static let versionPattern = /[0-9][0-9A-Za-z.+-]{0,31}/
@@ -409,6 +448,8 @@ nonisolated enum Backup {
         var protectionChanges = false
         /// Own servers that wait for their config, by name.
         var needConfig: [String] = []
+        /// Changes shown in the restore summary card, available before the route comparison finishes.
+        var summaryWarnings: [String] = []
         /// Where the restored setup protects less than this Mac's does now, one sentence each: said before the user
         /// confirms, since a restore replaces these along with everything else.
         var weakens: [String] = []
@@ -421,7 +462,7 @@ nonisolated enum Backup {
     }
 
     /// Where `next` protects less than `current` (see `Plan.weakens`). Settings: the kill switch, Connect on Demand, the
-    /// DNS filter's server, the local network, the provider's own blocking settings, and own servers that connect
+    /// DNS filter turning off, the local network, the provider's own blocking settings, and own servers that connect
     /// elsewhere under the same id or name. Traffic: what the default route, every app and every website name either
     /// setup names effectively get (`traffic`, `lost`), said in a few sentences. Only the setup in use is compared: a
     /// saved profile runs nothing until it is chosen. On a Mac with nothing set up, only the settings are.
@@ -433,7 +474,6 @@ nonisolated enum Backup {
         let was = current.prefs.effectiveFilter, now = next.prefs.effectiveFilter
         let filterOff = was.server != nil && now.server == nil
         if filterOff { out.append("The DNS filter is turned off.") }
-        else if was.server != nil, now.server != nil, was.server != now.server { out.append("The DNS filter changes to another server.") }
         if !current.prefs.lan && next.prefs.lan { out.append("Apps can reach the local network again.") }
         out += exitChanges(current, next)
         // Routes and choices a new install starts with aren't the user's: nothing to compare them with.
@@ -456,7 +496,8 @@ nonisolated enum Backup {
         let was = exits(current)
         var out: [String] = []
         for n in exits(next) {
-            guard let c = was.first(where: { $0.key == n.key }) ?? was.first(where: { $0.name == n.name }) else { continue }
+            guard let c = was.first(where: { $0.key == n.key })
+                ?? (n.key == homeKey ? nil : was.first(where: { $0.key != homeKey && $0.name == n.name })) else { continue }
             let who = n.key == homeKey ? "The Home WireGuard tunnel" : "\"\(n.name)\""
             var said: [String] = []
             // Compared whole, shown shortened: two long names that differ only at the end are still two servers.
@@ -624,6 +665,12 @@ nonisolated enum Backup {
     /// keychain items that hold a password (`Socks5Secrets.held`), the same for the sheet and the restore.
     static func plan(onto current: Setup, from content: Content, keepPrevious: Bool, now: Date, held: Set<String> = [], apps: [String: [String]]? = nil,
                      judge: Bool = true) -> Plan {
+        func finish(_ draft: Plan, keptRoutes: [String: String] = [:]) -> Plan {
+            var result = draft
+            result.needConfig = needConfig(result.setup)
+            result.summaryWarnings = BackupTexts.restoreWarnings(current, result.setup, skipped: content.skippedSites, keptRoutes: keptRoutes)
+            return result
+        }
         var b = content.setup
         // Saved without keys: an own server this Mac still has gets its config back here.
         let full = Dictionary(b.servers.filter(\.keyless).compactMap { k in
@@ -644,6 +691,7 @@ nonisolated enum Backup {
         }
         var r = b
         r.home = current.home
+        r.localTailscaleName = current.localTailscaleName
         if content.keys { r.home.wg = b.home.wg }
         r.prefs.stats = current.prefs.stats
         r.profileSalt = current.profileSalt; r.pendingSwitch = nil; r.testing = []; r.blockedForLostRoute = 0
@@ -655,10 +703,10 @@ nonisolated enum Backup {
         if judge { plan.weakens = weakens(current, r, apps: apps) }
         plan.dropsHome = current.home.wg != nil && r.home.wg == nil
         plan.weak = weak(b, accepted: current)
-        guard keepPrevious, setUp(current) else { plan.needConfig = needConfig(plan.setup); return plan }
+        guard keepPrevious, setUp(current) else { return finish(plan) }
         guard r.profiles.count < Setup.maxProfiles,
               let name = ([previous] + (2...Setup.maxProfiles + 1).map { "\(previous) \($0)" }).lazy.compactMap({ r.profileName($0) }).first else {
-            plan.unkept = true; plan.needConfig = needConfig(plan.setup); return plan
+            plan.unkept = true; return finish(plan)
         }
         // Every own server and route of this Mac comes along (routes aren't per profile here: they all show), shared
         // where the backup has the very same one, under a new id where it uses that id for something else.
@@ -696,7 +744,7 @@ nonisolated enum Backup {
         // Together more than a backup holds: the next backup of it couldn't be restored, so nothing is kept and the
         // backup is restored on its own (the plan's setup is still that one).
         guard r.routes.count <= maxRoutes, r.servers.count <= maxServers else {
-            plan.unkept = true; plan.tooBig = true; plan.needConfig = needConfig(plan.setup); return plan
+            plan.unkept = true; plan.tooBig = true; return finish(plan)
         }
         let m = { (id: String) in rt[id] ?? id }
         let valid = Set(current.routes.map(\.id) + [DIRECT, BLOCK])
@@ -708,8 +756,7 @@ nonisolated enum Backup {
         plan.keptAs = name
         // The setup in use comes along: what goes is this Mac's other profiles, settings and Home WireGuard tunnel.
         plan.replaces = Summary(profiles: current.profiles.count, homeTunnel: replaced.homeTunnel)
-        plan.needConfig = needConfig(r)
-        return plan
+        return finish(plan, keptRoutes: rt)
     }
 
     private static func needConfig(_ s: Setup) -> [String] { s.servers.filter(\.keyless).map(\.name) }

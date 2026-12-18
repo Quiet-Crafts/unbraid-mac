@@ -30,6 +30,7 @@ struct SpeedTestView: View {
         var id: String, name: String, via: String, node: Bool
         /// Route colour for marks and for text (the text one is deeper in light mode).
         var mark: Color, text: Color
+        var viaMark = false
     }
 
     var body: some View {
@@ -179,12 +180,13 @@ struct SpeedTestView: View {
     private func choices() -> [Choice] {
         let conn = Connection.shared
         let s: Setup = conn.running ?? model.setup
-        let routed = conn.tags.keys.filter { $0 != DIRECT }.map { choice($0, s.route($0)) }.sorted { $0.name < $1.name }
+        let routed = conn.tags.keys.filter { $0 != DIRECT }.map { choice($0, s.route($0), label: s.label($0)) }.sorted { $0.name < $1.name }
         return routed + SpeedTest.nodes().map(choice)
     }
 
-    private func choice(_ id: String, _ r: Route?) -> Choice {
-        Choice(id: id, name: r?.name ?? id, via: r?.source ?? "", node: false, mark: r.map { Ink.mark($0.hue) } ?? Palette.direct, text: r.map { Ink.route($0.hue) } ?? Palette.direct)
+    private func choice(_ id: String, _ r: Route?, label: String? = nil) -> Choice {
+        Choice(id: id, name: r.map { route in label ?? route.name } ?? id, via: r?.source ?? "", node: false, mark: r.map { Ink.mark($0.hue) } ?? Palette.direct,
+               text: r.map { Ink.route($0.hue) } ?? Palette.direct, viaMark: r?.viaMark == true)
     }
 
     private func choice(_ n: TsNode) -> Choice {
@@ -264,7 +266,7 @@ struct SpeedTestView: View {
                 if phase == .connecting {
                     ProgressView().controlSize(.small)
                 } else {
-                    Button(phase == .paused ? "Resume" : "Connect") { model.connect() }
+                    Button(phase == .paused ? "Resume" : "Connect") { model.connect(observeKey: true) }
                         .contentButton(prominent: true)
                 }
             }
@@ -283,7 +285,7 @@ struct SpeedTestView: View {
             VStack(spacing: Layout.gap) {
                 HStack(spacing: 16) {
                     Text("Route").foregroundStyle(Ink.dim)
-                    GlassMenu(slash: c.mark, glass: false) {
+                    GlassMenu(slash: c.mark, slashVia: c.viaMark, glass: false) {
                         Picker("Route", selection: Binding(get: { all ? "all" : c.id }, set: { chosen = $0; if $0 == "all" { selected = Set((Connection.shared.running ?? model.setup).activeRoutes.map(\.id)).intersection(Set(Connection.shared.tags.keys)) }; test.clear() })) {
                             if model.setup.prefs.testAllRoutes && (options.isEmpty || setup.routes.count >= 2) { Text("All").tag("all") }
                             ForEach(options.filter { !$0.node }) { Text($0.name).tag($0.id) }

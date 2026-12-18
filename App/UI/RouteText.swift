@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// NordVPN server groups, as the picker and the route details name them.
-let nordGroups: [(key: String?, label: String)] = [
+nonisolated let nordGroups: [(key: String?, label: String)] = [
     (nil, "Standard"), ("legacy_p2p", "P2P"), ("legacy_dedicated_ip", "Dedicated IP"), ("legacy_double_vpn", "Double VPN"), ("legacy_onion_over_vpn", "Onion"),
 ]
 
@@ -86,13 +86,76 @@ private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String], shad
     if let own = r.ownPlace { return own }
     let nord = r.loc.provider == "nord"
     let city = r.loc.pinned?.name ?? r.loc.city ?? live[r.id]?.city.nilIfEmpty ?? "Fastest"
+    let country = r.customName != nil && r.loc.country != city ? r.loc.country : nil
     let tech: String? = nord ? ["openvpn_udp": "OpenVPN", "openvpn_tcp": "OpenVPN TCP"][Nord.tech(r.loc)] : AutoProtocol.label(r, onTcp: tcp, running: live[r.id] != nil)
-    return [r.source, nord ? nordGroups.first { $0.key != nil && $0.key == r.loc.group }?.label : nil, city, tech, shadowsocks ? "through Shadowsocks" : nil].compactMap { $0 }.joined(separator: " · ")
+    return [r.source, nord ? nordGroups.first { $0.key != nil && $0.key == r.loc.group }?.label : nil, country, city, tech, shadowsocks ? "through Shadowsocks" : nil].compactMap { $0 }.joined(separator: " · ")
 }
 
 
+/// The default's visible installed apps and remembered assignments, from one known catalogue.
+nonisolated struct DefaultRouteAppCount: Equatable {
+    let installed: Int
+    let chosen: Int
+    let missing: Int
+
+    init?(_ apps: [AppInfo], in setup: Setup, loaded: Bool) {
+        guard loaded else { return nil }
+        var installed = 0, chosen = 0, missing = 0
+        for app in apps where setup.routeOf(app.id) == setup.defaultRoute {
+            let explicit = setup.apps[app.id] != nil
+            if app.missing {
+                if explicit { missing += 1 }
+            } else if explicit || !app.system {
+                installed += 1
+                if explicit { chosen += 1 }
+            }
+        }
+        self.installed = installed
+        self.chosen = chosen
+        self.missing = missing
+    }
+
+    var breakdown: String {
+        let inherited = installed - chosen
+        return "\(installed) installed app\(installed == 1 ? "" : "s") · \(chosen) chose this route · \(inherited) follow\(inherited == 1 ? "s" : "") the default"
+    }
+
+    var missingText: String? {
+        guard missing > 0 else { return nil }
+        if missing == 1 { return "1 app isn’t installed on this Mac" }
+        return "\(missing) apps aren’t installed on this Mac"
+    }
+
+    static func badge(_ count: Self?, sites: Int) -> String? {
+        if let count { return sites == 0 ? "\(count.installed)" : "\(count.installed) · \(sites)" }
+        return sites == 0 ? nil : Snapshot.websites(sites)
+    }
+
+    static func detail(_ count: Self?, sites: Int) -> [String] {
+        [count?.breakdown, count?.missingText, sites > 0 ? Snapshot.websites(sites) : nil].compactMap { $0 }
+    }
+}
+
+nonisolated enum HomeNetwork: Equatable {
+    case tailscale(subnets: [String], domain: String?)
+    case wireGuard(host: String, networks: [String])
+}
+
+/// A WireGuard home has its own private networks, even when Tailscale is also on.
+func homeRows(home: Home) -> [HomeNetwork] {
+    var rows: [HomeNetwork] = []
+    if home.tailscale {
+        let domain = Compiler.tsSuffix(Compiler.trustedStoredSuffix(home))
+        rows.append(.tailscale(subnets: home.subnets, domain: domain))
+    }
+    if let peer = home.wg {
+        rows.append(.wireGuard(host: peer.endpointHost, networks: Compiler.homeCidrs(peer)))
+    }
+    return rows
+}
+
 #if !UNBRAID_TESTS
-/// Home access: the tailnet and home subnets, reached from every app.
+/// The separate action beneath the Home card always belongs to Tailscale.
 struct HomeRow: View {
     private let model = AppModel.shared
     @State private var asking = false
@@ -103,27 +166,14 @@ struct HomeRow: View {
         // A Headscale's own tailnet domain waits for the user's yes (Store.acceptTsSuffix): asked here, where the tailnet
         // shows, as well as in Settings, so names under it don't just stop working unexplained.
         let offered = h.tailscale ? model.store.tsSuffixOffered : nil
-        let via = h.tailscale ? "Tailscale" : "WireGuard · \(h.wg?.endpointHost ?? "")"
         HStack(spacing: 12) {
-            Image(systemName: "house").foregroundStyle(Ink.dim).frame(width: Measure.rowIcon)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Home network").font(.heading)
-                Text(([via] + (h.subnets.isEmpty ? [] : [h.subnets.joined(separator: ", ")]) + ["from every app"]).joined(separator: " · "))
-                    .font(.system(size: 12)).foregroundStyle(Ink.dim)
-            }
+            Image(systemName: "network").foregroundStyle(Ink.dim).frame(width: Measure.rowIcon)
+            Text("Tailscale").font(.heading)
             Spacer()
-            if h.tailscale, v.phase == .on, TailscaleStatus(v.tsState) == .awaitingApproval {
-                Text(TsLogin.approvalText(h)).font(.system(size: 12)).foregroundStyle(Ink.dim)
-            } else if let url = v.tsLoginUrl, h.tailscale {
+            if let url = v.tsLoginUrl {
                 TailscaleSignIn(url: url)
             } else if offered != nil {
                 Button("Tailnet Domain…") { asking = true }.controlSize(.small)
-            } else {
-                let (text, good) = status(v, tailscale: h.tailscale)
-                HStack(spacing: 6) {
-                    StatusDot(color: good ? Ink.connected : Ink.off)
-                    Text(text).font(.system(size: 12)).foregroundStyle(good ? Ink.successText : Ink.dim)
-                }
             }
         }
         .confirmationDialog("Use “\(offered ?? "")” for tailnet names?", isPresented: $asking, titleVisibility: .visible, presenting: offered) { domain in
@@ -133,19 +183,17 @@ struct HomeRow: View {
             Text("Your control server names your tailnet’s devices under this domain. Once used, every app’s lookups of names under it go to your tailnet. Use it only if the domain is your tailnet’s.")
         }
     }
+}
 
-    /// What Tailscale says, as the Tailscale settings say it; a WireGuard home is only "On": nothing checks the peer.
-    private func status(_ v: VpnState, tailscale: Bool) -> (String, Bool) {
-        guard v.phase == .on else { return ("Off", false) }
-        guard tailscale else { return ("On", false) }
-        switch TailscaleStatus(v.tsState) {
-        case .connected: return ("Connected", true)
-        case .signInNeeded: return ("Sign-in needed", false)
-        case .awaitingApproval: return (TsLogin.approvalText(model.setup.home), false)
-        case .starting, nil: return ("Starting", false)
-        case .stopped: return ("Stopped", false)
-        case .unknown: return ("Status unavailable", false)
-        }
+func homeStatus(_ v: VpnState, home: Home) -> (String, Bool) {
+    guard v.phase == .on else { return ("Off", false) }
+    switch TailscaleStatus(v.tsState) {
+    case .connected: return ("Connected", true)
+    case .signInNeeded: return ("Sign-in needed", false)
+    case .awaitingApproval: return (TsLogin.approvalText(home), false)
+    case .starting, nil: return ("Starting", false)
+    case .stopped: return ("Stopped", false)
+    case .unknown: return ("Status unavailable", false)
     }
 }
 

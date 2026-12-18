@@ -1,6 +1,6 @@
 #!/bin/bash
 # The complete source of a release (GPL-3.0 §6), published next to its DMG as one archive: unbraid at the release
-# commit; the engine's source, sing-box v1.14.4 with unbraid's patches applied and its patched modules; every Go
+# commit; the engine's source, sing-box v1.14.7 with unbraid's patches applied and its patched modules; every Go
 # module the engine and its bindings are built from, as a module proxy folder; the gomobile tools that generate the
 # bindings; and BUILDING.txt, which names the toolchain and gives the commands. Usage: tools/source-archive.sh <commit>
 # <out.tar.gz>. The pins, patches and build recipe are the commit's own; sing-box's git objects come from $WORK/sing-box,
@@ -18,7 +18,7 @@ LOCAL_XCCONFIG=${LOCAL_XCCONFIG:-} RELEASE_BUILD=${RELEASE_BUILD:-}
 [ -z "$RELEASE_BUILD" ] || [[ $RELEASE_BUILD =~ ^[0-9]{12}$ ]] || { echo "RELEASE_BUILD must be 12 digits"; exit 1; }
 OUT="$(cd "$(dirname "$2")" && pwd -P)/$(basename "$2")"
 NAME=$(basename "$OUT" .tar.gz)
-WORK=${WORK:-$HOME/Development/unbraid-mac-deps}
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
 SRC=$(cd "$WORK/sing-box" 2>/dev/null && pwd -P) || { echo "no sing-box checkout in $WORK: run tools/build-libbox.sh"; exit 1; }
 # A module cache's files are read-only: made writable again so the folder can be removed.
 T=$(cd "$(mktemp -d)" && pwd -P)
@@ -113,7 +113,7 @@ BIND=$("$GOCMD" list -m -f '{{.Version}}' github.com/sagernet/gomobile)
     GOOS=darwin GOARCH=$arch CGO_ENABLED=1 "$GOCMD" list -deps -tags "$TAGS" ./experimental/libbox github.com/sagernet/gomobile/bind/seq >/dev/null
   done
   cd "$D/gomobile-$GOMOBILE" && "$GOCMD" list -deps ./cmd/gomobile ./cmd/gobind >/dev/null
-  # The small Kyber library the app links (tools/kyber): circl and x/sys are the engine's own versions, so nothing new.
+  # The small Kyber library the app links (tools/kyber): include its dependencies independently.
   for arch in arm64 amd64; do
     (cd "$U/tools/kyber" && GOOS=darwin GOARCH=$arch CGO_ENABLED=1 GOFLAGS=-mod=readonly "$GOCMD" list -deps . >/dev/null)
   done
@@ -125,11 +125,11 @@ find "$D/goproxy" \( -name '*.lock' -o -name '*.partial' \) -delete
 XCODE=$(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
 cat > "$D/BUILDING.txt" <<EOF
 unbraid for Mac: complete source of $NAME
-unbraid commit $COMMIT, engine sing-box $PIN (v1.14.4) with unbraid's patches.
+unbraid commit $COMMIT, engine sing-box $PIN (v1.14.7) with unbraid's patches.
 
 unbraid/        The app, its tunnel extension and widgets (GPL-3.0-or-later), at the release commit, with the build
                 scripts (tools/) and the engine patches (tools/*.patch).$LOCAL_NOTE
-sing-box/       sing-box v1.14.4 with unbraid/tools/sing-box-*.patch applied. Its go.mod replaces the OpenVPN module with
+sing-box/       sing-box v1.14.7 with unbraid/tools/sing-box-*.patch applied. Its go.mod replaces the OpenVPN module with
                 ../sing-openvpn.
 sing-openvpn/   sing-box's OpenVPN module at the version sing-box pins, with unbraid/tools/sing-openvpn-*.patch applied.$MODULE_NOTE
 goproxy/        Every other Go module the engine, its bindings (gomobile $BIND) and the gomobile tools are built from, as

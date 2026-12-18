@@ -1,0 +1,146 @@
+diff --git a/internal/fdbased_darwin/endpoint.go b/internal/fdbased_darwin/endpoint.go
+index a99b587..dc7aba4 100644
+--- a/internal/fdbased_darwin/endpoint.go
++++ b/internal/fdbased_darwin/endpoint.go
+@@ -322,6 +322,13 @@ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
+ 		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before e.Wait().
+ 		e.mu.Unlock()
+ 		e.Wait()
++		// unbraid: the read loops have ended and nothing signals their stop pipes again; close them, or each
++		// engine reload keeps two descriptors open for the life of the extension.
++		for _, dispatcher := range e.inboundDispatchers {
++			if pipe, ok := dispatcher.(interface{ Close() error }); ok {
++				_ = pipe.Close()
++			}
++		}
+ 		return
+ 	}
+ 	defer e.mu.Unlock()
+diff --git a/stack_gvisor.go b/stack_gvisor.go
+index 4517ca6..53b6b9f 100644
+--- a/stack_gvisor.go
++++ b/stack_gvisor.go
+@@ -244,6 +244,9 @@ func (t *GVisor) Close() error {
+ 	for _, endpoint := range t.stack.CleanupEndpoints() {
+ 		endpoint.Abort()
+ 	}
++	// unbraid: Close leaves the NIC in place, and on macOS its queue goroutine keeps the link endpoint, the stack and
++	// through them the whole closed engine reachable. Removing the NIC stops it; it never waits on a TCP endpoint.
++	t.stack.RemoveNIC(DefaultNIC)
+ 	return nil
+ }
+ 
+diff --git a/stack_gvisor_darwin_release_test.go b/stack_gvisor_darwin_release_test.go
+new file mode 100644
+index 0000000..7a8edb1
+--- /dev/null
++++ b/stack_gvisor_darwin_release_test.go
+@@ -0,0 +1,108 @@
++//go:build with_gvisor && darwin
++
++package tun
++
++import (
++	"context"
++	"net/netip"
++	"os"
++	"runtime"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip/link/qdisc/fifo"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	"github.com/sagernet/sing-tun/internal/fdbased_darwin"
++	"github.com/sagernet/sing/common/logger"
++
++	"golang.org/x/sys/unix"
++)
++
++// A utun stand-in: the link endpoint and queue are built exactly as NativeTun.NewEndpoint builds them, over one end of
++// a datagram socket pair instead of the system's utun descriptor.
++type releaseTestTun struct{ fd int }
++
++func (t *releaseTestTun) Read([]byte) (int, error)                       { return 0, os.ErrClosed }
++func (t *releaseTestTun) Write(p []byte) (int, error)                    { return len(p), nil }
++func (t *releaseTestTun) Name() (string, error)                          { return "utun-test", nil }
++func (t *releaseTestTun) Start() error                                   { return nil }
++func (t *releaseTestTun) Close() error                                   { return nil }
++func (t *releaseTestTun) UpdateRouteOptions(Options) error               { return nil }
++func (t *releaseTestTun) WritePacket(p *stack.PacketBuffer) (int, error) { return p.Size(), nil }
++
++func (t *releaseTestTun) NewEndpoint() (stack.LinkEndpoint, stack.NICOptions, error) {
++	ep, err := fdbased.New(&fdbased.Options{
++		FDs:                  []int{t.fd},
++		MTU:                  9000,
++		ProcessorsPerChannel: 1,
++		RXChecksumOffload:    true,
++		PacketDispatchMode:   fdbased.RecvMMsg,
++		MultiPendingPackets:  true,
++	})
++	if err != nil {
++		return nil, stack.NICOptions{}, err
++	}
++	return ep, stack.NICOptions{QDisc: fifo.New(ep, 1, 1000)}, nil
++}
++
++func queueGoroutines() int {
++	buf := make([]byte, 1<<22)
++	return strings.Count(string(buf[:runtime.Stack(buf, true)]), "qdisc/fifo.(*queueDispatcher).dispatchLoop")
++}
++
++func openDescriptors(t *testing.T) int {
++	t.Helper()
++	entries, err := os.ReadDir("/dev/fd")
++	if err != nil {
++		t.Fatal(err)
++	}
++	return len(entries)
++}
++
++// Unbraid: every engine reload and stop closes the tun stack. A closed stack must stop its queue goroutine (which
++// otherwise keeps the link endpoint, the stack and through them the whole old engine reachable) and close its
++// dispatcher's stop pipe, so neither memory nor descriptors grow with reloads.
++func TestDarwinGVisorCloseReleasesQueueAndPipe(t *testing.T) {
++	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer unix.Close(pair[0])
++	defer unix.Close(pair[1])
++	if err := unix.SetNonblock(pair[0], true); err != nil {
++		t.Fatal(err)
++	}
++	beforeQueues, beforeFDs := queueGoroutines(), openDescriptors(t)
++	const rounds = 5
++	for range rounds {
++		s, err := NewGVisor(StackOptions{
++			Context:     context.Background(),
++			Tun:         &releaseTestTun{fd: pair[0]},
++			TunOptions:  Options{MTU: 9000, Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}},
++			UDPTimeout:  time.Minute,
++			ICMPTimeout: time.Minute,
++			Handler:     &transportTestPolicy{},
++			Logger:      logger.NOP(),
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		if err := s.Start(); err != nil {
++			t.Fatal(err)
++		}
++		if err := s.Close(); err != nil {
++			t.Fatal(err)
++		}
++	}
++	deadline := time.Now().Add(2 * time.Second)
++	for time.Now().Before(deadline) && queueGoroutines() > beforeQueues {
++		time.Sleep(20 * time.Millisecond)
++	}
++	if got := queueGoroutines() - beforeQueues; got != 0 {
++		t.Errorf("%d queue goroutines outlive %d closed stacks", got, rounds)
++	}
++	if got := openDescriptors(t) - beforeFDs; got != 0 {
++		t.Errorf("%d descriptors outlive %d closed stacks", got, rounds)
++	}
++}

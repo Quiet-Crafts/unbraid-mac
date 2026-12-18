@@ -1,0 +1,31 @@
+{
+  "app" : "1.4.8",
+  "commit" : "80fab24e938da5d332faa1e0240a52a1fc688463",
+  "created" : 1796211499,
+  "envelope" : 1,
+  "keys" : true,
+  "release" : "v1.4.8-261202113946",
+  "routes" : [
+    {
+      "city" : "Berlin",
+      "country" : "Germany",
+      "host" : "node-de-24.protonvpn.net",
+      "id" : "proton",
+      "ip" : "217.138.216.130",
+      "name" : "DE#187",
+      "plan" : "paid",
+      "publicKey" : "MOLPnnM2MSq7s7KqAgpm+AWpmzFAtuE46qBFHeLg5Tk="
+    },
+    {
+      "city" : "Toronto",
+      "country" : "Canada",
+      "host" : "node-ca-25.protonvpn.net",
+      "id" : "proton-free",
+      "ip" : "149.88.97.122",
+      "name" : "CA-FREE#5",
+      "plan" : "free",
+      "publicKey" : "mS8GfqvUvazXvSYg7VHV7s8eEyU0yyGjJwYgdjHq23A="
+    }
+  ],
+  "setupFormat" : 2
+}

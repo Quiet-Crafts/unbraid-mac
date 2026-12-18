@@ -21,7 +21,7 @@ nonisolated struct AirVpn: KeyProvider {
     let presharedRequired = true
 
     var catalogue: @Sendable () async throws -> [Catalog.Entry] = { try await Catalog.fetch("airvpn", vpn: "wireguard") }
-    var status: @Sendable () async throws -> Data = { try await Http.get("https://airvpn.org/api/status/") }
+    var status: @Sendable () async throws -> Data = { try await Self.sendAPIRequest(Self.apiRequest("status")) }
 
     /// AmneziaWG lines would otherwise be silently dropped by the engine.
     @concurrent func signIn(_ input: [String: String]) async throws -> String {
@@ -87,16 +87,158 @@ nonisolated struct AirVpn: KeyProvider {
         }
     }
     struct Reply: Decodable { var devices: [DeviceInfo]?; var id: String?; var error: String? }
+
+    struct RenewalRequest {
+        let deviceID: String
+        var query: [String: String] { ["action": "renew", "id": deviceID] }
+    }
+
+    enum RenewalReply: Equatable { case queued, lostReply, refused, busy, accountProblem }
+
+    private struct RenewalEnvelope: Decodable {
+        var action: String?
+        var result: String?
+        var id: String?
+        var error: String?
+    }
+
+    static func renewalReply(_ data: Data, request: RenewalRequest) -> RenewalReply {
+        guard let reply = try? JSONDecoder().decode(RenewalEnvelope.self, from: data) else { return .lostReply }
+        if let error = reply.error { return error.localizedCaseInsensitiveContains("authoriz") ? .accountProblem : .refused }
+        guard reply.action == "renew", reply.result == "ok",
+              reply.id == nil || reply.id == request.deviceID else { return .lostReply }
+        return .queued
+    }
+
+    func requestRenewal(_ request: RenewalRequest, key: String) async -> RenewalReply {
+        do {
+            return Self.renewalReply(try await api("devices", key, request.query), request: request)
+        } catch let error as Http.Status {
+            switch error.code {
+            case 401: return .accountProblem
+            case 408, 429: return .busy
+            case 400..<500: return .refused
+            default: return .lostReply
+            }
+        } catch {
+            return .lostReply
+        }
+    }
+
+    /// Extra AirVPN fields share the existing account JSON, which KeyAccount can still read.
+    struct RenewalAccount: Codable {
+        var credentials: KeyAccount
+        var keyAt: Int64?
+        var renewing: Int64?
+        private enum CodingKeys: String, CodingKey { case keyAt, renewing }
+
+        init(from decoder: Decoder) throws {
+            credentials = try KeyAccount(from: decoder)
+            let fields = try decoder.container(keyedBy: CodingKeys.self)
+            keyAt = try fields.decodeIfPresent(Int64.self, forKey: .keyAt)
+            renewing = try fields.decodeIfPresent(Int64.self, forKey: .renewing)
+        }
+
+        init(_ credentials: KeyAccount, keyAt: Int64) {
+            self.credentials = credentials
+            self.keyAt = keyAt
+        }
+
+        func encode(to encoder: Encoder) throws {
+            try credentials.encode(to: encoder)
+            var fields = encoder.container(keyedBy: CodingKeys.self)
+            try fields.encodeIfPresent(keyAt, forKey: .keyAt)
+            try fields.encodeIfPresent(renewing, forKey: .renewing)
+        }
+    }
+
+    enum RenewalConfigError: Error { case staleGenerator, unverified }
+
+    static func derivedPublicKey(_ privateKey: String) -> String? {
+        guard let raw = Data(base64Encoded: privateKey),
+              let key = try? Curve25519.KeyAgreement.PrivateKey(rawRepresentation: raw) else { return nil }
+        return key.publicKey.rawRepresentation.base64EncodedString()
+    }
+
+    static func listedRenewalKey(_ device: DeviceInfo) -> String? {
+        guard device.status == "ready", let key = device.key?.trimmingCharacters(in: .whitespacesAndNewlines),
+              let raw = Data(base64Encoded: key), raw.count == 32, raw.contains(where: { $0 != 0 }),
+              raw.base64EncodedString() == key else { return nil }
+        return key
+    }
+
+    func renewalDevice(_ item: AirCleanup.Record) async throws -> DeviceInfo? {
+        let matches = try await allDevices(item.key).filter { $0.id == item.id }
+        // The runner must record a replacement key even when its device has no name yet.
+        guard matches.count == 1, let row = matches.first, row.status != "deleted" else { return nil }
+        return row
+    }
+
+    func renewedConfig(_ item: AirCleanup.Record, device: DeviceInfo, observedKey: String, outgoing: KeyAccount,
+                       now: Int64, beforeGenerator: () async throws -> Void) async throws -> String {
+        guard outgoing.ownDevice == true, outgoing.deviceId == item.id, outgoing.apiKey == item.key,
+              device.id == item.id, Self.listedRenewalKey(device) == observedKey,
+              !device.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              let ip = device.ipv4, ip != "0.0.0.0", Catalog.Entry.octets(ip) != nil else {
+            throw RenewalConfigError.unverified
+        }
+        let servers = try Self.parse(await status(), serverKey: "")
+        guard let server = servers.min(by: { $0.load < $1.load })?.serverName else { throw RenewalConfigError.unverified }
+        try await beforeGenerator()
+        let data = try await api("generator", item.key, [
+            "protocols": "wireguard_1_udp_1637", "servers": server, "device": device.name, "system": "linux",
+            "resolve": "on", "iplayer_entry": "ipv4", "iplayer_exit": "ipv4"
+        ])
+        let text = String(decoding: data, as: UTF8.self)
+        if text.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("{") {
+            _ = try checked(data)
+            throw RenewalConfigError.unverified
+        }
+        var replacement = try keyAccount(parseKey(["key": text]))
+        let addresses = replacement.address.map { String($0.prefix(while: { $0 != "/" })) }
+        let generatedKey = Self.derivedPublicKey(replacement.privateKey)
+        let addressMatches = addresses.contains(ip)
+        let completeOldConfig = replacement.publicKey == outgoing.publicKey && replacement.presharedKey == outgoing.presharedKey
+            && outgoing.address.contains { addresses.contains(String($0.prefix(while: { $0 != "/" }))) }
+        if let generatedKey, generatedKey != observedKey,
+           generatedKey == outgoing.deviceKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+           addressMatches || completeOldConfig {
+            throw RenewalConfigError.staleGenerator
+        }
+        guard generatedKey == observedKey, addressMatches else { throw RenewalConfigError.unverified }
+        replacement.apiKey = item.key; replacement.device = device.name
+        replacement.deviceId = item.id; replacement.deviceKey = observedKey; replacement.ownDevice = true
+        return JSON.encode(RenewalAccount(replacement, keyAt: now))
+    }
+
     /// The open connections of the account, every app's: only how many is read, whatever each one holds.
     struct Sessions: Decodable {
         var count: Int?
         init(from decoder: Decoder) throws { count = (try? decoder.unkeyedContainer())?.count }
     }
     struct UserInfo: Decodable { struct User: Decodable { var premium: Bool?; var expiration_unix: Int64? }; var user: User?; var sessions: Sessions?; var error: String? }
-    var api: @Sendable (String, String, [String: String]) async throws -> Data = { service, key, query in
+    static func apiRequest(_ service: String, key: String? = nil, query: [String: String] = [:]) throws -> URLRequest {
         let q = query.sorted { $0.key < $1.key }.map { "\(Http.enc($0.key))=\(Http.enc($0.value))" }.joined(separator: "&")
-        return try await Http.get("https://airvpn.org/api/\(service)/" + (q.isEmpty ? "" : "?" + q), headers: ["API-KEY": key])
+        guard let url = URL(string: "https://airvpn.org/api/\(service)/" + (q.isEmpty ? "" : "?" + q)) else {
+            throw Fail("Invalid AirVPN URL")
+        }
+        var request = URLRequest(url: url)
+        request.setValue(key, forHTTPHeaderField: "API-KEY")
+        return request
     }
+
+    private static func sendAPIRequest(_ request: URLRequest) async throws -> Data {
+        guard let url = request.url else { throw Fail("Invalid AirVPN URL") }
+        return try await Http.get(url.absoluteString, headers: request.allHTTPHeaderFields ?? [:])
+    }
+
+    typealias API = @Sendable (String, String, [String: String]) async throws -> Data
+
+    static func apiTransport(using send: @escaping @Sendable (URLRequest) async throws -> Data = sendAPIRequest) -> API {
+        { service, key, query in try await send(Self.apiRequest(service, key: key, query: query)) }
+    }
+
+    var api: API = Self.apiTransport()
     var pause: @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(2)) }
     var journal: AirCleanup = .shared
     static let cleanupRefused = Notification.Name("AirVpnCleanupRefused")
@@ -139,23 +281,26 @@ nonisolated struct AirVpn: KeyProvider {
     /// False when any of them couldn't be removed.
     @concurrent func removeOwed(_ items: [AirCleanup.Record]) async -> Bool {
         var all = true
-        for item in items where await remove(item.key, item.id) != .removed { all = false }
+        for item in items {
+            do {
+                guard try await journal.claimRelease(item) else { continue }
+                if await remove(item.key, item.id) != .removed { all = false }
+            } catch { all = false }
+        }
         return all
     }
     @concurrent func retryCleanup(excluding: Set<AirCleanup.Record> = []) async {
-        let items: [AirCleanup.Record]
+        let items: [AirCleanup.Claim]
         do { items = try await journal.owed(excluding: excluding) }
         catch { Log.error("AirVPN: couldn't read cleanup journal"); return }
-        for item in items {
-            let result = await remove(item.key, item.id)
+        for claim in items {
+            guard await journal.start(claim) else { continue }
+            let result = await remove(claim.item.key, claim.item.id)
             if result == .failed { Log.error("AirVPN: couldn't remove owed device") }
-            else {
-                do {
-                    try await journal.remove(item)
-                    if result == .refused { cleanupWarning() }
-                } catch { Log.error("AirVPN: couldn't update cleanup journal") }
-            }
-            await journal.finishedRetry(item)
+            do {
+                let cleared = try await journal.complete(claim, removed: result == .removed, refused: result == .refused)
+                if cleared && result == .refused { cleanupWarning() }
+            } catch { Log.error("AirVPN: couldn't update cleanup journal") }
         }
     }
     private func fromAPI(_ key: String, _ wanted: String?) async throws -> String {
@@ -277,10 +422,14 @@ nonisolated struct AirVpn: KeyProvider {
     @concurrent func signOut(_ account: String) async -> Bool {
         guard let a = try? keyAccount(account), a.ownDevice == true, let key = a.apiKey, let id = a.deviceId else { return true }
         let item = AirCleanup.Record(key: key, id: id)
+        let claim: AirCleanup.Claim
+        do {
+            guard let started = try await journal.startSignOut(item) else { return true }
+            claim = started
+        } catch { return false }
         let result = await remove(key, id)
-        guard result != .failed else { await journal.release(item); return false }
-        do { try await journal.remove(item); return result == .removed }
-        catch { await journal.release(item); Log.error("AirVPN: couldn't update cleanup journal"); return false }
+        do { return try await journal.finishSignOut(claim, removed: result == .removed, refused: result == .refused) }
+        catch { Log.error("AirVPN: couldn't update cleanup journal"); return false }
     }
     /// A refused API key is a revoked account, not an outage: the device it holds is as good as gone, so the health round
     /// ends at "sign in again" instead of retrying. Keyed on `AuthError` alone: an unanswered or unreadable `devices` call

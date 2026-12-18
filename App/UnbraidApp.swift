@@ -102,17 +102,85 @@ enum SingleCopy {
 struct MenuBarIcon: View {
     @Environment(\.openWindow) private var openWindow
     @Environment(\.openSettings) private var openSettings
-    /// Read here, not in the scene: a scene that reads the connection redraws the status item at every change of it.
+    @AppStorage("menuBarRates") private var enabled = false
+    @State private var observer = UUID()
+    @State private var registered = false
+    @State private var room = true
+    @State private var connectedSince: Date?
+    @State private var began: ContinuousClock.Instant?
+    @State private var expired: ContinuousClock.Instant?
+
     var body: some View {
         let state = Connection.shared.state
         let phase = state.phase
         let protection = state.runState.protection(blocked: Set(state.blocked.keys))
-        Image(phase == .on ? "MenuBarOn" : phase == .paused ? "MenuBarPaused" : "MenuBarOff")
-            .accessibilityLabel(phase == .on ? "unbraid, \(protection.map { $0 ? "protected" : "connected" } ?? "connected")" : phase == .paused ? "unbraid, paused" : "unbraid, not connected")
+        let status = phase == .on ? "unbraid, \(protection.map { $0 ? "protected" : "connected" } ?? "connected")"
+            : phase == .paused ? "unbraid, paused" : "unbraid, not connected"
+        let active = MenuRates.active(phase: phase, recording: Store.shared.setup.prefs.stats, enabled: enabled && room)
+        let session = active ? state.since : nil
+        let live = active ? Stats.shared.menuLive(connected: state.since) : Live()
+        let rates: MenuRates? = session == connectedSince && live.sampledAt != expired
+            ? began.flatMap { MenuRates(live, since: $0, now: .now) } : nil
+        let description = rates.map { ", " + $0.accessible } ?? ""
+        let image = rates.flatMap(Self.image).map { Image(nsImage: $0) }
+            ?? Image(phase == .on ? "MenuBarOn" : phase == .paused ? "MenuBarPaused" : "MenuBarOff")
+        image
+            .accessibilityLabel(status + description)
+            .onAppear { room = Self.hasRoom }
+            .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in
+                room = Self.hasRoom
+            }
+            .onChange(of: session, initial: true) {
+                connectedSince = session
+                if registered != active {
+                    Stats.shared.watch(observer, visible: active)
+                    registered = active
+                }
+                began = active ? .now : nil
+            }
+            .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
+                began = registered && active ? .now : nil
+            }
+            .onDisappear {
+                if registered { Stats.shared.watch(observer, visible: false); registered = false }
+                began = nil
+            }
+            .task(id: live.sampledAt) {
+                guard let tick = live.sampledAt else { return }
+                do { try await Task.sleep(until: tick.advanced(by: MenuRates.expiry), clock: .continuous) }
+                catch { return }
+                expired = tick
+            }
             .task {
                 AppDelegate.openWindow = { openWindow(id: "main") }
                 AppDelegate.openSettings = { openSettings() }
             }
+    }
+
+    private static var hasRoom: Bool {
+        NSScreen.screens.allSatisfy { screen in
+            let side = screen.auxiliaryTopRightArea?.width ?? 0
+            return MenuRates.fits(available: side > 0 ? side : screen.frame.width)
+        }
+    }
+
+    /// The status item accepts one template. Keep its menu target and the same width for both rates.
+    private static func image(_ rates: MenuRates) -> NSImage? {
+        guard let icon = NSImage(named: "MenuBarOn") else { return nil }
+        let image = NSImage(size: NSSize(width: 86, height: 22), flipped: false) { _ in
+            icon.draw(in: NSRect(x: 0, y: 2, width: 18, height: 18))
+            let style: [NSAttributedString.Key: Any] = [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .medium), .foregroundColor: NSColor.black
+            ]
+            for (arrow, text, y) in [("↓", rates.down, CGFloat(10)), ("↑", rates.up, CGFloat(0))] {
+                (arrow as NSString).draw(at: NSPoint(x: 20, y: y), withAttributes: style)
+                let value = text as NSString
+                value.draw(at: NSPoint(x: 85 - value.size(withAttributes: style).width, y: y), withAttributes: style)
+            }
+            return true
+        }
+        image.isTemplate = true
+        return image
     }
 }
 
@@ -170,7 +238,7 @@ struct UnbraidCommands: Commands {
             }
 
             Button(model.vpn.state.phase == .off ? "Connect" : model.vpn.state.phase == .paused ? "Resume" : "Disconnect") {
-                model.vpn.state.phase == .on || model.vpn.state.phase == .connecting ? model.disconnect() : model.connect()
+                model.vpn.state.phase == .on || model.vpn.state.phase == .connecting ? model.disconnect() : model.connect(observeKey: true)
             }.keyboardShortcut("k")
             if model.vpn.state.phase == .paused {
                 Button("Disconnect") { model.disconnect() }
@@ -224,6 +292,8 @@ extension FocusedValues {
 
 /// Launch at login, the tunnel extension, widget actions, and the Dock icon only while the window is open.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    private let widgetRouteColdDeadline = ContinuousClock.now.advanced(by: .seconds(6))
+
     /// Set by the menu bar icon once SwiftUI is up.
     static var openWindow: (() -> Void)?
     static var openSettings: (() -> Void)?
@@ -281,12 +351,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         Snapshot.retire()
         WidgetActions.stop()
         Task {
-            // A sign-out still waiting for the VPN to stop finishes first, bounded.
+            // Full sign-out must stop the VPN and remove local credentials before quit can proceed. Bounded: a stuck stop or
+            // disk can't hold up logout or shutdown; what's left is recorded and finished at the next launch.
+            let fullSignOut = AppModel.shared.signingOutEverything
+            if fullSignOut { _ = await bounded(25) { _ = await AppModel.shared.settleSignOutAllForQuit() } }
+            // Give the remaining sign-outs and remote cleanup a bounded chance to finish.
             _ = await bounded(10) { await AppModel.shared.settleSignOuts() }
             // A Tailscale speed test leaves the routed apps on its test node until put back: bounded, the rest is done at
             // the next launch.
             await SpeedTest.shared.settle(within: .seconds(4))
-            await Connection.shared.resumeBeforeQuit()
+            if !fullSignOut { await Connection.shared.resumeBeforeQuit() }
             // The open session up to now and the sums not yet written, bounded: a stuck write never holds up the quit.
             _ = await bounded(2) { await Stats.shared.close() }
             // An owed drop the disk didn't take yet is tried once more, so the next launch still makes it.
@@ -298,17 +372,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return .terminateLater
     }
 
-    /// unbraid:// only opens the window: a link in a web page must never change the protection state. A widget's View
-    /// Route (unbraid://route/<id>) also shows that route's page, when the setup has that route. A backup file opened
-    /// in the Finder starts the restore flow: every step after it needs its passphrase and an explicit Restore.
+    /// Links can bring the app forward and ask for a page. Only the main window can accept navigation.
+    /// A backup file still opens the restore flow and needs its passphrase and an explicit Restore.
     func application(_ application: NSApplication, open urls: [URL]) {
-        let ids = AppModel.shared.setup.routes.map(\.id)
-        if let id = urls.lazy.compactMap({ Snapshot.linkedRoute($0, routes: ids) }).first { Presentation.shared.page = .apps(id) }
-        if urls.contains(where: { $0.scheme == "unbraid" }) { Self.openMain() }
-        if !SingleCopy.outsideApplications, let file = urls.first(where: { $0.isFileURL && BackupFile.named($0) }) {
-            // Refused (the terms not accepted yet, settings held): said in the window, never queued for later.
+        guard !SingleCopy.outsideApplications else { return }
+        let presentation = Presentation.shared
+        let wantsWindow = urls.contains { $0.scheme?.lowercased() == "unbraid" }
+        if let file = urls.first(where: { $0.isFileURL && BackupFile.named($0) }) {
+            presentation.cancelWidgetRoute()
             BackupFlow.shared.open(file) { BackupFlow.notice($0); Self.openMain() }
+        } else if wantsWindow {
+            let model = AppModel.shared
+            if !presentation.widgetDraftOpen, !model.widgetRouteUnavailable,
+               let target = Snapshot.widgetDestination(urls, routes: model.setup.routes.map(\.id)) {
+                presentation.offerWidgetRoute(target, generation: model.profileGeneration, coldDeadline: widgetRouteColdDeadline)
+            } else {
+                presentation.cancelWidgetRoute()
+            }
         }
+        if wantsWindow { Self.openMain() }
     }
 
     /// Settings, with the Dock icon and the app menu a window needs: from the menu bar panel the app may be an accessory.

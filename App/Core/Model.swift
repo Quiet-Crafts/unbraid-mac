@@ -19,8 +19,11 @@ nonisolated struct Location: Codable, Hashable, Sendable {
     /// NordVPN only: nil = NordLynx, else openvpn_udp / openvpn_tcp. Double VPN and Onion always use OpenVPN.
     var proto: String?
     var pinned: Server?
+    var protonChoice: ProtonSourceIdentity.Saved?
 
-    enum CodingKeys: String, CodingKey { case provider, countryId, countryCode, country, cityId, city, region, group, proto = "protocol", pinned }
+    enum CodingKeys: String, CodingKey {
+        case provider, countryId, countryCode, country, cityId, city, region, group, proto = "protocol", pinned, protonChoice
+    }
 
     var label: String { pinned?.name ?? city.map { "\(country ?? "") · \($0)" } ?? country ?? "Fastest" }
     var code: String { countryCode ?? "··" }
@@ -30,12 +33,21 @@ nonisolated struct Location: Codable, Hashable, Sendable {
     var ident: Location {
         var l = self
         if provider != "nord" { l.countryId = nil; l.cityId = nil }
-        l.pinned = pinned.map { Server(name: $0.name, host: "", ip: "", publicKey: "", load: -1) }
+        l.pinned = pinned.map { pin in
+            let scoped = protonChoice != nil || pin.protonChoice != nil
+            let host = scoped ? Catalog.identity(pin.host) ?? pin.host : ""
+            return Server(name: pin.name, host: host, ip: "", publicKey: "", load: -1, protonChoice: pin.protonChoice)
+        }
         return l
     }
 
-    /// How a location is remembered as a favourite: its ident, without server group or protocol.
-    var favKey: Location { var l = ident; l.group = nil; l.proto = nil; return l }
+    /// Proton favourites keep their source. Other favourites still match across groups and protocols.
+    var favKey: Location {
+        var l = ident
+        if ProtonSourceIdentity.plan(for: provider) == nil { l.group = nil }
+        l.proto = nil
+        return l
+    }
 }
 
 nonisolated struct Server: Codable, Hashable, Sendable {
@@ -50,13 +62,20 @@ nonisolated struct Server: Codable, Hashable, Sendable {
     /// hosting company), and `flagged` when that is a problem, so it is listed after the others.
     var note: String? = nil
     var flagged = false
+    var protonChoice: ProtonSourceIdentity.Saved?
+    /// A link from Proton's signed-in directory is reusable only against this publication.
+    var protonListRevision: UUID?
 
-    enum CodingKeys: String, CodingKey { case name, host, ip, publicKey, load, city, country }
+    enum CodingKeys: String, CodingKey { case name, host, ip, publicKey, load, city, country, protonChoice, protonListRevision }
 
     static func == (a: Server, b: Server) -> Bool {
-        a.name == b.name && a.host == b.host && a.ip == b.ip && a.publicKey == b.publicKey && a.load == b.load && a.city == b.city && a.country == b.country
+        a.name == b.name && a.host == b.host && a.ip == b.ip && a.publicKey == b.publicKey && a.load == b.load && a.city == b.city && a.country == b.country &&
+            a.protonChoice == b.protonChoice && a.protonListRevision == b.protonListRevision
     }
-    func hash(into h: inout Hasher) { h.combine(name); h.combine(host); h.combine(ip); h.combine(publicKey); h.combine(load); h.combine(city); h.combine(country) }
+    func hash(into h: inout Hasher) {
+        h.combine(name); h.combine(host); h.combine(ip); h.combine(publicKey); h.combine(load); h.combine(city); h.combine(country)
+        h.combine(protonChoice); h.combine(protonListRevision)
+    }
 }
 
 /// A plain WireGuard peer, e.g. a FRITZ!Box export.
@@ -208,6 +227,8 @@ nonisolated struct Route: Codable, Hashable, Identifiable, Sendable {
     var tsExit: String?
     /// Display name of the `tsExit` node.
     var tsName: String?
+    /// An optional name for a provider route, independent of its location.
+    var customName: String? = nil
     var hue = 0
     /// The provider's own ad and tracker blocking DNS (Mullvad blocklists, PIA MACE, IVPN AntiTracker).
     var filter: Bool? = nil
@@ -222,16 +243,37 @@ nonisolated struct Route: Codable, Hashable, Identifiable, Sendable {
     /// route's server only the entry's. Two hops at most; nil = straight to its server. Never straight when the entry
     /// isn't up (`Setup.viaProblem`, `LinkPicker`).
     var via: String? = nil
+    /// The route goes through another configured route, even if its entry is currently unavailable.
+    var viaMark: Bool { id != DIRECT && id != BLOCK && via != nil }
     /// With `via`: one tunnel the provider forwards from the entry's server to this one (IVPN's own multi-hop), instead
     /// of two tunnels. The entry route then needs no tunnel of its own.
     var viaNative = false
 
-    enum CodingKeys: String, CodingKey { case id, loc, wg, ovpn, ss, socks5, tsExit, tsName, hue, filter, own, checkInternet, keyless, via, viaNative }
+    enum CodingKeys: String, CodingKey { case id, loc, wg, ovpn, ss, socks5, tsExit, tsName, customName, hue, filter, own, checkInternet, keyless, via, viaNative }
 
-    var name: String { wg?.name ?? ovpn?.name ?? ss?.name ?? socks5?.name ?? tsName ?? tsExit ?? loc.country ?? "Fastest" }
+    var originalName: String { wg?.name ?? ovpn?.name ?? ss?.name ?? socks5?.name ?? tsName ?? tsExit ?? loc.country ?? "Fastest" }
+    var name: String { imported ? originalName : customName ?? originalName }
     var code: String { wg != nil ? "WG" : ovpn != nil ? "OV" : ss != nil ? "SS" : socks5 != nil ? "S5" : tsExit != nil ? "TS" : loc.code }
     /// Not tied to a provider account.
     var imported: Bool { wg != nil || ovpn != nil || ss != nil || socks5 != nil || tsExit != nil }
+
+    /// A provider name can be cleared. Imported routes with a shared server are renamed by the app at the server.
+    mutating func rename(_ raw: String) {
+        let name = String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        if !imported {
+            customName = name.isEmpty ? nil : name
+        } else if !name.isEmpty {
+            wg?.name = name; ovpn?.name = name; ss?.name = name
+            if tsExit != nil { tsName = name }
+        }
+    }
+
+    /// Replace the source while keeping the route's identity, custom name and Via.
+    func changingLocation(to location: Location) -> Route {
+        Route(id: id, loc: location, customName: imported ? nil : customName, hue: hue,
+              filter: !imported && loc.provider == location.provider ? filter : nil, via: via, viaNative: viaNative)
+    }
+
     /// An own server whose tunnel is checked like a provider's: as the user chose, else when its config carries all
     /// traffic (a server that only reaches a home network would fail a check of the internet by design). Never moved
     /// to another server: there is none. Tailscale exits aren't checked.
@@ -296,6 +338,30 @@ nonisolated struct Home: Codable, Hashable, Sendable {
     /// LANs behind a Tailscale subnet router, e.g. 192.168.1.0/24, reached through Tailscale from anywhere.
     var subnets: [String] = []
     var wg: WgPeer?
+    /// The last tailnet DNS report. It belongs to this Mac, like the Tailscale sign-in.
+    var tsDns: TsDns?
+}
+
+nonisolated extension Home {
+    private enum CodingKeys: String, CodingKey {
+        case tailscale, tsAuthKey, tsEnrolled, tsMethod, tsControlUrl, tsSuffix, tsSuffixConfirmed, subnets, wg, tsDns
+    }
+
+    func encode(to encoder: Encoder) throws {
+        let dns = tsDns?.withRoutes
+        if dns != nil, !Setup.localRules(encoder.userInfo) { throw Setup.UnsupportedDNSRules() }
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(tailscale, forKey: .tailscale)
+        try c.encodeIfPresent(tsAuthKey, forKey: .tsAuthKey)
+        try c.encodeIfPresent(tsEnrolled, forKey: .tsEnrolled)
+        try c.encodeIfPresent(tsMethod, forKey: .tsMethod)
+        try c.encodeIfPresent(tsControlUrl, forKey: .tsControlUrl)
+        try c.encodeIfPresent(tsSuffix, forKey: .tsSuffix)
+        try c.encode(tsSuffixConfirmed, forKey: .tsSuffixConfirmed)
+        try c.encode(subnets, forKey: .subnets)
+        try c.encodeIfPresent(wg, forKey: .wg)
+        try c.encodeIfPresent(dns, forKey: .tsDns)
+    }
 }
 
 nonisolated struct Filter: Codable, Hashable, Sendable {
@@ -372,6 +438,7 @@ nonisolated struct Prefs: Codable, Hashable, Sendable {
     var filter = Filter()
     var effectiveFilter: Filter { filter.id == nil && !customDns.isEmpty ? Filter(id: "own", value: customDns[0], routes: true) : filter }
     var lan = true
+    var directPing = false
     /// Local statistics; off until the user agrees, and nothing is recorded while off.
     var stats = false
     #if DEBUG
@@ -385,6 +452,11 @@ nonisolated struct Prefs: Codable, Hashable, Sendable {
     var killSwitchHome = false
     /// Connect On Demand: macOS brings the tunnel back after sleep, network changes and restarts.
     var alwaysOn = false
+    /// The user's own local DNS rules, written only when present.
+    var dnsRules: [DnsRule] = []
+    /// Use the tailnet's DNS rules when the compiler gate is open. An omitted setting means on.
+    var tailnetDns = true
+    fileprivate var holdsFormat11DNS: Bool { !dnsRules.isEmpty || !tailnetDns }
 }
 
 /// One of the user's own servers, added in Settings and picked for any route (which keeps a copy of the config).
@@ -510,14 +582,17 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
     var pendingSwitch: ProfileSwitch? = nil
     /// Private to this user's sealed setup; keeps profile requests valid across an unchanged relaunch.
     var profileSalt: String? = nil
+    /// The hostname requested on this Mac, private to its authenticated local setup.
+    var localTailscaleName: String? = nil
     var testing: Set<String> = []
     /// Set when the setup was read: how many apps were blocked because their route couldn't be read. Not saved and not
     /// part of the setup's identity; the app tells the user once.
     var blockedForLostRoute = 0
 
-    enum CodingKeys: String, CodingKey { case version, routes, defaultRoute, apps, sites, favorites, home, prefs, servers, opts, profiles, profile, pendingSwitch, profileSalt }
+    enum CodingKeys: String, CodingKey { case version, routes, defaultRoute, apps, sites, favorites, home, prefs, servers, opts, profiles, profile, pendingSwitch, profileSalt, localTailscaleName }
 
-    /// The newest saved format this build reads. 1: everything before websites (no number written). 2: websites. 4: a
+    /// The newest legacy format. The trusted local setup also reads format 11. 1: everything before websites
+    /// (no number written). 2: websites. 4: a
     /// route with a Via (the number the Android app writes for it; 3 is its own, for websites and Block). 7: a proxy server
     /// route (Android's number for its own; 5 and 6 are Android's too). 8: Mullvad's Shadowsocks disguise is on (Android's
     /// 8 is its own; a build that reads 7 refuses it, so it never runs that setup's Mullvad routes as plain WireGuard).
@@ -530,6 +605,13 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
     /// read the toggle as an option it doesn't know and run plain WireGuard. IVPN's disguise, a mismatched alias and an
     /// imported `ss://` server keep the number they had.
     var format: Int {
+        // An older reader would discard a custom device name on its next save.
+        tailscaleHostname != "unbraid" ? Self.localRulesFormat : portableFormat
+    }
+
+    private var portableFormat: Int {
+        // DNS policy is 11 (Android's number) and wins over the older features.
+        if holdsFormat11DNS { return Self.localRulesFormat }
         if opts.keys.contains(where: { disguiseMode($0) == .shadowsocks }) { return 8 }
         if routes.contains(where: { $0.socks5 != nil }) { return 7 }
         if routes.contains(where: { $0.via != nil }) { return 4 }
@@ -537,30 +619,101 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
         return sites.isEmpty && profiles.allSatisfy(\.sites.isEmpty) && pending.allSatisfy(\.sites.isEmpty) ? 1 : 2
     }
 
+    /// Format 11 protects DNS policy and, in trusted local records, custom device names from being lost on downgrade.
+    /// Formats 9 and 10 remain unsupported.
+    static let localRulesFormat = 11
+
+    private var holdsFormat11DNS: Bool {
+        home.tsDns?.withRoutes != nil || prefs.holdsFormat11DNS || pendingHoldsFormat11DNS
+    }
+
+    /// Pending profile DNS settings require format 11 and cannot travel in a backup.
+    var pendingHoldsFormat11DNS: Bool {
+        pendingSwitch?.beforePrefs?.holdsFormat11DNS == true || pendingSwitch?.switchedPrefs?.holdsFormat11DNS == true
+    }
+
     /// A setup saved in a format newer than this build reads: never read in part, and never saved over.
     struct Newer: Error, Equatable { var format: Int }
+
+    /// The file includes DNS policy this build cannot apply, even if its version cannot be trusted.
+    struct UnsupportedDNSRules: Error {}
 
     /// Profile request identity is not part of the setup the engine runs.
     static func == (lhs: Setup, rhs: Setup) -> Bool {
         lhs.routes == rhs.routes && lhs.defaultRoute == rhs.defaultRoute && lhs.apps == rhs.apps && lhs.sites == rhs.sites &&
         lhs.favorites == rhs.favorites && lhs.home == rhs.home && lhs.prefs == rhs.prefs &&
         lhs.servers == rhs.servers && lhs.opts == rhs.opts && lhs.profiles == rhs.profiles &&
-        lhs.profile == rhs.profile && lhs.pendingSwitch == rhs.pendingSwitch && lhs.testing == rhs.testing
+        lhs.profile == rhs.profile && lhs.pendingSwitch == rhs.pendingSwitch && lhs.testing == rhs.testing &&
+        lhs.localTailscaleName == rhs.localTailscaleName
     }
 
     func hash(into hasher: inout Hasher) {
         hasher.combine(routes); hasher.combine(defaultRoute); hasher.combine(apps); hasher.combine(sites); hasher.combine(favorites)
         hasher.combine(home); hasher.combine(prefs); hasher.combine(servers); hasher.combine(opts)
         hasher.combine(profiles); hasher.combine(profile); hasher.combine(pendingSwitch); hasher.combine(testing)
+        hasher.combine(localTailscaleName)
     }
 
     /// Only the store includes the request salt. Engine records and revisions encode the operational setup.
     static let includeProfileSalt = CodingUserInfoKey(rawValue: "includeProfileSalt")!
+    private static let includeLocalTailscaleName = CodingUserInfoKey(rawValue: "includeLocalTailscaleName")!
+
+    /// An explicit projection for authenticated local records and their operational digests.
+    /// The profile salt flag is independent and never opts a portable codec into this field.
+    static func trustedEncoder(includeProfileSalt: Bool = false) -> JSONEncoder {
+        let encoder = JSONEncoder()
+        encoder.userInfo[Self.includeLocalTailscaleName] = true
+        encoder.userInfo[Self.includeLocalDNSRules] = true
+        if includeProfileSalt { encoder.userInfo[Self.includeProfileSalt] = true }
+        return encoder
+    }
+
+    static func trustedDecoder() -> JSONDecoder {
+        let decoder = JSONDecoder()
+        decoder.userInfo[Self.includeLocalTailscaleName] = true
+        decoder.userInfo[Self.includeLocalDNSRules] = true
+        return decoder
+    }
+
+    private static let includeLocalDNSRules = CodingUserInfoKey(rawValue: "includeLocalDNSRules")!
+
+    static func localRules(_ info: [CodingUserInfoKey: Any]) -> Bool { info[includeLocalDNSRules] as? Bool == true }
+
+    /// Explicit DNS codec for portable projections and fixtures. Trusted local records already support format 11.
+    static func localRulesEncoder(trusted: Bool) -> JSONEncoder {
+        let encoder = trusted ? trustedEncoder(includeProfileSalt: true) : JSONEncoder()
+        encoder.userInfo[includeLocalDNSRules] = true
+        return encoder
+    }
+
+    /// Explicit portable reader for format 11. Such a setup always decodes strictly.
+    static func localRulesDecoder(trusted: Bool) -> JSONDecoder {
+        let decoder = trusted ? trustedDecoder() : JSONDecoder()
+        decoder.userInfo[includeLocalDNSRules] = true
+        return decoder
+    }
+
+    /// Read `data` whole and strictly, including the legacy formats.
+    static func readWithLocalRules(_ data: Data, trusted: Bool) throws -> Setup {
+        try SavedDecoding.$strict.withValue(true) { try localRulesDecoder(trusted: trusted).decode(Setup.self, from: data) }
+    }
+
+    var tailscaleHostname: String { localTailscaleName.flatMap(TsLogin.deviceName) ?? "unbraid" }
+
+    /// Keep a private request in setup even when unused, without changing the engine identity then.
+    var operationalTailscaleName: Setup {
+        guard localTailscaleName != nil else { return self }
+        var copy = self
+        let hostname = tailscaleHostname
+        copy.localTailscaleName = tailscale && hostname != "unbraid" ? hostname : nil
+        return copy
+    }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
-        // Without websites nothing new is written: the bytes, and so every revision made of them, stay as they were.
-        if format > 1 { try c.encode(format, forKey: .version) }
+        let includesName = encoder.userInfo[Self.includeLocalTailscaleName] as? Bool == true
+        let version = includesName ? format : portableFormat
+        if version > 1 { try c.encode(version, forKey: .version) }
         try c.encode(routes, forKey: .routes); try c.encode(defaultRoute, forKey: .defaultRoute)
         try c.encode(apps, forKey: .apps); if !sites.isEmpty { try c.encode(sites, forKey: .sites) }
         try c.encode(favorites, forKey: .favorites)
@@ -569,6 +722,10 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
         try c.encode(profiles, forKey: .profiles); try c.encodeIfPresent(profile, forKey: .profile)
         try c.encodeIfPresent(pendingSwitch, forKey: .pendingSwitch)
         if encoder.userInfo[Self.includeProfileSalt] as? Bool == true { try c.encodeIfPresent(profileSalt, forKey: .profileSalt) }
+        if includesName, localTailscaleName != nil {
+            let name = tailscaleHostname
+            if name != "unbraid" { try c.encode(name, forKey: .localTailscaleName) }
+        }
     }
 
     func opt(_ provider: String, _ key: String) -> String? {
@@ -578,6 +735,18 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
         if provider == "ivpn", key == "list", let value, Ivpn.validList(value) { return value }
         if provider == "ivpn", key == "port", let value, value == "auto" || (Int(value).map { (1...65535).contains($0) } ?? false) { return value }
         return value.flatMap { option.accepts($0) ? $0 : nil } ?? option.defaultValue
+    }
+
+    func renewalInterval(for provider: String) -> RenewalSchedule {
+        let fallback = RenewalSchedule.initial(for: provider)
+        guard provider == "ivpn" || provider == "airvpn",
+              let value = opts[provider]?["rotate"] else { return fallback }
+        return RenewalSchedule.allCases.first { $0.optionValue == value } ?? fallback
+    }
+
+    mutating func setRenewalInterval(_ interval: RenewalSchedule, for provider: String) {
+        guard provider == "ivpn" || provider == "airvpn" else { return }
+        opts[provider, default: [:]]["rotate"] = interval.optionValue
     }
 
     func disguiseMode(_ provider: String) -> DisguiseMode? {
@@ -602,6 +771,8 @@ nonisolated struct Setup: Codable, Hashable, Sendable {
     }
 
     func route(_ id: String?) -> Route? { routes.first { $0.id == id } }
+
+    var viaMarks: Set<String> { Set(routes.lazy.filter(\.viaMark).map(\.id)) }
     func routeOf(_ app: String) -> String { apps[app] ?? defaultRoute }
     var allAppsUseDefault: Bool { apps.values.allSatisfy { $0 == defaultRoute } }
     /// Nothing is assigned: said of the setup a pause runs, which holds only what is blocked (apps and websites), it
@@ -662,10 +833,10 @@ nonisolated enum ProfileGeneration {
     static func value(_ setup: Setup, accounts: [String: String]) -> String {
         guard let salt = setup.profileSalt, UUID(uuidString: salt) != nil else { return "" }
         struct State: Encodable { var setup: Setup; var accounts: [String: String] }
-        let encoder = JSONEncoder()
+        let encoder = Setup.localRulesEncoder(trusted: false)
         encoder.outputFormatting = [.sortedKeys]
         encoder.userInfo[Setup.includeProfileSalt] = true
-        let data = try! encoder.encode(State(setup: setup, accounts: accounts))
+        guard let data = try? encoder.encode(State(setup: setup, accounts: accounts)) else { return "" }
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 }
@@ -727,15 +898,76 @@ nonisolated struct Unreadable<T: Decodable>: Decodable {
 /// How what unbraid saves is read (see `KeyedDecodingContainer.saved`).
 nonisolated enum SavedDecoding {
     @TaskLocal static var strict = false
+    @TaskLocal static var format11DNS = false
 }
 
 nonisolated extension Setup {
+    private enum DNSRuleKeys: String, CodingKey { case dnsRules, tailnetDns, tsDns, routes, beforePrefs, switchedPrefs }
+
+    /// Inspect the known policy paths before lenient legacy decoding can discard them.
+    private static func checkUnsupportedDNSRules(_ setup: KeyedDecodingContainer<CodingKeys>) throws {
+        func requireEmpty(_ container: KeyedDecodingContainer<DNSRuleKeys>, _ key: DNSRuleKeys) throws {
+            guard container.contains(key) else { return }
+            guard let rules = try? container.nestedUnkeyedContainer(forKey: key), rules.isAtEnd else {
+                throw UnsupportedDNSRules()
+            }
+        }
+
+        func checkPrefs(_ prefs: KeyedDecodingContainer<DNSRuleKeys>) throws {
+            try requireEmpty(prefs, .dnsRules)
+            if prefs.contains(.tailnetDns), (try? prefs.decode(Bool.self, forKey: .tailnetDns)) != true {
+                throw UnsupportedDNSRules()
+            }
+        }
+
+        if let prefs = try? setup.nestedContainer(keyedBy: DNSRuleKeys.self, forKey: .prefs) {
+            try checkPrefs(prefs)
+        }
+        if let pending = try? setup.nestedContainer(keyedBy: DNSRuleKeys.self, forKey: .pendingSwitch) {
+            for key in [DNSRuleKeys.beforePrefs, .switchedPrefs] {
+                if let prefs = try? pending.nestedContainer(keyedBy: DNSRuleKeys.self, forKey: key) {
+                    try checkPrefs(prefs)
+                }
+            }
+        }
+        if let home = try? setup.nestedContainer(keyedBy: DNSRuleKeys.self, forKey: .home),
+           home.contains(.tsDns), (try? home.decodeNil(forKey: .tsDns)) != true {
+            guard let dns = try? home.nestedContainer(keyedBy: DNSRuleKeys.self, forKey: .tsDns) else {
+                throw UnsupportedDNSRules()
+            }
+            try requireEmpty(dns, .routes)
+        }
+    }
+
     nonisolated init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
+        let stamp = try? c.decodeIfPresent(Int.self, forKey: .version)
+        let readsFormat11 = stamp == Self.localRulesFormat && Self.localRules(d.userInfo)
+        // Reject a newer file before reading any part of its setup.
+        if !readsFormat11, let stamp, stamp > Self.format { throw Newer(format: stamp) }
+
+        var localName: String?
+        if d.userInfo[Self.includeLocalTailscaleName] as? Bool == true,
+           let saved = try? c.decodeIfPresent(String.self, forKey: .localTailscaleName),
+           let name = TsLogin.deviceName(saved), name != "unbraid" { localName = name }
+
+        if readsFormat11 {
+            do {
+                self = try SavedDecoding.$strict.withValue(true) {
+                    try SavedDecoding.$format11DNS.withValue(true) { try Setup(saved: c, localName: localName) }
+                }
+            } catch {
+                // A failed strict read of format 11 must not fall through to a lenient legacy setup.
+                throw UnsupportedDNSRules()
+            }
+        } else {
+            try Self.checkUnsupportedDNSRules(c)
+            self = try Setup(saved: c, localName: localName)
+        }
+    }
+
+    private init(saved c: KeyedDecodingContainer<CodingKeys>, localName: String?) throws {
         let s = Setup()
-        // Saved by a newer unbraid: nothing of it is read, so nothing it holds that this build doesn't know (a blocked
-        // website, say) is dropped without a word. A number that can't be read is no number: the file is read as it is.
-        if let saved = try? c.decodeIfPresent(Int.self, forKey: .version), saved > Self.format { throw Newer(format: saved) }
         // Read leniently, a route that can't be read is left out on its own, not the whole list (see `Route.init`).
         if SavedDecoding.strict || !c.contains(.routes) { routes = try c.saved(.routes, s.routes) }
         else { routes = (try? c.decode([Unreadable<Route>].self, forKey: .routes))?.compactMap(\.value) ?? s.routes }
@@ -744,6 +976,10 @@ nonisolated extension Setup {
         profiles = try c.saved(.profiles, []); profile = try c.saved(.profile, nil); pendingSwitch = try c.saved(.pendingSwitch, nil)
         profileSalt = try c.saved(.profileSalt, nil)
         favorites = try c.saved(.favorites, s.favorites); home = try c.saved(.home, s.home); prefs = try c.saved(.prefs, s.prefs); servers = try c.saved(.servers, s.servers)
+        // Earlier format-11 writers could stamp a setup solely because it held an empty report.
+        if SavedDecoding.format11DNS, localName == nil, home.tsDns == nil, !holdsFormat11DNS { throw UnsupportedDNSRules() }
+        home.tsDns = home.tsDns?.withRoutes
+        localTailscaleName = localName
         opts = Self.normalizedDisguise(try c.saved(.opts, [:]))
         if !c.contains(.opts) {
             opts["nord"] = ["protect": prefs.threatProtection ? "on" : "off"]
@@ -808,10 +1044,32 @@ nonisolated extension Setup {
 }
 
 nonisolated extension Prefs {
+    enum CodingKeys: String, CodingKey {
+        case threatProtection, customDns, filter, lan, directPing, stats, testAllRoutes, killSwitch, killSwitchHome, alwaysOn, dnsRules, tailnetDns
+    }
+
+    func encode(to encoder: Encoder) throws {
+        if holdsFormat11DNS, !Setup.localRules(encoder.userInfo) || !DnsRules.validStored(dnsRules) { throw Setup.UnsupportedDNSRules() }
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(threatProtection, forKey: .threatProtection)
+        try c.encode(customDns, forKey: .customDns)
+        try c.encode(filter, forKey: .filter)
+        try c.encode(lan, forKey: .lan)
+        if directPing { try c.encode(true, forKey: .directPing) }
+        try c.encode(stats, forKey: .stats)
+        try c.encode(testAllRoutes, forKey: .testAllRoutes)
+        try c.encode(killSwitch, forKey: .killSwitch)
+        try c.encode(killSwitchHome, forKey: .killSwitchHome)
+        try c.encode(alwaysOn, forKey: .alwaysOn)
+        if !dnsRules.isEmpty { try c.encode(dnsRules, forKey: .dnsRules) }
+        if !tailnetDns { try c.encode(false, forKey: .tailnetDns) }
+    }
+
     nonisolated init(from d: Decoder) throws {
         let c = try d.container(keyedBy: CodingKeys.self)
         let p = Prefs()
         threatProtection = try c.saved(.threatProtection, p.threatProtection); customDns = try c.saved(.customDns, p.customDns); lan = try c.saved(.lan, p.lan)
+        directPing = try c.saved(.directPing, p.directPing)
         testAllRoutes = try c.saved(.testAllRoutes, p.testAllRoutes)
         filter = try c.saved(.filter, customDns.first.map { Filter(id: "own", value: $0, routes: true) } ?? Filter())
         if !c.contains(.filter), !customDns.isEmpty { customDns = [] }
@@ -823,6 +1081,19 @@ nonisolated extension Prefs {
         }
         stats = try c.saved(.stats, p.stats); killSwitch = try safer(.killSwitch, p.killSwitch); alwaysOn = try safer(.alwaysOn, p.alwaysOn)
         killSwitchHome = try c.saved(.killSwitchHome, p.killSwitchHome)
+        if c.contains(.tailnetDns) {
+            tailnetDns = try c.decode(Bool.self, forKey: .tailnetDns)
+            if !tailnetDns, !SavedDecoding.format11DNS { throw Setup.UnsupportedDNSRules() }
+        }
+        // Without format 11, the only allowed rules list is empty.
+        guard c.contains(.dnsRules) else { return }
+        if SavedDecoding.format11DNS {
+            let rules = try c.decode([DnsRule].self, forKey: .dnsRules)
+            guard DnsRules.validStored(rules) else { throw Setup.UnsupportedDNSRules() }
+            dnsRules = rules
+        } else {
+            guard let rules = try? c.nestedUnkeyedContainer(forKey: .dnsRules), rules.isAtEnd else { throw Setup.UnsupportedDNSRules() }
+        }
     }
 }
 
@@ -879,6 +1150,7 @@ nonisolated extension Home {
         tsSuffix = try c.saved(.tsSuffix, nil); tsSuffixConfirmed = try c.saved(.tsSuffixConfirmed, false); tsEnrolled = try c.saved(.tsEnrolled, nil)
         tsMethod = try? c.decodeIfPresent(TsLogin.Method.self, forKey: .tsMethod)
         subnets = try c.saved(.subnets, []); wg = try c.saved(.wg, nil)
+        if SavedDecoding.format11DNS { tsDns = try c.decodeIfPresent(TsDns.self, forKey: .tsDns) }
     }
 }
 
@@ -891,11 +1163,14 @@ nonisolated extension Route {
         loc = try c.saved(.loc, Location()); wg = try c.source(.wg); ovpn = try c.source(.ovpn); ss = try c.source(.ss); socks5 = try c.source(.socks5)
         tsExit = try c.source(.tsExit)
         tsName = try c.saved(.tsName, nil); hue = try c.saved(.hue, 0); filter = try c.saved(.filter, nil); own = try c.saved(.own, nil)
+        // As `rename` keeps it: trimmed, 40 characters at most, empty is none (a hand-edited or foreign backup).
+        customName = (try c.saved(.customName, nil) as String?).map { String($0.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40)) }
+            .flatMap { $0.isEmpty ? nil : $0 }
         checkInternet = try c.saved(.checkInternet, nil); keyless = try c.saved(.keyless, false)
         via = try c.saved(.via, nil); viaNative = try c.saved(.viaNative, false)
     }
 
-    /// The keys the synthesized encoding wrote, in the same cases, and `socks5`, `keyless`, `via` and `viaNative` only when set: a setup without them is
+    /// The keys the synthesized encoding wrote, in the same cases, and newer keys only when set: a setup without them is
     /// written byte for byte as before, so its revisions don't change.
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
@@ -903,6 +1178,7 @@ nonisolated extension Route {
         try c.encodeIfPresent(wg, forKey: .wg); try c.encodeIfPresent(ovpn, forKey: .ovpn); try c.encodeIfPresent(ss, forKey: .ss)
         try c.encodeIfPresent(socks5, forKey: .socks5)
         try c.encodeIfPresent(tsExit, forKey: .tsExit); try c.encodeIfPresent(tsName, forKey: .tsName); try c.encode(hue, forKey: .hue)
+        try c.encodeIfPresent(customName, forKey: .customName)
         try c.encodeIfPresent(filter, forKey: .filter); try c.encodeIfPresent(own, forKey: .own)
         try c.encodeIfPresent(checkInternet, forKey: .checkInternet)
         if keyless { try c.encode(true, forKey: .keyless) }

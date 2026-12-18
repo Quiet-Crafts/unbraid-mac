@@ -67,6 +67,11 @@ final class Connection {
         didSet {
             if state.runState != runIdentity { state.runState = runIdentity }
             if state.phase != .on {
+                if oldValue.phase == .on {
+                    clearTailscaleDevices()
+                    clearEnrolmentChecks()
+                    closeKeyWaitObservation()
+                }
                 routeWake?.cancel(); routeWake = nil
                 if !state.dropping.isEmpty { state.dropping = [] }
                 if !state.silent.isEmpty { state.silent = [] }
@@ -101,13 +106,33 @@ final class Connection {
         #if DEBUG
         if let perfTags { return perfTags }
         #endif
-        return committed?.tags ?? [:]
+        return routing?.tags ?? [:]
     }
     #if DEBUG
     private var perfTags: [String: String]?
     #endif
     /// The setup the engine runs (not the one being edited): stats attribute traffic against it.
     var running: Setup? { committed?.input.setup }
+
+    /// Published only with an accepted configuration. A pending edit cannot change the exit to restore.
+    var routing: Compiler.Routing? {
+        guard let committed, !committed.held else { return nil }
+        return committed.routing
+    }
+
+    func hasDefaultLocalNamesTunnel(for route: String) -> Bool {
+        guard state.phase == .on, let committed, !committed.held, !committed.blocking,
+              committed.input.setup.defaultRoute == route else { return false }
+        return Compiler.hasDefaultLocalNamesTunnel(committed.input)
+    }
+
+    private var runningServers: [String: Server] {
+        guard let committed else { return [:] }
+        return committed.input.links.filter { id, link in
+            if case .ts = link { return committed.routing?.tags[id] == Compiler.tsTag }
+            return true
+        }.mapValues(\.server)
+    }
 
     /// Only a live, accepted configuration can be overriding an app's saved route.
     private var proxyDisplayInput: Compiler.Input? {
@@ -143,8 +168,7 @@ final class Connection {
         var input: Compiler.Input
         var json: String
         var accounts: [String: String]?
-        var tags: [String: String]
-        var probeDNS: [String: String]
+        let routing: Compiler.Routing?
         /// What it was built from: reconciliation compares the store with this.
         var revision: Revision
         /// A deny-all left by a change that failed twice (`Compiler.denyAll`): put back as one if a later change fails.
@@ -187,7 +211,8 @@ final class Connection {
         var tsLoginPending: Bool
 
         init(setup: Setup, accounts: [String: String], suffix: String?, apps: [String: [String]], remembered: Set<String>, tsLoginPending: Bool) {
-            self.setup = setup; self.accounts = accounts; self.suffix = suffix; self.apps = apps; self.remembered = remembered; self.tsLoginPending = tsLoginPending
+            self.setup = setup.operationalTailscaleName
+            self.accounts = accounts; self.suffix = suffix; self.apps = apps; self.remembered = remembered; self.tsLoginPending = tsLoginPending
         }
         init(_ input: Compiler.Input, _ accounts: [String: String]) {
             self.init(setup: input.setup, accounts: accounts, suffix: input.tsSuffix, apps: input.apps, remembered: input.remembered, tsLoginPending: input.tsLoginPending)
@@ -225,6 +250,7 @@ final class Connection {
     /// Ports that failed so far, by tunnel (`LinkPicker.serverKey`).
     private var portStep: [String: Int] = [:]
     private var failing: Set<String> = []
+    private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
 
     private struct NetworkIdentity: Equatable, Sendable {
@@ -372,6 +398,29 @@ final class Connection {
     /// decides whether it reconnects; a relaunch tries again itself.
     private var eraseLeft = false
     private var tsGeneration = 0
+    @ObservationIgnored private var tsDNSPublication = TsDns.Publication()
+    private var tsDirectory = TsDeviceSlot()
+    var tsDevices: EngineWire.Devices? { tsDirectory.devices }
+
+    var tsDeviceAccess: TailnetDevices.Access {
+        let setup = store.setup
+        let enrolled = setup.home.tsEnrolled?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false &&
+            (setup.home.tsControlUrl.map { TsLogin.controlUrl($0) != nil } ?? true)
+        return .init(signedIn: setup.hasExit(signedIn: !store.accounts.isEmpty), setupKnown: !store.setupStandIn,
+                     erasing: store.extensionWipePending, configured: setup.tailscaleConfigured, enrolled: enrolled,
+                     routed: routing?.tailscale == true, phase: state.phase, status: TailscaleStatus(tsStatus?.state))
+    }
+
+    var tsDeviceSession: TailnetDevices.Session? { tsDeviceAccess.session(tsDirectory) }
+
+    var tsHomeDevicesShortcut: TailnetDevices.HomeShortcut? {
+        tsDeviceAccess.homeShortcut(enabled: store.setup.home.tailscale,
+                                    competingAction: state.tsLoginUrl != nil || store.tsSuffixOffered != nil,
+                                    shown: TailscaleStatus(state.tsState), watch: tsGeneration,
+                                    identity: store.tailscaleTimerIdentity, slot: tsDirectory)
+    }
+
+    func clearTailscaleDevices() { tsDirectory.clear() }
     private var tsRetry: Task<Void, Never>?
     /// Subscriptions lost in a row since the last status arrived.
     private var tsLost = 0
@@ -428,12 +477,34 @@ final class Connection {
 
     /// The stamp a configuration built from [s] is sealed with (`SetupStamp`): the store's while [s] is its setup as it is
     /// now, otherwise one that never matches, so a copy made from any other setup is never started unattended.
-    private func stamp(for s: Setup) -> String { s == store.setup ? store.setupStamp : "outdated-\(UUID().uuidString)" }
+    private func stamp(for s: Setup) -> String {
+        s.operationalTailscaleName == store.setup.operationalTailscaleName ? store.setupStamp : "outdated-\(UUID().uuidString)"
+    }
 
     private init() {
         // Set this before the tunnel's initial status callback can adopt a paused engine as a protected one.
         if let pause = store.pause { state = VpnState(phase: .paused, pausedUntil: pause.until, pausedAt: pause.since) }
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+        let workspace = NSWorkspace.shared.notificationCenter
+        sleepObserver = workspace.addObserver(forName: NSWorkspace.willSleepNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.suspendKeyWaitForSleep()
+                self?.enrolmentSuspended = true
+                self?.clearEnrolmentChecks()
+            }
+        }
+        wakeObserver = workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.enrolmentSuspended = false
+                // A new subscription supplies a fresh status even if the backend did not change during sleep.
+                if self.tsWatch != nil || self.tsRetry != nil {
+                    let waiting = self.keyWaitSleeping
+                    self.keyWaitSleeping = nil
+                    self.closeTailscaleWatch(preserveKeyWait: waiting != nil)
+                    self.watchTailscale()
+                    if let waiting { self.confirmKeyWaitAfterWake(waiting) }
+                }
+            }
             Task { @MainActor in
                 self?.healthReset += 1
                 if self?.state.dropping.isEmpty == false { self?.state.dropping = [] }
@@ -553,13 +624,15 @@ final class Connection {
         }
     }
 
-    func connect() async {
+    func connect(observeKey submitted: TsLogin.KeyWait.Submission? = nil) async {
+        defer { if let submitted { keyWait.abandon(submitted) } }
         if let token = testingOwner.token { endTesting(token) }
         // What shows is a stand-in until the keychain opens the real setup: never connected (nor sealed) with it. Refused
         // before anything is overtaken (a takeover waiting for the keychain carries on); a timed resume tries again.
         store.reloadHeld()
         if store.setupStandIn {
-            state.error = store.newerSetup ? Self.newer : Self.locked
+            state.error = store.setupReadBlock == .unsupportedDNSRules ? UnsupportedSetupTexts.title
+                : store.newerSetup ? Self.newer : Self.locked
             if store.pause != nil, resume == nil { armResume(retry: true) }
             return
         }
@@ -582,6 +655,10 @@ final class Connection {
                     reconcileOn = true
                     return
                 }
+                if NewKeyMenu.enabled, state.phase == .off, store.pause == nil {
+                    await RenewalRun.runScheduled(.connect, store: store)
+                    guard g == generation, !Task.isCancelled else { return }
+                }
                 // Automatic routes start on WireGuard again with every connection, and every provider on its first port.
                 AutoProtocol.reset()
                 portStep.removeAll()
@@ -593,7 +670,7 @@ final class Connection {
                 // A launch-time resume may fail before the blocking pause has been rebuilt.
                 if paused.phase == .paused, pausedInput == nil {
                     let input = makePausedInput()
-                    if !input.setup.assignsNothing { pausedInput = input; pausedSearch = search(input); pausedProfile = profile(input) }
+                    if input.needsPauseTunnel { pausedInput = input; pausedSearch = search(input); pausedProfile = profile(input) }
                 }
                 state = VpnState(phase: .connecting)
                 do {
@@ -620,10 +697,15 @@ final class Connection {
                         retry.clear(); pauseRetry.clear(); stopAdopting()
                         pausedInput = nil; pausedProfile = nil
                         store.pause = nil
-                        state = VpnState(phase: .on, since: .now, servers: links.mapValues(\.server), blocked: picked.blocked.mapValues(\.text),
+                        state = VpnState(phase: .on, since: .now, servers: runningServers, blocked: picked.blocked.mapValues(\.text),
                                          shadowsocks: RouteText.shadowsocks(committed?.input, blocked: [:]))
                         scheduleRoutes(picked.blocked, revision: revision())
-                        startWatching()
+                        let key = submitted.flatMap { submitted in
+                            keyWait.selected(submitted) && currentKeyWaitOwner() == submitted.owner &&
+                                submitted.owner.matches(input.setup.home) && Compiler.PendingTailscalePermission(input).required
+                                ? KeyWaitAttachment.admission(submitted) : nil
+                        }
+                        startWatching(keyWait: key)
                         break
                     }
                 } catch {
@@ -768,6 +850,8 @@ final class Connection {
     /// crash), the next start erases first, and an erase already under way doesn't count for this request.
     /// A connect under way gives way (see `apply`): it must not start what it read before the request.
     func requestErase() {
+        endKeyWait()
+        clearTailscaleDevices()
         store.extensionWipePending = true
         eraseRequest += 1
         generation += 1
@@ -845,6 +929,7 @@ final class Connection {
 
     /// User stops serialize with engine changes.
     private func stopAndClear(while still: (() -> Bool)? = nil) async throws {
+        if still == nil { endKeyWait() }
         testingOwner.clear(); testingBase = nil; testingAccounts = nil
         generation += 1
         let g = generation
@@ -871,6 +956,7 @@ final class Connection {
             // A Connect made after this Disconnect, queued first while this one was stopping, is the newer wish.
             guard g == generation else { return }
             if let still, !still() { giveUpConnecting(); return }
+            if still != nil { endKeyWait() }
             // What a Disconnect leaves: nothing running, nothing to retry or resume.
             @MainActor func off(forget: Bool = true) {
                 clearRunning(forget: forget)
@@ -882,7 +968,13 @@ final class Connection {
                 state = VpnState()
             }
             let stopped: Bool
-            do { stopped = try await tunnel.stop(userInitiated: true) } catch {
+            // [still] is asked again right before the stop itself, after the on-demand save it waits for (protection
+            // turned on meanwhile keeps the VPN). Given way before Connect on Demand went off: nothing changed. After: it is
+            // armed again, as it was.
+            do { stopped = try await tunnel.stop(userInitiated: true, while: { still?() ?? true }) }
+            catch is CancellationError { giveUpConnecting(); return }
+            catch is TunnelControl.Overtaken { await rearmOnDemand(); giveUpConnecting(); return }
+            catch {
                 // Recorded even if a newer operation arrived meanwhile, as for a confirmed stop: that one starts from this state.
                 // Connect on Demand couldn't be turned off (the stop is still asked for): turned off again until saved, unless a
                 // Connect, Resume or the Settings toggle owns it by now (they bump `offCleared`; any other operation doesn't).
@@ -950,13 +1042,13 @@ final class Connection {
                 var stopFailure: String?
                 do {
                     while true {
-                        if !input.setup.assignsNothing { state.phase = .connecting }
-                        let compiled: Result<String, Error> = input.setup.assignsNothing ? .success("") : await Self.compile(input)
+                        if input.needsPauseTunnel { state.phase = .connecting }
+                        let compiled: Result<String, Error> = input.needsPauseTunnel ? await Self.compile(input) : .success("")
                         try Task.checkCancellation()
                         guard g == generation else { return }
                         let latest = makePausedInput()
                         if input.setup != latest.setup || input.apps != latest.apps || input.remembered != latest.remembered { input = latest; continue }
-                        if !input.setup.assignsNothing {
+                        if input.needsPauseTunnel {
                             let json = try compiled.get(), searched = search(input)
                             try await apply(input, json, g, persist: false, search: searched)
                             pausedInput = input; pausedSearch = searched; pausedProfile = tunnel.profile
@@ -981,8 +1073,8 @@ final class Connection {
                     // Disconnected meanwhile: restoring the old engine would restart the tunnel just stopped.
                     guard g == generation else { return }
                     store.pause = nil
-                    if revokes() { await teardown(error: Self.signedOut, revoke: true, g) }
-                    else if !input.setup.assignsNothing {
+                    if revokes() { await revokeAccounts(reconnect: false, g) }
+                    else if input.needsPauseTunnel {
                         // Blocking: the setup is tried again as after any failed change (this pause's own retry wake went
                         // with the generation it bumped).
                         let recovered = await recover(old, accounts, blocking: blocking, interim: interim, error: error, g)
@@ -996,7 +1088,7 @@ final class Connection {
                 }
                 // Recorded even when overtaken: a queued resume reads the paused state to put it back if it fails.
                 clearRunning(forget: false)
-                recordRun { if input.setup.assignsNothing { $0.stopped() } else { $0.pausedBlocking() } }
+                recordRun { if input.needsPauseTunnel { $0.pausedBlocking() } else { $0.stopped() } }
                 state = VpnState(phase: .paused, pausedUntil: until, pausedAt: since)
                 state.error = stopFailure
                 if g == generation { startWatching(); armResume() }
@@ -1029,8 +1121,15 @@ final class Connection {
                 if pausedInput == nil, tunnel.status != .connected, case .record(let ran) = await Running.read(),
                    !Lifecycle.viaHeld(record: ran.setup, store: store.setup).isEmpty { _ = await Running.unsealed() }
                 let previous = state
-                var step = Lifecycle.pauseStep(wanted: key, running: pausedInput.map { PauseKey($0, search: pausedSearch) }, connected: tunnel.status == .connected,
-                                               retry: pauseRetry, now: .now)
+                @MainActor func pauseStep(running: PauseKey?, connected: Bool) -> Lifecycle.PauseStep {
+                    // A pause may need an engine just to refuse the DNS names it held before dropping Home.
+                    if key.setup.assignsNothing, input.needsPauseTunnel {
+                        if running == key, connected { return .converged(clear: pauseRetry.key != nil) }
+                        return pauseRetry.allows(key, now: .now) ? .apply : .wait
+                    }
+                    return Lifecycle.pauseStep(wanted: key, running: running, connected: connected, retry: pauseRetry, now: .now)
+                }
+                var step = pauseStep(running: pausedInput.map { PauseKey($0, search: pausedSearch) }, connected: tunnel.status == .connected)
                 // Converged on what the pause applied, as far as the app saw: the extension says whether that still runs.
                 // Applied again when it doesn't, keeping pausedInput, so what an unattended start runs is sealed first.
                 var stale = false
@@ -1056,7 +1155,7 @@ final class Connection {
                         return probePause(g)
                     case .reapply:
                         stale = true
-                        step = Lifecycle.pauseStep(wanted: key, running: nil, connected: true, retry: pauseRetry, now: .now)
+                        step = pauseStep(running: nil, connected: true)
                     }
                 }
                 var stopFailure: String?
@@ -1190,17 +1289,7 @@ final class Connection {
 
     private func cancelHeldWake() { heldWake?.cancel(); heldWake = nil; heldWakeId = nil }
 
-    /// What was last sealed for an unattended start during this pause (`sealPause`); nil: not known (the pre-pause copy, or
-    /// an attempt with no answer).
-    nonisolated private struct SealKey: Equatable, Sendable {
-        var setup: Setup
-        var apps: [String: [String]]
-        var search: String
-        /// The tailnet domain websites are judged by: one accepted during the pause seals again.
-        var siteDomain: String?
-        /// The routes refused because their Via changed since the pause: a Via given while paused seals again.
-        var held: Set<String> = []
-    }
+    /// Nil until this pause seals a copy and gets an answer.
     private var pauseSealed: SealKey?
     /// Seal attempts that may pass are tried again by this wake (not by a change's retry, which may replace its own).
     private var sealWake: Task<Void, Never>?
@@ -1268,12 +1357,12 @@ final class Connection {
             let input = Compiler.Input(setup: setup, links: record.links.filter { ids.contains($0.key) && !blocked.contains($0.key) }, blocked: blocked.intersection(ids), apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(setup)),
                                        remembered: AppCatalog.shared.remembered(Array(setup.apps.keys)), selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath),
                                        tsSuffix: setup.tailscale ? Compiler.trustedStoredSuffix(setup.home) : nil, siteDomain: .given(domain), probe: nil, ownerless: .refusedWhileSplit)
-            return (SealKey(setup: setup, apps: input.apps, search: Compiler.searchDomain(input), siteDomain: domain, held: input.blocked), input)
+            return Lifecycle.pausedSeal(input, desired: store.setup)
         }
         // What holds now (`Lifecycle.sealAdmission`): the record read above, the setup and the accounts as they are.
         func admitted(_ p: (key: SealKey, input: Compiler.Input)?) -> Bool {
             switch Lifecycle.sealAdmission(locked: locked, record: record != nil, tainted: tainted, baseline: baseline,
-                                           digest: record.map { Running.digest($0.setup) }, built: p != nil, sealed: p?.key == pauseSealed,
+                                           digest: record.flatMap { Running.digest($0.setup) }, built: p != nil, sealed: p?.key == pauseSealed,
                                            due: p.map { sealRetry.allows($0.key, now: .now) } ?? true, provenance: provenance(record)) {
             case .seal: return true
             case .skip: return false
@@ -1285,7 +1374,8 @@ final class Connection {
             return false
         }
         let first = protected()
-        guard admitted(first), let (key, input) = first else { return }
+        guard admitted(first), let (key, input) = first,
+              Running.maySealPausedHostname(key.setup, desired: store.setup) else { return }
         // The current stamp only when what is sealed is the setup as it is now: any other change made during the pause
         // leaves the copy stale, and an unattended start runs the fallback, which keeps blocked apps blocked.
         let setupStamp = stamp(for: key.setup)
@@ -1298,7 +1388,8 @@ final class Connection {
         // Checked again right before sealing, against the setup and the accounts as they are now: never sealed for an
         // account signed out or replaced since the pause began (a sign-out drops the sealed copy and must not find a new
         // one with it), nor with blocked apps changed meanwhile (the change that came reconciles again).
-        guard still(), let now = protected(), now.key == key, admitted(now) else { return }
+        guard still(), let now = protected(), now.key == key, admitted(now),
+              Running.maySealPausedHostname(now.key.setup, desired: store.setup) else { return }
         do {
             _ = try await tunnel.seal(json, search: key.search, setup: setupStamp)
             // Recorded before anything else suspends: a sign-out's drop queued behind this reads it.
@@ -1306,7 +1397,9 @@ final class Connection {
             pauseSealed = key
             sealRetry.clear()
             warnSeal(nil)
-            if arm, still() { await armOnDemand(store.setup.prefs.alwaysOn, durable: true, g) }
+            if arm, still(), Running.maySealPausedHostname(key.setup, desired: store.setup) {
+                await armOnDemand(store.setup.prefs.alwaysOn, durable: true, g)
+            }
         } catch {
             let u = error as? TunnelControl.Unsealed
             pauseSealed = nil
@@ -1418,6 +1511,16 @@ final class Connection {
                 let request = reloadRequest
                 let token = reloadFlight.begin(wanted, fallback: fallback ? old.revision : nil)
                 flight = token
+                if let observed = keyWaitReload {
+                    let session = currentKeyWaitSession()
+                    if observed.session != session || observed.issuance != keyWait.issuance ||
+                        observed.previous != old.revision || observed.target != wanted {
+                        discardKeyWaitReload()
+                    } else if !fallback, !health, !revokedAction {
+                        keyWaitReload?.prepare(token, in: session, issuance: keyWait.issuance,
+                                               previous: old.revision, target: wanted)
+                    }
+                }
                 // A health move the user didn't ask for, or a route retry within the running setup: its failure is logged,
                 // never shown as a change not applied, and never counted against an edit (none is pending, or the pending
                 // one isn't due, so wasn't tried).
@@ -1433,7 +1536,7 @@ final class Connection {
                                     : Revision(input, accounts) == wanted
                 }
                 let signOut = Lifecycle.signOutChange(running: running, linked: Set(old.input.links.keys), applied: committed?.accounts, accounts: accounts)
-                if signOut == .teardown { await teardown(error: Self.signedOut, revoke: true, g); return nil }
+                if signOut == .teardown { await revokeAccounts(g); return nil }
                 let signOutRequests = owedRequests
                 let keep = old.input.links.filter { moving[$0.key] == nil }
                 let deferred = !retrying.isEmpty && (!pending || fallback) ? blockedReasons.filter { !retrying.contains($0.key) } : [:]
@@ -1452,6 +1555,7 @@ final class Connection {
                         let links = picked.links
                         try Task.checkCancellation()
                         var input = makeInput(s, links, blocked: Set(picked.blocked.keys), probe: probe)
+                        input.holdDirectPing = interim || fallback
                         guard fits(input) else { return }
                         let compiled = await Self.compile(input, validate: false)
                         try Task.checkCancellation()
@@ -1460,6 +1564,8 @@ final class Connection {
                         // A favourite, a rename or another sign-in changes the setup, not what the engine runs; while the
                         // tunnel holds traffic, the same configuration is applied again.
                         let same = Lifecycle.runsAlready(same: json == lastGood && tunnel.profile == profile(input), held: committed?.held == true)
+                        var keyHandoff: KeyWaitAttachment?
+                        var keyEvent: UUID?
                         if Lifecycle.needsApply(signOut: signOut, sealedInterim: sealedInterim, changed: !same) {
                             input.probe = newProbe()
                             let checked = await Self.compile(input)
@@ -1467,21 +1573,37 @@ final class Connection {
                             guard fits(input) else { return }
                             json = try checked.get()
                             let persist = input.setup.testing.isEmpty
-                            do { try await apply(input, json, g, persist: persist, requireDurable: Lifecycle.requiresDurable(signOut) || (revokedAction)) } catch {
+                            if persist, !fallback, !interim, !testChange, !health, !revokedAction,
+                               signOut == .unchanged, old.input.links == input.links,
+                               let session = currentKeyWaitSession(), session.owner.matches(input.setup.home),
+                               Compiler.PendingTailscalePermission(input).required,
+                               let event = keyWaitReload?.claim(token, in: session, issuance: keyWait.issuance) {
+                                keyEvent = event
+                                keyHandoff = suspendKeyWait(in: session, transaction: event)
+                            }
+                            do {
+                                try await apply(input, json, g, persist: persist, requireDurable: Lifecycle.requiresDurable(signOut) || (revokedAction),
+                                                preserveKeyWait: keyHandoff != nil)
+                            } catch {
+                                discardKeyWaitReload(flight: token)
                                 // Refused before anything changed: the engine still runs the committed config.
                                 if error is TunnelControl.Unstaged || error is CancellationError { throw error }
                                 if revokedAction { return await teardown(error: message(error, "Sign in again"), revoke: true, g) }
                                 guard g == generation else { return }
                                 if TunnelControl.foreign(error) { throw error }
-                                if Lifecycle.revokeAfterApplyFailure(signOut, revokes: revokes()) { return await teardown(error: Self.signedOut, revoke: true, g) }
+                                if Lifecycle.revokeAfterApplyFailure(signOut, revokes: revokes()) { return await revokeAccounts(g) }
                                 if !retrying.isEmpty {
                                     routeRetry.failed(attempted: retrying, now: .now)
                                     state.retryAt = routeRetry.dates
                                 }
                                 let shown = state.error
-                                let steps = Lifecycle.recovery(blocking: recovery.blocking, restricts: LinkPicker.restricts(from: recovery.input.setup, to: s), testChange: testChange)
-                                let recovered = await recover(recovery.input, recovery.accounts, blocking: recovery.blocking, steps: steps, interim: recovery.interim, error: error, g)
+                                let restricts = LinkPicker.restricts(from: recovery.input.setup, to: s)
+                                let replacingRemovedHop = removedPins.hasAppliedRemovedNativeEntry(in: recovery.input)
+                                let steps = Lifecycle.recovery(blocking: recovery.blocking, restricts: restricts, testChange: testChange)
+                                let recovered = await recover(recovery.input, recovery.accounts, blocking: recovery.blocking, steps: steps,
+                                                              interim: recovery.interim, keepOnFailure: replacingRemovedHop, error: error, g)
                                 guard g == generation, state.phase == .on else { return }
+                                if recovered == .unreplaced { return retryRemovalInstall(wanted, error) }
                                 // Everything blocked is never quiet: whoever asked, it is said.
                                 if !testChange && !fallback && recovered != .off { recordRun { $0.refused(revision: RunState.revision(wanted.setup), setup: wanted.setup) } }
                                 // A test's own failure stays the test's, unless it left everything blocked: that is said, and the
@@ -1508,12 +1630,23 @@ final class Connection {
                         commit(input, json, accounts, interim: interim)
                         guard g == generation else { return }
                         state.phase = .on
-                        state.servers = links.mapValues(\.server)
+                        state.servers = runningServers
                         syncAutoTcp()
                         state.blocked = picked.blocked.mapValues(\.text)
                         scheduleRoutes(picked.blocked, revision: fallback ? old.revision : wanted, attempted: retrying)
                         if !interim && !fallback && !testChange { retry.clear(); state.error = nil }
-                        watchTailscale()
+                        if let event = keyEvent {
+                            // Consume only the URL event this exact install claimed, including on an uncertain confirmation.
+                            if fits(input),
+                               keyWaitReload?.confirm(token, event: event, owner: currentKeyWaitOwner(), operation: g,
+                                                      issuance: keyWait.issuance, revision: Revision(input, accounts)) == true {
+                                keyWaitReload = nil
+                            } else {
+                                discardKeyWaitReload(flight: token)
+                                keyHandoff = nil
+                            }
+                        }
+                        watchTailscale(keyWait: keyHandoff)
                         installed = true
                     } catch is CancellationError {} catch {
                         // Nothing changed in the engine (preparing, checking or staging failed). A failure that belongs to
@@ -1534,7 +1667,14 @@ final class Connection {
                         var reblocked: Recovered?
                         let shown = state.error
                         if !TunnelControl.foreign(error) {
-                            reblocked = await reblock(recovery, restricts: LinkPicker.restricts(from: recovery.input.setup, to: s), testChange: testChange, error, g)
+                            let restricts = LinkPicker.restricts(from: recovery.input.setup, to: s)
+                            if let steps = Lifecycle.removedEntryRecovery(appliedHopRemoved: removedPins.hasAppliedRemovedNativeEntry(in: recovery.input),
+                                                                          blocking: recovery.blocking, restricts: restricts, testChange: testChange) {
+                                reblocked = await recover(recovery.input, recovery.accounts, blocking: recovery.blocking, steps: steps,
+                                                            interim: recovery.interim, keepOnFailure: true, error: error, g)
+                            } else {
+                                reblocked = await reblock(recovery, restricts: restricts, testChange: testChange, error, g)
+                            }
                             guard reblocked != .off, g == generation, state.phase == .on, revision() == wanted else { return }
                         }
                         if testChange { state.error = shown }
@@ -1543,6 +1683,7 @@ final class Connection {
                             state.retryAt = routeRetry.dates
                             armRouteRetry()
                         }
+                        if reblocked == .unreplaced { return retryRemovalInstall(wanted, error) }
                         failed(wanted, error, disrupted: reblocked != nil, quiet: quiet, testChange: testChange, charged: !fallback)
                     }
                 }
@@ -1596,6 +1737,7 @@ final class Connection {
     }
 
     private func finishReload(_ token: UUID, _ g: Int) {
+        discardKeyWaitReload(flight: token)
         guard reloadFlight.owns(token) else { return }
         if reloadFlight.finish(token), state.phase == .on { armRouteRetry() }
         let wanted = revision()
@@ -1633,9 +1775,42 @@ final class Connection {
         guard charged else { state.error = text; return }
         let refusal = error is Refused || error is AuthError || Lifecycle.waitsForInputs((error as? BlockedPick)?.blocked ?? [:], blocking: retryBlocking)
         if Lifecycle.waitsForNewInputs(refusal: refusal, held: held) { retry.refuse(wanted); recordRun { $0.refused(revision: RunState.revision(wanted.setup), setup: wanted.setup) } }
-        else if let wait = retry.failed(wanted, disrupted: disrupted, blocking: retryBlocking, now: .now) { wakeAfter(wait) }
+        else if let wait = retry.failed(wanted, disrupted: disrupted, blocking: retryBlocking, givesUp: givesUpBlocking,
+                                        now: .now) { wakeAfter(wait) }
+        else if retryBlocking { return giveUpBlocking(text) }
         else { recordRun { $0.refused(revision: RunState.revision(wanted.setup), setup: wanted.setup) }; text += " Not tried again until the setup changes." }
         state.error = text
+    }
+
+    /// Whether the current setup allows giving up on a deny-all that stands in for a failed change.
+    private var givesUpBlocking: Bool {
+        Lifecycle.givesUpBlocking(blocking: true, setup: store.setup)
+    }
+
+    /// stops the VPN like Disconnect (Connect on Demand off), once the queue is free, and says why.
+    private func giveUpBlocking(_ failure: String) {
+        let text = failure + " " + Self.gaveUp
+        state.error = failure
+        let g = generation
+        Task { [weak self] in
+            // Disconnect owns the generation after it starts. Check protection again once its queue turn starts.
+            guard let self, g == self.generation, self.givesUpBlocking else { return }
+            await self.disconnect(while: { self.givesUpBlocking })
+            if self.generation == g + 1, self.givesUpBlocking, self.state.phase == .off, self.state.error == nil {
+                Log.error("recovery", detail: text)
+                self.state.error = text
+            }
+        }
+    }
+    static let gaveUp = "unbraid stopped the VPN so your Mac stays online. Connect again to try once more."
+
+    /// Installing the block can be retried even though a route on a removed entry cannot.
+    private func retryRemovalInstall(_ wanted: Revision, _ error: Error) {
+        watchTailscale()
+        state.error = message(error, "Could not block VPN apps")
+        if let wait = retry.failed(wanted, disrupted: false, blocking: true, now: .now) {
+            wakeAfter(wait, removingNativeEntry: true)
+        }
     }
 
     /// A failed change is retried as one a deny-all stands in for (`Lifecycle.retriesAsBlocking`).
@@ -1646,18 +1821,49 @@ final class Connection {
     /// The running configuration holds an account that is no longer signed in (see `Lifecycle.revokes`).
     private func revokes() -> Bool { Lifecycle.revokes(running: running, linked: Set(links.keys), applied: committed?.accounts, accounts: store.accounts) }
     private static let signedOut = "An account in use was signed out. Sign in again."
+    static let listWithdrawn = "The Proton server list setting changed, so unbraid disconnected and is connecting again without the servers it no longer uses."
+
+    /// Ends what runs as a replaced or signed-out account is ended (stopped, Connect on Demand off, sealed copy dropped),
+    /// so nothing keeps a server or credential it may no longer use. When only Proton's Gluetun-list choice changed
+    /// (`Lifecycle.listChoiceOnly`: the same login, the WireGuard key unchanged) that is no sign-out: it says so and
+    /// connects again at once, without that list (the routes that need it are held), as Connect does. [applied]: the
+    /// accounts what runs was made with.
+    /// [reconnect] false: said so, but not connected again (a pause that failed stays ended, as any stop of it).
+    private func revokeAccounts(applied: [String: String]? = nil, reconnect: Bool = true, _ g: Int) async {
+        let accounts = store.accounts
+        let relist = ProtonSetup.production && Lifecycle.listChoiceOnly(applied: applied ?? committed?.accounts, accounts: accounts)
+        await teardown(error: relist ? Self.listWithdrawn : Self.signedOut, revoke: true, g)
+        guard relist, reconnect else { return }
+        let after = generation
+        // Only while nothing happened since: a Disconnect, Pause, sign-out or another change of the user's is never undone.
+        Task { @MainActor [weak self] in
+            // The stop finished first: a connect into a tunnel still stopping would only fail.
+            _ = try? await self?.tunnel.waitStopped()
+            guard let self, self.generation == after, self.state.phase == .off, self.state.error == Self.listWithdrawn,
+                  self.store.pause == nil, !self.store.extensionWipePending, !self.offWanted, self.store.accounts == accounts else { return }
+            await self.connect()
+        }
+    }
     private static let locked = "unbraid can't read its keychain right now, so it can't use your setup yet. Unlock the keychain, then try again."
     static let newer = "These settings were saved by a newer unbraid. Update unbraid to use them, or start fresh."
 
+    func dismissUnsupportedSetupError() {
+        if state.error == UnsupportedSetupTexts.title { state.error = nil }
+    }
+
     /// Reconciliation again once a failed change is due.
-    private func wakeAfter(_ wait: Duration) {
+    private func wakeAfter(_ wait: Duration, removingNativeEntry: Bool = false) {
         wake?.cancel()
         let g = generation
         wake = Task {
             do { try await Task.sleep(for: wait) } catch { return }
             guard g == generation else { return }
             wake = nil
-            await reconcile()
+            if removingNativeEntry && removedPins.hasAppliedRemovedNativeEntry(in: committed?.input) {
+                await reload(healthAction: true, waitForProviders: false)
+            } else {
+                await reconcile()
+            }
         }
     }
 
@@ -1689,7 +1895,9 @@ final class Connection {
     /// [staged]: told the revision the extension staged it as, before it can run. [search]: the search domain, when the
     /// caller records what it applied (otherwise `search(input)`).
     private func apply(_ input: Compiler.Input, _ json: String, _ g: Int, persist: Bool = true, requireDurable: Bool = false, profile override: TunnelControl.Profile? = nil,
-                       since: Int? = nil, search searched: String? = nil, takeover: Bool = false, staged told: (String) -> Void = { _ in }) async throws {
+                       since: Int? = nil, search searched: String? = nil, takeover: Bool = false, preserveKeyWait: Bool = false,
+                       replayingPrevious: Bool = false,
+                       staged told: (String) -> Void = { _ in }) async throws {
         if !Lifecycle.mayApply(persist: persist, requireDurable: requireDurable) { throw Fail("The tunnel couldn't save its configuration") }
         // Before anything waits: the setup this configuration was built from, as it is now.
         let setupStamp = stamp(for: input.setup)
@@ -1700,23 +1908,34 @@ final class Connection {
         // An erase requested after this point (a sign-out) wasn't meant for this config: it is never started after one.
         let request = since ?? eraseRequest
         // Checked right before each step that starts or swaps an engine (staging and the erase wait).
-        let wanted = { g == self.generation && request == self.eraseRequest }
+        let ping = try Compiler.PingPermission(input)
+        let ownsChange = {
+            g == self.generation && request == self.eraseRequest
+                && (!replayingPrevious || self.store.setupStandIn
+                    || LinkPicker.canReplayLocalDNS(input.protectedScope, replaying: input.setup, saved: self.store.setup))
+        }
+        let currentSetup = { self.store.setupStandIn ? nil : self.store.setup }
+        let wanted = { ownsChange() && ping.allows(currentSetup()) }
+        func check() throws { try ping.check(currentSetup(), ownsChange: ownsChange()) }
         // Its status callback runs first: a stop since an earlier change's restart came up (one this change is about to
         // recover from) is noted then, and this change is overtaken. Noted so until this change's own stop below.
         try await tunnel.initialize()
-        guard g == generation else { throw CancellationError() }
+        try check()
         let search = searched ?? search(input)
         let safeSeal = persist ? try Compiler.unattended(input).map(Compiler.compile) : nil
         let stagePersist = persist && safeSeal == nil
-        func durableSeal(_ durable: Bool) async -> Bool {
+        func durableSeal(_ durable: Bool) async throws -> Bool {
+            if ownsChange() { try check() }
             guard let safeSeal else { return durable }
             guard wanted() else { return false }
-            do { _ = try await tunnel.seal(safeSeal, search: search, setup: setupStamp); return wanted() } catch { return false }
+            let saved = try? await tunnel.seal(safeSeal, search: search, setup: setupStamp)
+            if ownsChange() { try check() }
+            return saved != nil && wanted()
         }
         let target = override ?? profile(input), previous = tunnel.profile
         // This change's own start came up: a stop from then on is nobody's here (`OutsideStop.up`).
         var reached = false
-        closeTailscaleWatch()
+        closeTailscaleWatch(preserveKeyWait: preserveKeyWait)
         // Unknown until the extension confirms the new seal: a lost answer (or a crash) must not leave an older setup on
         // record, so the record is gone before anything is staged.
         // A persisting change replaces whatever a pause sealed (or withdraws it, if it fails).
@@ -1730,16 +1949,16 @@ final class Connection {
         if tunnel.status == .connected, previous?.routing == target.routing, !store.extensionWipePending {
             // Seamless: the phase stays as it is, so statistics keep their session and the dock doesn't flash Cancel.
             let appliedDurable = try await tunnel.reload(config: json, persist: stagePersist, search: search, setup: setupStamp, while: wanted) { told($0.revision) }
-            let durable = await durableSeal(appliedDurable)
+            let durable = try await durableSeal(appliedDurable)
             if json != (persist ? lastGood : (pausedJSON ?? lastGood)) { recordRun { $0.freshEngine() } }
             if persist { sealed(durable ? input.setup : nil, linked: Set(input.links.keys)) }
-            if persist { await armOnDemand(target.onDemand, durable: durable, g) }
+            if persist { await armOnDemand(target.onDemand, durable: durable, g, while: wanted) }
             if requireDurable && !durable { throw Fail("The tunnel couldn't save its configuration") }
         } else {
             // Checked and held by the extension before anything stops: one that can't be reached (not approved, being
             // replaced) leaves the running tunnel alone.
             let staged = try await tunnel.stage(json, persist: stagePersist, search: search, setup: setupStamp)
-            guard g == generation else { throw CancellationError() }
+            try check()
             told(staged.revision)
             // Staging waits too: a takeover whose tunnel was stopped meanwhile starts nothing.
             if takeover, [.disconnecting, .disconnected, .invalid].contains(tunnel.refreshStatus()) { throw StoppedMeanwhile() }
@@ -1751,13 +1970,13 @@ final class Connection {
                 // earlier restart came up (this one recovers from it) is noted by now, its status read again.
                 try await tunnel.stop(while: {
                     _ = self.tunnel.refreshStatus()
-                    guard g == self.generation else { return false }
+                    guard wanted() else { return false }
                     self.outside.restartOver()
                     return true
                 })
                 try await tunnel.waitStopped()
                 // Overtaken while stopping (a Disconnect): the newer operation owns the tunnel, nothing is started again.
-                guard wanted() else { throw CancellationError() }
+                try check()
                 var staging = target; staging.onDemand = false
                 try await tunnel.configure(staging)
                 // A sign-out's erase the extension never confirmed: done now, or nothing starts. The erase drops every
@@ -1765,7 +1984,7 @@ final class Connection {
                 // take it) is staged again after it: a start never uses a token staged before an erase.
                 let erasing = store.extensionWipePending
                 guard try await erasePendingNoted() == .erased else { throw Fail("unbraid couldn't erase its old VPN state. Try again.") }
-                guard wanted() else { throw CancellationError() }
+                try check()
                 var staged = staged
                 if erasing {
                     // The tunnel has stopped by now: a failure here is no longer "nothing changed".
@@ -1782,9 +2001,9 @@ final class Connection {
                 // Connected proves neither which config runs nor that it was sealed: the extension says both, and
                 // automatic starts are enabled only for a sealed copy.
                 let appliedDurable = try await tunnel.confirm(started, while: wanted)
-                let durable = await durableSeal(appliedDurable)
+                let durable = try await durableSeal(appliedDurable)
                 if persist { sealed(durable ? input.setup : nil, linked: Set(input.links.keys)) }
-                await armOnDemand(target.onDemand, durable: durable, g)
+                await armOnDemand(target.onDemand, durable: durable, g, while: wanted)
                 if requireDurable && !durable { throw Fail("The tunnel couldn't save its configuration") }
             } catch {
                 // The status as macOS has it now, in case it hasn't been told yet: a stop since the start came up is noted.
@@ -1792,16 +2011,23 @@ final class Connection {
                 // Only with the routing flags the sealed copy was made for, only while the extension still has one (a
                 // failed start may have invalidated it), never after a newer operation (Disconnect, a stop noted) took
                 // over, and never to a sealed copy that is still waiting to be erased.
-                if previous?.onDemand == true, g == generation {
+                if error is CancellationError, ownsChange(), ping.required {
+                    try check()
+                    throw Fail("The VPN restart was interrupted")
+                }
+                if previous?.onDemand == true, wanted() {
                     await owedLoad?.value
                     await tunnel.restoreOnDemand {
-                        g == generation && tunnel.profile?.routing == previous?.routing && !store.extensionWipePending && store.setup.prefs.alwaysOn
+                        wanted() && tunnel.profile?.routing == previous?.routing && !store.extensionWipePending && store.setup.prefs.alwaysOn
                             && !onDemandHeld
                     }
                 }
                 throw error
             }
         }
+        // The engine may have answered after withdrawal. Treat this as a failed apply so the
+        // recovery path installs the stricter rules instead of recording the old grant as current.
+        if ownsChange() { try check() }
         guard tunnel.status == .connected else {
             if reached { _ = tunnel.refreshStatus() }
             throw Fail("The VPN stopped while applying the change")
@@ -1813,13 +2039,16 @@ final class Connection {
     /// caller still records what runs.
     /// While a drop of the sealed copy is still owed (it may hold a signed-out account), or turning it off couldn't be
     /// saved, it stays off: back on once that is settled (`settleOwed`).
-    private func armOnDemand(_ wanted: Bool, durable: Bool, _ g: Int) async {
+    private func armOnDemand(_ wanted: Bool, durable: Bool, _ g: Int, while permitted: () -> Bool = { true }) async {
         guard g == generation else { return }
         await owedLoad?.value
         guard g == generation else { return }
-        let on = wanted && !onDemandHeld
+        let on = wanted && !onDemandHeld && permitted()
         do {
             try await tunnel.armOnDemand(on, durable: durable)
+            if on && durable, g == generation, !permitted() {
+                do { try await tunnel.setOnDemand(false) } catch { disarmLater() }
+            }
         } catch {
             Log.error("on-demand not saved", error: error)
             // Off was what had to be saved (nothing sealed to start, or a drop still owed): tried again until it is.
@@ -2137,26 +2366,52 @@ final class Connection {
     }
 
     /// Connect on Demand had to go off (a drop or an erase removed the sealed copy, or nothing is left to start) and that
-    /// couldn't be saved: the extension seals the credential-free fallback in its place (`Lifecycle.fallbackNeeded`,
-    /// `Compiler.fallback`), so what macOS starts meanwhile sends everything direct instead of failing again and again,
-    /// which with the kill switch keeps the Mac offline. Dropped once the off is saved (`retireFallback`). Inside
-    /// `exclusive` only.
+    /// couldn't be saved: for a setup without Block rules the extension seals a credential-free Direct fallback
+    /// (`Lifecycle.fallbackNeeded`, `Compiler.fallback`). A setup with Block rules waits for the retry instead.
+    /// Dropped once the off is saved (`retireFallback`). Inside `exclusive` only.
     private func sealFallbackIfStuck() async {
-        // A setup saved by a newer unbraid shows as a stand-in with default preferences: sealing "everything direct"
-        // from it would let out what that setup blocks or routes. Nothing is sealed until the user updates or starts fresh.
-        guard !store.newerSetup else { return Log.info("on-demand: no fallback sealed for a setup saved by a newer unbraid") }
-        let on = await tunnel.onDemandOn()
-        guard on != false else { return }
-        let engine = await tunnel.revisions(timeout: 5).map(Self.engine)
-        guard Lifecycle.fallbackNeeded(onDemand: on, engine: engine) else { return }
-        let json: String
-        do {
-            json = try Compiler.fallback(prefs: store.setup.prefs, selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath))
-        } catch { return Log.error("fallback not built", error: error) }
-        // Before it is sent: one whose answer is lost may still be sealed.
-        fallbackHint = true
-        guard await tunnel.sealFallback(json) != nil else { return Log.error("on-demand: no fallback sealed") }
-        Log.info("on-demand: sealed a fallback that lets traffic out as Direct does")
+        guard !Task.isCancelled else { return }
+        guard let scope = store.fallbackScope else { return Log.info("on-demand: setup does not permit a Direct fallback") }
+        let g = generation, request = eraseRequest
+        func sameOperation() -> Bool {
+            !Task.isCancelled && generation == g && eraseRequest == request
+        }
+        var previous: Store.FallbackScope?
+        for _ in 0..<2 {
+            guard sameOperation(), let fresh = store.fallbackScope else { return }
+            if let previous {
+                guard fresh.followsSave(after: previous) else { return }
+            } else if fresh != scope { return }
+            previous = fresh
+
+            func current() -> Bool { sameOperation() && store.fallbackScope == fresh }
+
+            let on = await tunnel.onDemandOn()
+            guard on != false else { return }
+            guard current() else { continue }
+            let engine = await tunnel.revisions(timeout: 5).map(Self.engine)
+            guard Lifecycle.fallbackNeeded(onDemand: on, engine: engine) else { return }
+            guard current() else { continue }
+            let json: String
+            do {
+                json = try Compiler.fallback(prefs: fresh.prefs, selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath))
+            } catch { return Log.error("fallback not built", error: error) }
+
+            let result = await tunnel.sealFallback(json) {
+                guard current() else { return false }
+                // One whose answer is lost may still be sealed.
+                fallbackHint = true
+                return true
+            }
+            if case .skipped = result { continue }
+            guard current() else { return }
+            switch result {
+            case .skipped: return
+            case .failed: Log.error("on-demand: no fallback sealed")
+            case .sealed: Log.info("on-demand: sealed a fallback that lets traffic out as Direct does")
+            }
+            return
+        }
     }
 
     /// Once Connect on Demand is off, the fallback (`sealFallbackIfStuck`) has nothing left to do: its tunnel is stopped
@@ -2306,7 +2561,7 @@ final class Connection {
     }
 
     /// `held`: nothing could run and the tunnel was left up, holding traffic (`Lifecycle.holdsAfterFailedRecovery`).
-    enum Recovered { case restored, blocking, held, off }
+    enum Recovered { case restored, blocking, held, unreplaced, off }
 
     /// Recovery is part of the same transaction and must finish even if its caller was cancelled, but not once a newer
     /// operation (a Disconnect) took over. [accounts]: those [old] was built with; nil = not known. [blocking]: [old] is
@@ -2317,12 +2572,16 @@ final class Connection {
     @discardableResult
     /// [takeover]: what runs was never taken over (a takeover's failure): a tunnel stopped meanwhile is never started again.
     private func recover(_ old: Compiler.Input?, _ accounts: [String: String]?, blocking: Bool = false, steps: [Lifecycle.Recovery]? = nil,
-                         interim: Bool = false, takeover: Bool = false, error: Error, _ g: Int) async -> Recovered {
+                         interim: Bool = false, takeover: Bool = false, keepOnFailure: Bool = false, error: Error, _ g: Int) async -> Recovered {
         let failure = message(error, "Change not applied")
         // Compiling waits: a sign-out's erase requested meanwhile must not be consumed by restoring the old config.
         let request = eraseRequest
         var reason = failure, revoked = false
-        for step in steps ?? Lifecycle.recovery(blocking: blocking, restricts: false, testChange: false) {
+        var recovery = steps ?? Lifecycle.recovery(blocking: blocking, restricts: false, testChange: false)
+        if let old, !store.setupStandIn {
+            recovery = LinkPicker.recoverySteps(recovery, from: old.setup, to: store.setup)
+        }
+        for step in recovery {
             do {
                 if step == .denyAll {
                     // A deny-all put back is built from the setup as it is now: an app moved from Direct to a VPN route
@@ -2344,6 +2603,8 @@ final class Connection {
                 }
                 input.probe = newProbe()
                 input.tsLoginPending = input.tsLoginPending && tsLoginPending
+                // Never restore permission from an interim copy or an unreadable or superseded setup.
+                input.holdDirectPing = input.holdDirectPing || interim || store.setupStandIn || input.setup != store.setup
                 // Never a plainer recovery: a tunnel that ran plain for a provider whose page asks for a disguise now
                 // (`LinkPicker.plainRoutes`) is refused here, rather than kept or brought back plain. Judged by the
                 // setup saved now, never by a stand-in for one the keychain won't open yet.
@@ -2351,6 +2612,7 @@ final class Connection {
                     let routes = input.setup.activeRoutes(tailnet: input.websiteDomain)
                     input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links, replaying: routes, installedSetup: input.setup))
                 }
+                let removedEntries = removedPins.holdRemovedNativeEntries(in: &input)
                 let json = try await Self.compile(input).get()
                 guard g == generation else { return .off }
                 // A sign-out meanwhile (a partial one bumps no generation): a route holding its account never comes back.
@@ -2358,20 +2620,27 @@ final class Connection {
                 // Never sealed again with accounts that were signed out or changed meanwhile, or never checked: it runs
                 // until the next change, and no longer.
                 let current = accounts.map { $0.allSatisfy { store.accounts[$0.key] == $0.value } } ?? false
-                try await Task { try await self.apply(input, json, g, persist: current, since: request, takeover: takeover) }.value
+                try await Task {
+                    try await self.apply(input, json, g, persist: current, since: request, takeover: takeover, replayingPrevious: true)
+                }.value
                 commit(input, json, accounts, interim: interim)
                 guard g == generation else { return .restored }
                 // A partial sign-out that landed while the previous rules went back in (it bumps no generation): ended as
                 // the sign-out ends it, never left running or sealed with that account.
                 if Lifecycle.revokes(running: input.setup, linked: Set(input.links.keys), applied: accounts, accounts: store.accounts) {
-                    await teardown(error: Self.signedOut, revoke: true, g)
+                    await revokeAccounts(applied: accounts, g)
                     return .off
                 }
                 state.phase = .on
-                state.servers = input.links.mapValues(\.server)
+                state.servers = runningServers
                 syncAutoTcp()
                 state.error = failure
-                armRouteRetry()
+                if removedEntries.isEmpty {
+                    armRouteRetry()
+                } else {
+                    state.blocked.merge(removedEntries.mapValues(\.text)) { _, removal in removal }
+                    scheduleRoutes(blockedReasons.merging(removedEntries) { _, removal in removal }, revision: revision())
+                }
                 watchTailscale()
                 return .restored
             } catch {
@@ -2387,7 +2656,7 @@ final class Connection {
         }
         // Nothing left to try because an account was signed out meanwhile: stopped as a sign-out is, so Connect on Demand
         // can't start the copy that holds it again.
-        if revoked { await teardown(error: Self.signedOut, revoke: true, g); return .off }
+        if revoked { await revokeAccounts(applied: accounts, g); return .off }
         // While blocking, a tunnel still up is held rather than stopped: its engine down, it lets nothing out, where a stop
         // would let VPN apps out without the VPN. The caller tries the setup again (`failed`, `Committed.held`).
         if Lifecycle.holdsAfterFailedRecovery(blocking: retryBlocking, status: Self.status(tunnel.refreshStatus()), erasing: store.extensionWipePending) {
@@ -2399,6 +2668,8 @@ final class Connection {
             state.error = Self.held
             return .held
         }
+        // An automatic stop here could let VPN apps out or restart the sealed copy that uses the removed entry.
+        if keepOnFailure, tunnel.refreshStatus() == .connected { return .unreplaced }
         await teardown(error: "Change failed and the previous connection could not be restored: \(reason)", g)
         return .off
     }
@@ -2471,9 +2742,14 @@ final class Connection {
     private func commit(_ input: Compiler.Input, _ json: String, _ accounts: [String: String]?, blocking: Bool = false, interim: Bool = false, search searched: String? = nil) {
         let s = input.setup, links = input.links
         committedEngine = tunnel.applied
-        let tags = ((try? Compiler.shared(s, links, blocked: input.blocked, tailnet: input.websiteDomain)) ?? [:]).merging(
-            s.activeRoutes(tailnet: input.websiteDomain).filter { $0.tsExit != nil && !input.blocked.contains($0.id) }.map { ($0.id, Compiler.tsTag) }) { $1 }
-        committed = Committed(input: input, json: json, accounts: accounts, tags: tags, probeDNS: (try? Compiler.probeDNS(input)) ?? [:], revision: Revision(input, accounts ?? store.accounts),
+        let accepted: Compiler.Routing?
+        do {
+            accepted = blocking ? nil : try Compiler.routing(input)
+        } catch {
+            Log.error("connection: accepted routing unavailable")
+            accepted = nil
+        }
+        committed = Committed(input: input, json: json, accounts: accounts, routing: accepted, revision: Revision(input, accounts ?? store.accounts),
                               blocking: blocking, interim: interim, search: searched ?? search(input))
         commits += 1
         // A route now on another tag or server isn't vouched for by an answer about the one before.
@@ -2510,7 +2786,7 @@ final class Connection {
         case .none: throw Fail("The connection engine didn't answer. Check that unbraid is allowed in System Settings › General › Login Items & Extensions.")
         case .some(nil): return
         case .some(let error?):
-            Log.error("check", detail: Redact.clean(error))
+            Log.error("check", detail: EngineOutput.failure(error, protect: EngineOutput.protects(json), category: .configuration))
             Diagnostics.noteRejection(error, config: json)
             throw Refused("The connection engine rejected this setup.")
         }
@@ -2624,11 +2900,11 @@ final class Connection {
 
     // MARK: Watching
 
-    private func startWatching() {
+    private func startWatching(keyWait: KeyWaitAttachment? = nil) {
         healthWatch?.cancel(); healthWatch = nil
         changes.start()
         healthWatch = Task { await watchHealth() }
-        watchTailscale()
+        watchTailscale(keyWait: keyWait)
     }
 
     /// Compare with the committed inputs immediately, including edits made while connect or reload was suspended.
@@ -2646,7 +2922,9 @@ final class Connection {
         recordRun { $0.storeMoved(to: RunState.revision(wanted.setup)) }
         // Lookups for a setup that changed since are no longer worth waiting for.
         if let l = lookup, let w = l.wanted, w != wanted { l.task.cancel() }
-        if state.phase == .on, reloadFlight.needsReconcile(wanted, applied: appliedRevision, allowed: retry.allows(wanted, now: .now)) { await reload(waitForProviders: false) }
+        if state.phase == .on, reloadFlight.needsReconcile(wanted, applied: appliedRevision, allowed: retry.allows(wanted, now: .now)) {
+            await reload(waitForProviders: false)
+        }
         if endedTesting { await removeTestingIfNeeded(g) }
         if state.phase == .paused, !Task.isCancelled { await reconcilePause() }
         if !Task.isCancelled { watchTailscale() }
@@ -2796,12 +3074,18 @@ final class Connection {
                 }
             })
             let (checked, regular) = plan.checks(eligible, now: .now)
+            if NewKeyMenu.enabled, regular {
+                let revision = (generation, commits, engineEpoch, healthReset, SpeedTest.shared.tests)
+                await RenewalRun.runScheduled(.healthCheck, store: store)
+                guard !Task.isCancelled, state.phase == .on, !SpeedTest.shared.testing,
+                      revision == (generation, commits, engineEpoch, healthReset, SpeedTest.shared.tests) else { continue }
+            }
             if checked.isEmpty {
                 if regular { _ = plan.finish([:], regular: true, now: .now, draw: Double.random(in: HealthSchedule.every)) }
                 continue
             }
             let c = commits, t = SpeedTest.shared.tests, epoch = engineEpoch, reset = healthReset
-            let endpoint = probe, dns = committed?.probeDNS ?? [:]
+            let endpoint = probe, dns = routing?.probeDNS ?? [:]
             var answers: [String: Bool] = [:]
             // In a random order, each after a random wait: checks of different exits don't go out together, so whoever
             // answers them (the STUN servers, the HTTPS site) can't line exits up by their timing. Spread over up to 15 s
@@ -2934,12 +3218,13 @@ final class Connection {
         return byTag
     }
 
-    private func closeTailscaleWatch() {
+    private func closeTailscaleWatch(preserveKeyWait: Bool = false) {
+        if !preserveKeyWait { closeKeyWaitObservation() }
+        clearTailscaleDevices()
         tsStatus = nil
+        tailnetDNSEmptyRead = nil
         tsRepair?.cancel(); tsRepair = nil
-        enrolment.clear()
-        enrolmentChecks.forEach { $0.cancel() }
-        enrolmentChecks = []
+        clearEnrolmentChecks()
         tsGeneration += 1
         tsRetry?.cancel(); tsRetry = nil
         tsWatch?.close(); tsWatch = nil
@@ -2956,15 +3241,19 @@ final class Connection {
         }
     }
 
-    private func watchTailscale() {
-        guard state.phase == .on, running?.tailscale == true else {
+    private func watchTailscale(keyWait attachment: KeyWaitAttachment? = nil) {
+        guard state.phase == .on, routing?.tailscale == true else {
             if tsWatch != nil || tsRetry != nil { closeTailscaleWatch() }
             forgetTailscaleState()
             return
         }
+        // A confirmed keyed install owns a fresh subscription, even if a late close scheduled a retry.
+        if attachment != nil, tsWatch != nil || tsRetry != nil { closeTailscaleWatch(preserveKeyWait: true) }
         guard tsWatch == nil, tsRetry == nil else { return }
         tsGeneration += 1
-        let g = tsGeneration
+        let g = tsGeneration, epoch = tsDirectory.epoch
+        let dnsRun = currentTailnetDNSRun()
+        if let attachment { attachKeyWait(attachment) }
         // Refused, unanswered or dropped (the connection, or the extension's own subscription to the engine): closed and
         // retried. Opening and closing never wait on the extension.
         let lost: @Sendable () -> Void = { [weak self] in
@@ -2977,20 +3266,91 @@ final class Connection {
                 self.retryTailscale()
             }
         }
+        // Preserve the subscription's order. A directory can immediately follow its Running status.
         let handler = TailscaleHandler({ [weak self] u in
-            Task { @MainActor in
+            DispatchQueue.main.async {
                 guard let self, g == self.tsGeneration, self.state.phase == .on else { return }
+                if u.backendState == "NeedsLogin" || u.backendState == "NeedsMachineAuth",
+                   let run = TsDns.Publication.Run.forWatch(g, openedWith: dnsRun, current: self.currentTailnetDNSRun) {
+                    self.publishTailnetDNS(nil, backendState: u.backendState, from: run)
+                }
                 self.tailscale(u)
+            }
+        }, devices: { [weak self] devices in
+            DispatchQueue.main.async {
+                guard let self, g == self.tsGeneration else { return }
+                let running = self.state.phase == .on && self.tsStatus?.state == "Running" &&
+                    self.routing?.tailscale == true && !self.store.extensionWipePending
+                self.tsDirectory.receive(devices, epoch: epoch, running: running)
+            }
+        }, dns: { [weak self] report in
+            DispatchQueue.main.async {
+                guard let self, g == self.tsGeneration, self.tsStatus?.state == "Running",
+                      let run = TsDns.Publication.Run.forWatch(g, openedWith: dnsRun, current: self.currentTailnetDNSRun)
+                else { return }
+                self.publishTailnetDNS(report, backendState: "Running", from: run)
             }
         }, lost: lost)
         tsWatch = EngineLink.subscribe(handler, lost: lost) { $0.subscribeTailscale(reply: $1) }
     }
 
+    private func currentTailnetDNSRun() -> TsDns.Publication.Run? {
+        guard tunnel.status == .connected, profileSwitchEngine != nil, routing?.tailscale == true,
+              !store.setupStandIn, !store.extensionWipePending, let runningHome = running?.home else { return nil }
+        // The engine's configuration, not the commit count: a rename or a favourite commits again without touching the
+        // engine, and must not orphan the open watch's witness (its DNS reports would then be dropped).
+        return .init(start: committed?.json.hashValue ?? 0, watch: tsGeneration, credentials: store.tailnetDNSIdentity,
+                     running: runningHome, saved: store.setup.home)
+    }
+
+    private func publishTailnetDNS(_ report: String?, backendState: String, from run: TsDns.Publication.Run) {
+        guard currentTailnetDNSRun() == run else { return }
+        store.update { setup in
+            // Store.update first reloads any held settings. Check the same engine and identity again at the write.
+            if let copy = tsDNSPublication.receive(backendState, from: run, current: {
+                currentTailnetDNSRun().map { ($0, setup.home) }
+            }, read: { report }) {
+                // A read with no routes isn't saved (older versions can then still read the file); the Local names page
+                // still says the tailnet has set none, for as long as this watch lasts.
+                tailnetDNSEmptyRead = copy.withRoutes == nil ? copy : nil
+                setup.home.tsDns = copy.withRoutes
+            }
+        }
+    }
+
     /// Tailscale's last status as received: its state, the exit node in use (stable id, nil for none) and when it came.
     /// Nil while there is none to go by (the watch closed or lost).
     private(set) var tsStatus: (state: String, exitNode: String?, at: ContinuousClock.Instant)?
+    /// The last tailnet DNS read of this watch when it had no routes (such a read isn't saved), for the Local names page.
+    private(set) var tailnetDNSEmptyRead: TsDns?
     private var tsRepairedAt: ContinuousClock.Instant?
     private var tsRepair: Task<Void, Never>?
+
+    private static let nodeRestoreFailed = "Tailscale couldn't restore the route. Try again."
+
+    func nodeRecoveryFailed() {
+        guard state.phase == .on, routing?.tailscale == true, !store.extensionWipePending else { return }
+        if state.error == nil { state.error = Self.nodeRestoreFailed }
+    }
+
+    func nodeRecoveryFinished() {
+        if state.error == Self.nodeRestoreFailed { state.error = nil }
+    }
+
+    /// Called under steady. Reapply the accepted configuration once, then use the usual blocking
+    /// recovery if the replacement engine still refuses both the exit and clearing it.
+    func recoverNodeTest(_ action: TsTestRecovery.Action, note: Store.NodeTestNote) async {
+        guard let old = committed, !old.held, !old.blocking, !store.extensionWipePending,
+              state.phase == .on, old.routing?.tailscale == true else { return }
+        let steps: [Lifecycle.Recovery] = action == .restart ? [.previous, .denyAll] : [.denyAll]
+        let g = generation
+        let result = await recover(old.input, old.accounts, steps: steps, interim: old.interim, keepOnFailure: true,
+                                   error: Fail(Self.nodeRestoreFailed), g)
+        guard result == .unreplaced, g == generation, store.nodeTestNote() == note else { return }
+        nodeRecoveryFailed()
+        // A failed reload may have closed the subscription. A later matching status can still settle the note.
+        watchTailscale()
+    }
 
     /// Whether Tailscale's last status shows exit node [id] ("" = none) in use; nil without a Running status received
     /// after [after] (one from before a change says nothing about it).
@@ -3004,8 +3364,8 @@ final class Connection {
     /// again when that has passed: an unchanged status isn't sent again). When the routed node isn't listed, only a node
     /// that is listed under another address is known to be wrong.
     private func offRoute(_ u: TailscaleUpdate) -> Bool {
-        guard let s = running else { return false }
-        switch Lifecycle.offRoute(tailscale: s.tailscale, exit: s.tsExit, used: u.exitNode, nodes: u.nodes.map { ($0.id, $0.ip) },
+        guard let routing else { return false }
+        switch Lifecycle.offRoute(tailscale: routing.tailscale, exit: routing.tsExit, used: u.exitNode, nodes: u.nodes.map { ($0.id, $0.ip) },
                                   repairedAt: tsRepairedAt, now: .now) {
         case .fine: return false
         case .repair:
@@ -3025,17 +3385,48 @@ final class Connection {
     }
 
     /// What the statuses say about the node's sealed identity (`TsEnrolment`), and the checks it asked for.
+    private typealias EnrolmentOwner = TsEnrolment.Owner
+    private typealias EnrolmentCheck = TsEnrolment.Check
+
     private var enrolment = TsEnrolment()
-    private var enrolmentChecks: [Task<Void, Never>] = []
+    private var enrolmentOwner: EnrolmentOwner?
+    private var enrolmentSuspended = false
+    private var enrolmentKeyCheck: Task<Void, Never>?
+    private var enrolmentLoginCheck: Task<Void, Never>?
+
+    private func clearEnrolmentChecks() {
+        enrolment.clear()
+        enrolmentOwner = nil
+        enrolmentKeyCheck?.cancel(); enrolmentKeyCheck = nil
+        enrolmentLoginCheck?.cancel(); enrolmentLoginCheck = nil
+    }
+
+    private func currentEnrolmentOwner() -> EnrolmentOwner? {
+        guard !enrolmentSuspended, state.phase == .on, routing?.tailscale == true,
+              !store.extensionWipePending, !store.setupStandIn else { return nil }
+        return EnrolmentOwner(watch: tsGeneration, operation: generation, identity: store.tailscaleTimerIdentity, session: state.since)
+    }
+
+    private func ownsEnrolmentCheck(_ check: EnrolmentCheck, episode: UUID?) -> Bool {
+        check.owns(current: currentEnrolmentOwner(), scheduled: enrolmentOwner, episode: episode,
+                   id: store.setup.home.tsEnrolled, cancelled: Task.isCancelled)
+    }
 
     /// Every status, whether or not it changes what shows: the auth key leaves the configuration once the node is
     /// enrolled, and setup.bin once that held up; enrolment is forgotten when the identity stops working.
     private func enrol(_ u: TailscaleUpdate) {
+        guard let owner = currentEnrolmentOwner() else { clearEnrolmentChecks(); return }
+        if enrolmentOwner != owner {
+            clearEnrolmentChecks()
+            enrolmentOwner = owner
+        }
         let h = store.setup.home
         let control = h.tsControlUrl.map { TsLogin.controlUrl($0) ?? "" }
-        let g = tsGeneration, op = generation
-        for action in enrolment.update(state: u.backendState, sealed: u.sealed, enrolled: h.tsEnrolled, hasKey: h.tsAuthKey != nil,
-                                       control: control, now: .now) {
+        let actions = enrolment.update(state: u.backendState, sealed: u.sealed, enrolled: h.tsEnrolled, hasKey: h.tsAuthKey != nil,
+                                       control: control, now: .now)
+        if enrolment.keyEpisode == nil { enrolmentKeyCheck?.cancel(); enrolmentKeyCheck = nil }
+        if enrolment.loginEpisode == nil { enrolmentLoginCheck?.cancel(); enrolmentLoginCheck = nil }
+        for action in actions {
             switch action {
             case .enrol(let id):
                 // A configuration without the key follows (a reload, sealed again), and the identity is read back with it.
@@ -3046,50 +3437,70 @@ final class Connection {
                     s.home.tsEnrolled = id
                     s.home.tsMethod = method
                 }
-            case .checkKey: enrolmentChecks.append(Task { await dropKeyLater(g, op) })
-            case .checkLogin: enrolmentChecks.append(Task { await loginLater(g, op) })
+            case .checkKey:
+                guard let episode = enrolment.keyEpisode else { continue }
+                let check = EnrolmentCheck(owner: owner, episode: episode, id: h.tsEnrolled)
+                enrolmentKeyCheck?.cancel()
+                enrolmentKeyCheck = Task { await dropKeyLater(check) }
+            case .checkLogin:
+                guard let episode = enrolment.loginEpisode else { continue }
+                let check = EnrolmentCheck(owner: owner, episode: episode, id: h.tsEnrolled)
+                enrolmentLoginCheck?.cancel()
+                enrolmentLoginCheck = Task { await loginLater(check) }
             }
         }
     }
 
-    /// The key goes once the enrolled identity, read back from the seal, has held for `TsEnrolment.keep`, and the copy
-    /// Connect on Demand starts was made without it (an unattended start never needs it then).
-    /// [g], [op]: the status watch and the operation it was seen under (a sign-out or server change bumps the latter at once).
-    private func dropKeyLater(_ g: Int, _ op: Int, tries: Int = 0) async {
+    /// The key goes once this same enrolled identity has held and the unattended copy no longer needs it.
+    private func dropKeyLater(_ check: EnrolmentCheck, tries: Int = 0) async {
         do { try await Task.sleep(for: TsEnrolment.keep) } catch { return }
-        let id = store.setup.home.tsEnrolled
         func still() -> Bool {
-            g == tsGeneration && op == generation && store.setup.home.tsEnrolled == id && enrolment.mayDropKey(id, now: .now)
-                && store.setup.home.tsAuthKey != nil
+            ownsEnrolmentCheck(check, episode: enrolment.keyEpisode) && enrolment.mayDropKey(check.id, now: .now) &&
+                store.setup.home.tsAuthKey != nil
         }
         guard still() else { return }
-        // The copy Connect on Demand starts must be one made for this enrolment (so without the key). Not known (no record,
-        // or it couldn't be read): asked again a few times; another identity on record: the key stays.
+        // Missing or unreadable seal: ask a few more times with the original identity. A different seal ends the check.
         let sealed = await Running.sealed()
         guard still() else { return }
         guard let sealed else {
-            if tries < 3 { enrolmentChecks.append(Task { await dropKeyLater(g, op, tries: tries + 1) }) }
+            if tries < 3 { enrolmentKeyCheck = Task { await dropKeyLater(check, tries: tries + 1) } }
             return
         }
-        guard sealed.home.tsEnrolled == id else { return }
-        Log.info("tailscale: enrolment held, the auth key is no longer kept")
-        store.update { $0.home.tsAuthKey = nil }
+        let control = store.setup.home.tsControlUrl
+        guard sealed.home.tsEnrolled == check.id, TsLogin.sameServer(sealed.home.tsControlUrl, control) else { return }
+        store.update {
+            // Store may reload held files before calling this closure.
+            guard still() else { return }
+            Log.info("tailscale: enrolment held, the auth key is no longer kept")
+            $0.home.tsAuthKey = nil
+        }
     }
 
-    /// A login wanted for `TsEnrolment.lost` while enrolled: the sealed identity doesn't work any more. Forgotten, so a key
-    /// still kept enrols the node again (looked at again in as long); without one, or if that didn't help either, the user
-    /// signs in (told once).
-    private func loginLater(_ g: Int, _ op: Int) async {
+    /// A continuous login request can trigger the existing retained-key retry or a notice, only for this exact episode.
+    private func loginLater(_ check: EnrolmentCheck) async {
         do { try await Task.sleep(for: TsEnrolment.lost) } catch { return }
-        guard g == tsGeneration, op == generation else { return }
+        func still() -> Bool { ownsEnrolmentCheck(check, episode: enrolment.loginEpisode) }
+        guard still() else { return }
         let (lost, tell) = enrolment.isLost(now: .now)
         guard lost else { return }
-        if store.setup.home.tsEnrolled != nil {
-            Log.info("tailscale: the enrolled identity wants a login, enrolment forgotten")
-            store.update { $0.home.tsEnrolled = nil }
+        if check.id != nil {
+            var cleared = false
+            store.update {
+                guard still() else { return }
+                Log.info("tailscale: the enrolled identity wants a login, enrolment forgotten")
+                $0.home.tsEnrolled = nil
+                cleared = true
+            }
+            // The one expected identity transition is our own marker clear. It grants no admission permission.
+            guard cleared, let next = check.afterForgetting(current: currentEnrolmentOwner(), scheduled: enrolmentOwner,
+                                                   episode: enrolment.loginEpisode, id: store.setup.home.tsEnrolled,
+                                                   cancelled: Task.isCancelled) else { return }
             if store.setup.home.tsAuthKey != nil {
+                enrolmentOwner = next
                 enrolment.retry(now: .now)
-                enrolmentChecks.append(Task { await loginLater(g, op) })
+                guard let episode = enrolment.loginEpisode else { return }
+                let retry = EnrolmentCheck(owner: next, episode: episode, id: nil)
+                enrolmentLoginCheck = Task { await loginLater(retry) }
                 return
             }
         }
@@ -3098,29 +3509,209 @@ final class Connection {
 
     /// Shown only while it is current: a status nothing updates any more is no status.
     private func forgetTailscaleState() {
+        clearEnrolmentChecks()
+        clearTailscaleDevices()
         tsStatus = nil
-        if state.phase != .on || running?.tailscale != true { tsLoginPending = false }
+        if state.phase != .on || routing?.tailscale != true { tsLoginPending = false }
         tsLost = 0
         guard state.tsState != nil || state.tsLoginUrl != nil || !state.tsExitNodes.isEmpty else { return }
         state.tsState = nil; state.tsLoginUrl = nil; state.tsExitNodes = []
     }
 
     private var tsLoginPending = false
+    @ObservationIgnored private var tsBrowserChallenge = UUID()
+
+    func browserOpenContext(for url: String) -> TsLogin.BrowserOpen? {
+        guard state.phase == .on, routing?.tailscale == true, !store.extensionWipePending, !store.setupStandIn,
+              let status = TailscaleStatus(tsStatus?.state), status != .connected, status != .awaitingApproval, status != .stopped,
+              state.tsLoginUrl.map({ Data($0.utf8) }) == Data(url.utf8) else { return nil }
+        return .init(challenge: tsBrowserChallenge, identity: store.tailscaleTimerIdentity, operation: generation, watch: tsGeneration)
+    }
+
+    func openedTailscaleBrowser(_ context: TsLogin.BrowserOpen, url: String) {
+        guard browserOpenContext(for: url) == context else { return }
+        endKeyWait()
+    }
+
+    private typealias KeyWait = TsLogin.KeyWait
+
+    private enum KeyWaitAttachment {
+        case admission(KeyWait.Submission)
+        case handoff(KeyWait.Handoff, UUID)
+    }
+
+    @ObservationIgnored private var keyWait = KeyWait()
+    @ObservationIgnored private var keyWaitReload: KeyWait.RoutingReload<Revision>?
+    @ObservationIgnored private var keyWaitTimer: Task<Void, Never>?
+    @ObservationIgnored private var keyWaitVerification: Task<Void, Never>?
+    @ObservationIgnored private var keyWaitEngine: (session: KeyWait.Session, instance: Int)?
+    @ObservationIgnored private var keyWaitSleeping: (KeyWaitAttachment, KeyWait.Session, Int, Date)?
+    private var visibleKeyWait: KeyWait.Offer?
+
+    var tsSlowKeyOffer: TsLogin.KeyWait.Offer? {
+        guard let visibleKeyWait, let session = currentKeyWaitSession(), keyWait.offer(in: session, at: .now) == visibleKeyWait else { return nil }
+        return visibleKeyWait
+    }
+
+    func keepWaitingForTailscaleKey(_ offer: TsLogin.KeyWait.Offer) {
+        guard tsSlowKeyOffer == offer, let session = currentKeyWaitSession() else { return }
+        keyWait.keepWaiting(offer, in: session, at: .now)
+        cancelKeyWaitTimer()
+    }
+
+    /// An explicit app action can ask to observe the key that the existing Connect will actually use.
+    func selectKeyWait() -> TsLogin.KeyWait.Submission? {
+        guard state.phase != .on else { return nil }
+        endKeyWait()
+        guard state.phase == .off || state.phase == .paused, store.widgetSetupReady, let owner = currentKeyWaitOwner() else { return nil }
+        return keyWait.select(owner: owner)
+    }
+
+    func endKeyWait() {
+        closeKeyWaitObservation()
+        keyWait.clear()
+    }
+
+    private func currentKeyWaitOwner() -> KeyWait.Owner? {
+        let home = store.setup.home
+        guard !store.setupStandIn, !store.extensionWipePending, home.tsEnrolled == nil,
+              let key = home.tsAuthKey, !key.isEmpty else { return nil }
+        return .init(identity: store.tailscaleTimerIdentity, controller: home.tsControlUrl.map { Data($0.utf8) },
+                     keyFingerprint: Running.fingerprint(key))
+    }
+
+    private func currentKeyWaitSession() -> KeyWait.Session? {
+        guard !enrolmentSuspended, state.phase == .on, tunnel.status == .connected, state.runState.standIn == .none,
+              let committed, !committed.held, !committed.blocking, !committed.interim, routing?.tailscale == true,
+              let revision = committedEngine, tunnel.applied == revision, let owner = currentKeyWaitOwner() else { return nil }
+        return .init(owner: owner, operation: generation, engine: revision, watch: tsGeneration)
+    }
+
+    private func cancelKeyWaitTimer() {
+        keyWaitTimer?.cancel(); keyWaitTimer = nil
+        if visibleKeyWait != nil { visibleKeyWait = nil }
+    }
+
+    private func closeKeyWaitObservation() {
+        cancelKeyWaitTimer()
+        keyWaitVerification?.cancel(); keyWaitVerification = nil
+        keyWaitEngine = nil; keyWaitSleeping = nil; keyWaitReload = nil
+        keyWait.closeObservation()
+    }
+
+    private func attachKeyWait(_ attachment: KeyWaitAttachment, verifiedInstance: Int? = nil) {
+        guard let session = currentKeyWaitSession() else { closeKeyWaitObservation(); return }
+        switch attachment {
+        case .admission(let submitted): keyWait.admit(submitted, in: session)
+        case .handoff(let ticket, let transaction): keyWait.resume(ticket, transaction: transaction, in: session)
+        }
+        guard keyWait.tracks(session) else { return }
+        keyWaitVerification?.cancel(); keyWaitVerification = nil
+        if let verifiedInstance {
+            keyWaitEngine = (session, verifiedInstance)
+        } else {
+            keyWaitVerification = Task {
+                guard let instance = await verifiedKeyWaitEngine(session), !Task.isCancelled,
+                      currentKeyWaitSession() == session, keyWait.tracks(session) else { return }
+                keyWaitEngine = (session, instance)
+            }
+        }
+    }
+
+    private func verifiedKeyWaitEngine(_ session: KeyWait.Session) async -> Int? {
+        guard let values: [String: String] = await EngineLink.call(timeout: 5, { $0.revisions(reply: $1) }) else { return nil }
+        let live = Lifecycle.revisions(values)
+        guard live.running == session.engine, !live.foreign, !live.fallbackRunning, !live.staleRunning else { return nil }
+        return values["engine"].flatMap(Int.init)
+    }
+
+    private func suspendKeyWait(in session: KeyWait.Session, transaction: UUID) -> KeyWaitAttachment? {
+        guard currentKeyWaitSession() == session, let ticket = keyWait.suspend(in: session, transaction: transaction) else { return nil }
+        cancelKeyWaitTimer()
+        keyWaitVerification?.cancel(); keyWaitVerification = nil
+        keyWaitEngine = nil
+        return .handoff(ticket, transaction)
+    }
+
+    private func suspendKeyWaitForSleep() {
+        guard let scope = currentKeyWaitSession(), let engine = keyWaitEngine, engine.session == scope,
+              let since = tunnel.connectedSince, let handoff = suspendKeyWait(in: scope, transaction: UUID()) else {
+            closeKeyWaitObservation()
+            return
+        }
+        keyWaitSleeping = (handoff, scope, engine.instance, since)
+    }
+
+    private func confirmKeyWaitAfterWake(_ waiting: (KeyWaitAttachment, KeyWait.Session, Int, Date)) {
+        let (attachment, old, instance, since) = waiting
+        guard let session = currentKeyWaitSession(), session.owner == old.owner, session.operation == old.operation,
+              session.engine == old.engine, tunnel.connectedSince == since else { closeKeyWaitObservation(); return }
+        keyWaitVerification = Task {
+            let verified = await verifiedKeyWaitEngine(session)
+            guard !Task.isCancelled, currentKeyWaitSession() == session else { return }
+            guard verified == instance, tunnel.connectedSince == since else { closeKeyWaitObservation(); return }
+            // Do not cancel this task while installing the verified value.
+            keyWaitVerification = nil
+            attachKeyWait(attachment, verifiedInstance: instance)
+            // Closing the old watch cleared tsStatus. Any status present came from this new watch.
+            observeKeyWait(TailscaleStatus(tsStatus?.state))
+        }
+    }
+
+    private func observeKeyWait(_ status: TailscaleStatus?) {
+        guard let session = currentKeyWaitSession() else { closeKeyWaitObservation(); return }
+        guard status == .signInNeeded else {
+            _ = keyWait.observe(status, in: session, at: .now)
+            cancelKeyWaitTimer()
+            return
+        }
+        guard let deadline = keyWait.observe(status, in: session, at: .now) else { return }
+        cancelKeyWaitTimer()
+        keyWaitTimer = Task {
+            do { try await Task.sleep(until: deadline, clock: .continuous) } catch { return }
+            guard !Task.isCancelled, currentKeyWaitSession() == session, tsStatus?.state == "NeedsLogin" else { return }
+            visibleKeyWait = keyWait.offer(in: session, at: .now)
+        }
+    }
+
+    private func discardKeyWaitReload(flight: UUID? = nil) {
+        guard let reload = keyWaitReload, flight == nil || reload.flight == flight else { return }
+        keyWaitReload = nil
+        keyWait.cancelHandoff(transaction: reload.event)
+    }
 
     private func tailscale(_ u: TailscaleUpdate) {
+        if u.backendState != "Running" { tsDirectory.receive(nil, epoch: tsDirectory.epoch, running: false) }
         // Enrolment reads the browser challenge from this login episode before Running clears it.
         enrol(u)
+        if let waiting = keyWaitReload,
+           u.backendState != "NeedsLogin" || currentKeyWaitSession() != waiting.session ||
+            u.authURL.map({ Data($0.utf8) }) != state.tsLoginUrl.map({ Data($0.utf8) }) {
+            discardKeyWaitReload()
+        }
         let pending = TsLogin.pending(authURL: u.authURL, backend: u.backendState, was: tsLoginPending)
         if pending != tsLoginPending {
+            // Capture before launching reconciliation: the event belongs to the confirmed session, not to whichever
+            // task will win the race to install the new routing.
+            if pending, u.backendState == "NeedsLogin", let session = currentKeyWaitSession(), keyWait.tracks(session),
+               let issuance = keyWait.issuance, let previous = committed?.revision, !previous.tsLoginPending {
+                var target = previous
+                target.tsLoginPending = true
+                keyWaitReload = .init(session: session, issuance: issuance, previous: previous, target: target)
+            }
             tsLoginPending = pending
             if state.phase == .on { Task { await reconcile() } }
         }
         tsLost = 0
         tsStatus = (u.backendState, u.exitNode, .now)
+        observeKeyWait(TailscaleStatus(u.backendState))
         // Status arrives often with only peer counters changed: write the state, and so redraw, only when it differs.
         var t = state
         t.tsLoginUrl = u.backendState == "Running" ? nil : u.authURL
         t.tsState = u.backendState
+        if t.tsState != state.tsState || t.tsLoginUrl.map({ Data($0.utf8) }) != state.tsLoginUrl.map({ Data($0.utf8) }) {
+            tsBrowserChallenge = UUID()
+        }
         t.tsExitNodes = u.nodes
         if t != state { state = t }
         if u.backendState == "Running", !SpeedTest.shared.testingNode, store.tsTestNode || offRoute(u) { Task { await SpeedTest.shared.restoreNode() } }
@@ -3157,7 +3748,13 @@ final class Connection {
                   store.accounts[route.loc.provider] == account else { continue }
             refusedAccounts[route.loc.provider] = (account, reason)
         }
-        if !allowBlocked && LinkPicker.nothingRuns(r.blocked, active: s.activeRoutes.count) {
+        // A running VPN must install the block, not keep dialing a removed entry just because no exits remain.
+        if routeRetry.forgetRemovedNativeEntries(in: store.setup, removedPins: removedPins) {
+            state.retryAt = routeRetry.dates
+            armRouteRetry()
+        }
+        let holdRemovedEntries = state.phase == .on && removedPins.hasAppliedRemovedNativeEntry(in: committed?.input)
+        if !allowBlocked && !holdRemovedEntries && LinkPicker.nothingRuns(r.blocked, active: s.activeRoutes.count) {
             throw BlockedPick(blocked: r.blocked)
         }
         store.rememberLinks(r.remember, from: accounts)
@@ -3181,14 +3778,8 @@ final class Connection {
 
     private func makePausedInput() -> Compiler.Input {
         let s = store.setup
-        var prefs = s.prefs
-        // The pause drops the home tunnels, so the engine can't tell a remote home's subnets from this network: blocked apps
-        // get no LAN allowance meanwhile (the profile is the same at both levels, so this needs no restart).
-        if s.home.wg != nil || (s.home.tailscale && !s.home.subnets.isEmpty), prefs.killLevel == .internet { prefs.killSwitchHome = true }
-        // What is blocked stays blocked through a pause: apps, and websites (refused for every app that asks macOS).
-        let paused = Setup(routes: [], defaultRoute: DIRECT, apps: s.apps.filter { $0.value == BLOCK }, sites: s.sites.filter { $0.value == BLOCK },
-                           favorites: [], prefs: prefs)
-        var input = makeInput(paused, [:], probe: nil)
+        var input = makeInput(Compiler.pausedSetup(s), [:], probe: nil)
+        input.protectsTailnetDNS = true
         // Every app's patterns, though only blocks are routed: an app here inside a blocked bundle that is only remembered
         // is refused by that bundle's rule, so the pause keeps the guards of a block (see `Compiler.Input.remembered`).
         let keys = Array(s.apps.keys)
@@ -3533,18 +4124,45 @@ final class Connection {
                 // account's. A provider that can't be reached leaves the tunnel as it is, and taking over is retried.
                 removedPins.update(store.setup, accounts: store.accounts)
                 // Through `lookUp`: a newer operation (a Disconnect) cancels slow providers instead of waiting behind them.
-                let r = try await lookUp(nil) {
+                var r = try await lookUp(nil) {
                     try await LinkPicker.pick(s, keep: record?.links ?? [:], applied: record?.setup, appliedAccounts: made, accounts: accounts,
                                               last: [:], gone: self.removedPins, providers: Providers.get)
+                }
+                // A server kept from what runs is checked again now: a lookup during the pick can have withdrawn it (a
+                // refreshed key list). Held, never installed, so a takeover can't keep or seal it.
+                var withdrawn = Set<String>()
+                for (id, l) in r.links where record?.links[id] == l {
+                    guard let route = s.route(id), !route.imported,
+                          !LinkPicker.vouchedAtTakeover(l, route, accounts, Providers.get) else { continue }
+                    withdrawn.insert(id)
+                }
+                // Routes that go Via a withdrawn one are held with it: they can't run without their entry.
+                withdrawn.formUnion(s.activeRoutes.filter { r.links[$0.id] != nil && $0.via.map(withdrawn.contains) == true }.map(\.id))
+                for id in withdrawn {
+                    r.links[id] = nil
+                    r.blocked[id] = .unreachable("The server this route used is no longer offered. unbraid will pick another.")
                 }
                 try Task.checkCancellation()
                 guard g == generation else { return }
                 guard s == store.setup, accounts == store.accounts else { continue }
                 removedPins.remember(r.blocked, setup: s, accounts: accounts)
-                // Adoption keeps its existing retry behavior when a route cannot be established.
-                if !Lifecycle.acceptsTakeover(r.blocked, activeRoutes: s.activeRoutes.count) {
-                    let reason = r.blocked.values.first(where: { if case .signedOut = $0 { return false }; return true }) ?? r.blocked.values.first
-                    throw Fail(reason?.text ?? "Could not connect")
+                // Do not leave an already-running tunnel dialing a confirmed removed entry. Other failures keep
+                // the usual adoption retry behavior, or get their ordinary route retries after this block is installed.
+                if !Lifecycle.acceptsTakeover(r.blocked, activeRoutes: s.activeRoutes.count, unvouched: unvouched(record) != nil) {
+                    let previous = record.map { makeInput($0.setup, $0.links, probe: nil) }
+                    var replacingRemovedHop = false
+                    if removedPins.hasAppliedRemovedNativeEntry(in: previous) {
+                        let running = await tunnel.revisions()
+                        let blocker = await Running.blocker()
+                        try Task.checkCancellation()
+                        guard g == generation else { return }
+                        guard s == store.setup, accounts == store.accounts else { continue }
+                        replacingRemovedHop = ownsRecordedHop(running, blocker: blocker, record: record)
+                    }
+                    if !replacingRemovedHop {
+                        let reason = r.blocked.values.first(where: { if case .signedOut = $0 { return false }; return true }) ?? r.blocked.values.first
+                        throw Fail(reason?.text ?? "Could not connect")
+                    }
                 }
                 store.rememberLinks(r.remember, from: accounts)
                 try Task.checkCancellation()
@@ -3569,7 +4187,7 @@ final class Connection {
                 stopAdopting()
                 retry.clear()
                 cancelResume()
-                state = VpnState(phase: .on, since: tunnel.connectedSince ?? .now, servers: r.links.mapValues(\.server), blocked: r.blocked.mapValues(\.text),
+                state = VpnState(phase: .on, since: tunnel.connectedSince ?? .now, servers: runningServers, blocked: r.blocked.mapValues(\.text),
                                  shadowsocks: RouteText.shadowsocks(committed?.input, blocked: [:]))
                 scheduleRoutes(r.blocked, revision: revision())
                 settle(g)
@@ -3612,26 +4230,45 @@ final class Connection {
                                                      blocker: blocker)
             // The setup restricts an app that what runs lets out (an edit or restore not applied before a relaunch), or a
             // deny-all runs whose rules are older than the setup's: recovered from as a failed change is, from the record.
+            var removalStillRunning = false
+            // A deny-all of this app's actually runs (not the old configuration a block couldn't replace).
+            var denyAllRuns = false
             if let record {
                 let now = makeInput(store.setup, [:], probe: nil), denying = Compiler.denyAllInput(now)
                 // Revisions stand in for the configurations: the deny-all running against the fresh one's (`reblock`).
                 let fresh = (try? Compiler.denyAll(denying)).map { (json: Staging.revision($0, search: search(denying)), search: "") }
                 let profiles = tunnel.profile.map { (running: Self.shape($0), wanted: Self.shape(profile(now))) }
                 let blocking = revisions?.staleRunning != true && blocker != nil && engine?.running == blocker
+                denyAllRuns = blocking
                 let stale = Lifecycle.reblock(blocking: true, held: false, running: (json: blocker ?? "", search: ""), fresh: fresh, profile: profiles)
-                if let steps = Lifecycle.takeoverRecovery(decision, restricts: LinkPicker.restricts(from: record.setup, to: store.setup),
-                                                          blocking: blocking, stale: stale, held: store.setupStandIn) {
+                let previous = makeInput(record.setup, record.links, probe: nil)
+                let restricts = LinkPicker.restricts(from: record.setup, to: store.setup)
+                let replacingRemovedHop = ownsRecordedHop(revisions, blocker: blocker, record: record)
+                    && removedPins.hasAppliedRemovedNativeEntry(in: previous)
+                let ordinary = Lifecycle.takeoverRecovery(decision, restricts: restricts, blocking: blocking,
+                                                           stale: stale, held: store.setupStandIn)
+                let removal: [Lifecycle.Recovery]?
+                if case .retry = decision, !store.setupStandIn {
+                    removal = Lifecycle.removedEntryRecovery(appliedHopRemoved: replacingRemovedHop, blocking: blocking,
+                                                             restricts: restricts, testChange: false)
+                } else {
+                    removal = nil
+                }
+                if let steps = removal ?? ordinary {
                     let made = record.accounts.map { made in store.accounts.filter { made[$0.key] == Running.fingerprint($0.value) } }
-                    let recovered = await recover(makeInput(record.setup, record.links, probe: nil), made, blocking: blocking, steps: steps,
-                                                  takeover: true, error: error, g)
+                    let recovered = await recover(previous, made, blocking: blocking, steps: steps, takeover: true,
+                                                  keepOnFailure: removal != nil, error: error, g)
                     guard g == generation else { return }
-                    stopAdopting()
-                    guard recovered != .off else { return }
-                    startWatching()
-                    // Charged to the setup this attempt was for; a newer one is tried as its own change.
-                    failed(wanted, error, disrupted: true, quiet: false)
-                    if revision() != wanted { wakeAfter(.zero) }
-                    return
+                    if recovered != .unreplaced {
+                        stopAdopting()
+                        guard recovered != .off else { return }
+                        startWatching()
+                        // Charged to the setup this attempt was for; a newer one is tried as its own change.
+                        failed(wanted, error, disrupted: true, quiet: false)
+                        if revision() != wanted { wakeAfter(.zero) }
+                        return
+                    }
+                    removalStillRunning = true
                 }
             }
             guard g == generation else { return }
@@ -3653,9 +4290,11 @@ final class Connection {
             case .retry(let disrupted):
                 let first = adoptRetry.key == nil
                 adoptWake?.cancel(); adoptWake = nil
-                // An attempt that may have stopped and restarted the tunnel counts towards giving up: after a few, the
-                // tunnel is left as it runs (a sign-out still ends it) rather than interrupted every few minutes for good.
-                guard let wait = adoptRetry.failed(0, disrupted: disrupted, now: .now) else {
+                // Disruptions spend the retry budget. A running deny-all keeps retrying while protection is needed.
+                let givesUp = denyAllRuns && givesUpBlocking
+                guard let wait = adoptRetry.failed(0, disrupted: disrupted, blocking: removalStillRunning || denyAllRuns,
+                                                   givesUp: givesUp, now: .now) else {
+                    if givesUp { stopAdopting(); return giveUpBlocking(failure) }
                     state = VpnState(phase: .connecting, error: "\(failure) Not tried again: Disconnect, then connect again.")
                     // Kept only for want of the extension's answer: asked again until it comes (`revokeAdopted`).
                     if revocation(record) != nil { wakeAdoption(after: Self.probe, g) }
@@ -3682,6 +4321,12 @@ final class Connection {
         }
     }
 
+    private func ownsRecordedHop(_ revisions: TunnelControl.Revisions?, blocker: String?, record: Running.State?) -> Bool {
+        guard let revisions, let running = revisions.running, running != blocker, !revisions.foreign,
+              !revisions.fallbackRunning, !revisions.staleRunning else { return false }
+        return provenance(record) == .same && unvouched(record) == nil
+    }
+
     /// Which accounts a running tunnel uses, as far as its record says (see `Lifecycle.provenance`).
     private func provenance(_ record: Running.State?) -> Lifecycle.Provenance {
         Lifecycle.provenance(record.map { ($0.setup, Set($0.links.keys), $0.accounts) }, accounts: store.accounts, fingerprint: Running.fingerprint)
@@ -3692,9 +4337,7 @@ final class Connection {
         guard let record else { return nil }
         return record.setup.activeRoutes.first { route in
             guard !route.imported, let l = record.links[route.id] else { return false }
-            guard let p = Providers.get(route.loc.provider), LinkPicker.dialable(l), p.vouches(l) else { return true }
-            guard let account = store.accounts[p.id] else { return false }
-            return !p.trusts(l, account)
+            return !LinkPicker.vouchedAtTakeover(l, route, store.accounts, Providers.get)
         }?.name
     }
 
@@ -3733,7 +4376,10 @@ final class Connection {
         }
         guard adopting, g == generation else { return false }
         guard !store.setupStandIn else { return later() }
-        guard revocation(record) != nil else { return false }
+        guard let why = revocation(record) else { return false }
+        // A server no longer vouched for, with a retry due: the takeover's pick goes first and may keep the healthy
+        // routes (`Lifecycle.acceptsTakeover(unvouched:)`); a failed attempt still revokes.
+        if why == .unvouched, adoptRetry.allows(0, now: .now) { return false }
         // Only once the extension says the engine is this user's: its ownership check gives up after seconds, and another
         // user's tunnel is never stopped from here. Until it answers, the takeover keeps waiting and this is asked again,
         // in a minute at the latest (nothing else may ask: a sign-out, say, while the takeover was given up).
@@ -3789,11 +4435,29 @@ struct TailscaleUpdate: Sendable {
 /// Receives the engine's Tailscale status from the extension, on XPC's queue, and hands a plain value over.
 nonisolated final class TailscaleHandler: NSObject, EngineEventsProtocol, @unchecked Sendable {
     private let onUpdate: @Sendable (TailscaleUpdate) -> Void
+    private let onDevices: @Sendable (EngineWire.Devices?) -> Void
+    private let onDNS: @Sendable (String) -> Void
     private let onLost: @Sendable () -> Void
-    init(_ onUpdate: @escaping @Sendable (TailscaleUpdate) -> Void, lost: @escaping @Sendable () -> Void) { self.onUpdate = onUpdate; onLost = lost }
+
+    init(_ onUpdate: @escaping @Sendable (TailscaleUpdate) -> Void,
+         devices: @escaping @Sendable (EngineWire.Devices?) -> Void, dns: @escaping @Sendable (String) -> Void,
+         lost: @escaping @Sendable () -> Void) {
+        self.onUpdate = onUpdate
+        self.onDevices = devices
+        self.onDNS = dns
+        self.onLost = lost
+    }
 
     func tailscale(_ data: Data) {
-        guard let u = try? JSONDecoder().decode(EngineWire.Tailscale.self, from: data) else { return }
+        if data.first == EngineWire.DeviceEvent.tag {
+            onDevices(EngineWire.DeviceEvent.decode(data)?.devices)
+            return
+        }
+        let decoder = JSONDecoder()
+        guard let u = try? decoder.decode(EngineWire.Tailscale.self, from: data) else {
+            if let report = (try? decoder.decode(EngineWire.TailscaleDNS.self, from: data))?.dnsConfig { onDNS(report) }
+            return
+        }
         onUpdate(TailscaleUpdate(authURL: u.authURL, backendState: u.backendState, suffix: u.suffix,
                                  nodes: u.nodes.map { TsNode(name: $0.name, ip: $0.ip, online: $0.online, id: $0.id) }, exitNode: u.exitNode, sealed: u.sealed))
     }

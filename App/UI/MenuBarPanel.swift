@@ -97,7 +97,7 @@ struct MenuBarPanel: View {
                     AppDelegate.openMain()
                 } label: {
                     HStack(spacing: 8) {
-                        Slash(color: s.color(id)).frame(width: Measure.slashColumn)
+                        Slash(color: s.color(id), via: s.route(id)?.viaMark == true).frame(width: Measure.slashColumn)
                         let name = s.label(id)
                         let route = s.route(id)
                         Text(RouteText.line(name, route: route, routes: s.routes, compact: true)).lineLimit(1)
@@ -201,7 +201,7 @@ private struct FrontRoute: View {
         Button { if !on { model.move([app.id], to: id, undo: nil) } } label: {
             HStack(spacing: 5) {
                 if on { Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)) }
-                else { Slash(color: s.color(id ?? s.defaultRoute), height: 12) }
+                else { Slash(color: s.color(id ?? s.defaultRoute), via: s.route(id ?? s.defaultRoute)?.viaMark == true) }
                 Text(id.map(s.label) ?? "Default").lineLimit(1)
             }
             .font(.system(size: 12, weight: on ? .semibold : .regular)).padding(.horizontal, 2)

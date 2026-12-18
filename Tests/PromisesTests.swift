@@ -51,8 +51,10 @@ final class PromisesTests: XCTestCase {
             s.sites = Dictionary((0..<next(5)).map { _ in (siteNames[next(siteNames.count)], choices[next(choices.count)]) }) { a, _ in a }
             if next(4) == 0 { s.testing = [["us", "it", "iv"][next(3)]] }
             s.prefs.lan = coin()
+            s.prefs.directPing = n.isMultiple(of: 2)
             s.prefs.killLevel = KillLevel.allCases[next(3)]
             s.home.tailscale = coin()
+            if n.isMultiple(of: 5) { s.localTailscaleName = "synthetic-node" }
             if next(3) == 0 { s.home.tsControlUrl = "https://hs.example" }
             s.home.tsMethod = [.key, .browser, nil][n % 3]
             s.home.subnets = coin() ? ["192.168.178.0/24"] : []
@@ -151,22 +153,27 @@ final class PromisesTests: XCTestCase {
             "testing": "gen (walked through P1 only as a route kept running)",
             "favorites": "window only", "servers": "own servers: batch 4", "profiles": "a profile becomes the setup it names",
             "profile": "a profile becomes the setup it names", "pendingSwitch": "switch by network: batch 3",
-            "profileSalt": "profile ids only", "blockedForLostRoute": "a count the window shows",
+            "profileSalt": "profile ids only", "localTailscaleName": "gen (trusted local hostname)",
+            "blockedForLostRoute": "a count the window shows",
         ],
         "Prefs": [
             // Generated, but only public traffic is walked: the LAN and home paths they decide are batch 2.
-            "lan": "gen (LAN walk: batch 2)", "killSwitch": "gen (killLevel; LAN walk: batch 2)", "killSwitchHome": "gen (killLevel; LAN walk: batch 2)",
+            "directPing": "gen", "lan": "gen (LAN walk: batch 2)", "killSwitch": "gen (killLevel; LAN walk: batch 2)", "killSwitchHome": "gen (killLevel; LAN walk: batch 2)",
             "threatProtection": "lookups: batch 2", "customDns": "lookups: batch 2", "filter": "lookups: batch 2",
             "stats": "not read by the compiler", "testAllRoutes": "not read by the compiler", "alwaysOn": "not read by the compiler",
+            "dnsRules": "gen: testProductionRefusesUnplacedLocalNamesInEveryMode; placed groups: ConfigVetTests.testProductionManualRulesUseThePreviewAndRequireWholeGroups",
+            "tailnetDns": "stored default-on switch; compiler gate: CompilerTests.testTailnetDNSDisabledKeepsProtectionBytes",
         ],
         "Home": [
             "tailscale": "gen", "tsControlUrl": "gen (sign-in hosts walk: batch 2)", "tsSuffix": "gen", "tsSuffixConfirmed": "gen",
             "subnets": "gen (home walk: batch 2)",
             "tsAuthKey": "sign-in only", "tsEnrolled": "sign-in only", "tsMethod": "gen (display only)",
             "wg": "home WireGuard tunnel: batch 2",
+            "tsDns": "device-local format 11: StoreTests.testTailnetDNSReportSavesLocallyIncludingEmptyReport",
         ],
         "Route": [
             "id": "gen", "loc": "gen", "tsExit": "gen", "tsName": "gen", "hue": "window only",
+            "customName": "display only: RouteRenameTests.testRenameDoesNotChangeCompiledConfig",
             "wg": "imported: batch 4", "ovpn": "imported: batch 4", "ss": "imported: batch 4", "keyless": "imported: batch 4",
             "via": "gen", "viaNative": "gen", "socks5": "gen", "own": "own servers: batch 4", "filter": "lookups: batch 2", "checkInternet": "health checks: batch 5",
         ],
@@ -175,6 +182,18 @@ final class PromisesTests: XCTestCase {
             "tsSuffix": "gen", "probe": "gen (its own path: batch 2)", "ownerless": "gen", "tsLoginPending": "gen (sign-in hosts walk: batch 2)",
             "portStep": "ports step: batch 4", "siteDomain": "gen (and the named case below)", "socks5": "gen",
             "fallback": "stale copy only: FallbackRules below",
+            "protonSourceSelectionEnabled": "Proton enforcement switch, on in this build (ProtonSetup.production); the off path pinned by CatalogTrustTests, CompilerTests Proton tests",
+            "explicitBlocks": "gen by denyAllInput from the original app rules",
+            "holdDirectPing": "temporary recovery input: testLockedRecoveryNeverNeedsPingConsent",
+            "pendingTailscaleKey": "process-local admission proof, does not change compiled output: testUnattendedProxyGatingCanExposeAPendingTailscaleKey",
+            "tailnetDNSEnabled": "production gate: ConfigVetTests.testProductionVetAcceptsOnlyCompleteTailnetDNSGroups",
+            "protectsTailnetDNS": "only pause and recovery may refuse the held copy's names without Home access: CompilerTests.testProductionTailnetDNSProtectionAndRecovery",
+            "protectedDNSRules": "loaded from the current save: StagingTests.testPausedSealUsesCurrentDNSRulesForKeyAndCompilerInput; enforced: testProductionRefusesUnplacedLocalNamesInEveryMode",
+        ],
+        "EngineWire.Tailscale": [
+            "authURL": "sign-in only", "backendState": "engine status", "suffix": "reported by the engine",
+            "nodes": "exit node picker", "exitNode": "engine status", "sealed": "enrolment proof",
+            "dnsConfig": "optional status compatibility field: StagingTests.testTailscaleStatusFromAnOlderExtensionStillDecodes",
         ],
         "FallbackRules": [
             "vpn": "held VPN apps keep LAN access: FallbackConfigTests",
@@ -190,6 +209,7 @@ final class PromisesTests: XCTestCase {
             "provider": "gen (Nord, IVPN)", "countryId": "gen", "countryCode": "gen", "country": "gen",
             "cityId": "server choice: batch 4", "city": "server choice: batch 4", "region": "server choice: batch 4",
             "group": "server choice: batch 4", "proto": "protocols: batch 4", "pinned": "pins: batch 4",
+            "protonChoice": "Proton source identity, live with ProtonSetup.production: KeyProvidersTests, CatalogTrustTests, ProtonRelaunchTakeoverTests",
         ],
     ]
 
@@ -202,6 +222,7 @@ final class PromisesTests: XCTestCase {
         let input = Compiler.Input(setup: Setup(), links: [:], apps: [:], selfPattern: "", tsSuffix: nil)
         let actual = ["Setup": Self.stored(Setup()), "Prefs": Self.stored(Prefs()), "Home": Self.stored(Home()),
                       "Route": Self.stored(Route(id: "x")), "Input": Self.stored(input), "Location": Self.stored(Location()),
+                      "EngineWire.Tailscale": Self.stored(EngineWire.Tailscale(authURL: nil, backendState: "", suffix: "", nodes: [])),
                       "FallbackRules": Self.stored(Compiler.FallbackRules(home: [])),
                       "Socks5Profile": Self.stored(Socks5Profile(name: "", host: "", port: 0, item: ""))]
         for (type, names) in actual {
@@ -355,6 +376,18 @@ final class PromisesTests: XCTestCase {
             case .refusedWhileBlocking: blocking
             case .refusedWhileSplit: blocking || s.defaultRoute == DIRECT && appsOnExits || offDefault
             }
+            let ping = w.walk.connect(nil, name: nil, ip: EngineWalk.publicAddress, network: "icmp")
+            let explicitBlock = s.apps.contains { $0.value == BLOCK && !i.remembered.contains($0.key) }
+            if explicitBlock || blocking || i.blocked.contains(s.defaultRoute) || s.defaultRoute == DIRECT && appsOnExits && !s.prefs.directPing {
+                XCTAssertEqual(ping, "reject", "Ping must stay blocked for case \(c.label)")
+                count("ping:blocked")
+            } else if s.defaultRoute == DIRECT && appsOnExits {
+                XCTAssertTrue(exits(ping, "direct"), "Direct ping: \(ping), case \(c.label)")
+                count("ping:allowed")
+            }
+            if explicitBlock || blocking || appsOnExits || s.defaultRoute != DIRECT {
+                XCTAssertEqual(w.deny.connect(nil, name: nil, ip: EngineWalk.publicAddress, network: "icmp"), "reject", "Fallback ping \(c.label)")
+            }
             let nobody = Walked.reach(w.walk, nil, name: nil)
             if refuse || i.blocked.contains(s.defaultRoute) {
                 XCTAssertEqual(nobody, "reject", "P3 \(c.label)")
@@ -411,7 +444,7 @@ final class PromisesTests: XCTestCase {
 
         // A generator that tests nothing fails: each kind of case must come up in at least 5 setups, and no compile of a
         // generated setup may be refused (each is valid by construction).
-        for k in ["default:direct", "default:vpn", "default:tx", "default:blocked", "tunnel:shared", "sites:applied", "app:block",
+        for k in ["ping:blocked", "ping:allowed", "default:direct", "default:vpn", "default:tx", "default:blocked", "tunnel:shared", "sites:applied", "app:block",
                   "app:direct", "app:vpn", "app:tx", "app:route-without-tunnel", "site:followed", "ownerless:refused:refusedWhileBlocking",
                   "ownerless:refused:refusedWhileSplit", "ownerless:split-only", "ownerless:vpn-default-split", "ownerless:default", "disguise:on", "domain:given",
                   "app:proxy", "app:proxy-refused"] {
@@ -419,6 +452,149 @@ final class PromisesTests: XCTestCase {
         }
         XCTAssertEqual(refusals, [], "compiles refused")
         XCTAssertGreaterThanOrEqual(seen["checked", default: 0], 290)
+    }
+
+    func testProductionRefusesUnplacedLocalNamesInEveryMode() throws {
+        for (index, test) in Self.cases(300).enumerated() {
+            var input = test.input
+            let suffix = "promise-\(index).lan"
+            let name = "printer.\(suffix)"
+            let outside = "printer.not-\(suffix)"
+            let plain = try EngineWalk(Compiler.compile(input))
+            input.setup.prefs.dnsRules = [.init(names: suffix, server: "192.168.178.53", via: .wireGuard)]
+            XCTAssertNil(input.setup.home.wg, test.label)
+            let pause = Compiler.pausedInput(input)
+            XCTAssertTrue(pause.needsPauseTunnel, test.label)
+            let stale = try Compiler.staleFallback(input.setup, selfPattern: input.selfPattern, apps: input.apps)
+            XCTAssertTrue(ConfigVet.isFallback(try ConfigVet.check(stale), blocks: true), test.label)
+            XCTAssertFalse(ConfigVet.isFallback(try ConfigVet.check(stale)), test.label)
+            for config in [try Compiler.compile(input), try Compiler.compile(pause), try Compiler.denyAll(input), stale] {
+                let walk = try EngineWalk(ConfigVet.check(config, tailnetDNSEnabled: false, hasTailnetDNSCopy: false))
+                XCTAssertFalse(walk.servers.contains { $0.hasPrefix("dns-rule-") }, test.label)
+                XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", test.label)
+                XCTAssertEqual(walk.dial(Self.program("com.a"), name: name, answer: ["192.168.178.70"]), "reject", test.label)
+            }
+            let active = try EngineWalk(Compiler.compile(input))
+            XCTAssertEqual(active.lookup(outside, "TXT"), plain.lookup(outside, "TXT"), test.label)
+            let emergency = try Compiler.fallback(prefs: input.setup.prefs, selfPattern: input.selfPattern)
+            let checked = try ConfigVet.check(emergency)
+            XCTAssertTrue(ConfigVet.isFallback(checked), test.label)
+            let fallback = try EngineWalk(checked)
+            var noRules = input.setup.prefs
+            noRules.dnsRules = []
+            let legacy = try EngineWalk(Compiler.fallback(prefs: noRules, selfPattern: input.selfPattern))
+            for type in ["A", "AAAA", "TXT", "HTTPS"] {
+                XCTAssertEqual(fallback.lookup(name, type), "rcode:REFUSED", test.label)
+                XCTAssertEqual(fallback.lookup(outside, type), legacy.lookup(outside, type), test.label)
+            }
+            XCTAssertEqual(fallback.dial(Self.program("com.a"), name: name, answer: ["192.0.2.70"]), "reject", test.label)
+            XCTAssertEqual(fallback.dial(Self.program("com.a"), name: outside, answer: ["192.0.2.70"]),
+                           "exit:direct 192.0.2.70", test.label)
+        }
+    }
+
+    private enum LocalNamePreview: String, CaseIterable, Hashable {
+        case unplaced, paused, denyAll, staleFallback
+
+        func sections(_ input: Compiler.Input, _ rules: [DnsRule]) throws -> Compiler.ManualConnectPreview {
+            switch self {
+            case .unplaced: return try Compiler.manualConnectPreview(input, rules: rules)
+            case .paused: return try Compiler.manualProtectionPreview(input, rules: rules, mode: .paused)
+            case .denyAll: return try Compiler.manualProtectionPreview(input, rules: rules, mode: .denyAll)
+            case .staleFallback: return try Compiler.manualProtectionPreview(input, rules: rules, mode: .staleFallback)
+            }
+        }
+    }
+
+    func testProtectedLocalNamePreviewOnEveryGeneratedSetup() throws {
+        let resolver = "/usr/sbin/mDNSResponder"
+        let client = Self.program("com.a")
+        let localAddress = "192.168.178.70"
+        var walked: [LocalNamePreview: Int] = [:]
+        var newDNSRefusals: [LocalNamePreview: Int] = [:]
+        var newConnectionRefusals: [LocalNamePreview: Int] = [:]
+        var emergency = 0
+
+        // The independent walker only needs these sections. This fixture has no installable engine envelope.
+        func walk(_ preview: Compiler.ManualConnectPreview) throws -> EngineWalk {
+            try EngineWalk("{\"dns\":\(preview.dnsSection.string),\"route\":\(preview.routeSection.string)}")
+        }
+
+        for (index, c) in Self.cases(300).enumerated() {
+            let input = c.input
+            let suffix = "promise-\(index).lan"
+            let name = "printer.\(suffix)"
+            let outside = "printer.not-\(suffix)"
+            let rules = [DnsRule(names: suffix, server: "192.168.178.53", via: .wireGuard)]
+            // These inputs never furnish a WireGuard Home. The active preview has no route for this resolver.
+            XCTAssertNil(input.setup.home.wg, c.label)
+
+            for mode in LocalNamePreview.allCases {
+                let context = "\(mode.rawValue), \(c.label)"
+                let plain = try walk(mode.sections(input, []))
+                let preview = try walk(mode.sections(input, rules))
+                XCTAssertFalse(preview.servers.contains { $0.hasPrefix("dns-rule-") }, context)
+                // A broad existing block can independently refuse the packet, especially under deny-all.
+                // Require a distinct all-query DNS refusal and TUN rule for this exact suffix as well.
+                XCTAssertTrue(preview.dns.contains { r in
+                    guard r["domain_suffix"] as? [String] == [suffix], r["query_type"] == nil else { return false }
+                    return mode == .unplaced ? r["action"] as? String == "reject"
+                        : r["action"] as? String == "predefined" && r["rcode"] as? String == "REFUSED"
+                }, context)
+                XCTAssertTrue(preview.route.contains { r in
+                    r["domain_suffix"] as? [String] == [suffix] && r["inbound"] as? String == "tun"
+                        && r["action"] as? String == "reject" && r["no_drop"] as? Bool == true
+                }, context)
+
+                if plain.lookup(name, "A") != "rcode:REFUSED" { newDNSRefusals[mode, default: 0] += 1 }
+                if plain.dial(client, name: name, answer: [localAddress]) != "reject" {
+                    newConnectionRefusals[mode, default: 0] += 1
+                }
+                for type in ["A", "AAAA", "TXT"] {
+                    let result = preview.lookup(name, type, process: resolver) { _, _, _ in
+                        XCTFail("Protected lookup evaluated a resolver: \(context)")
+                        return nil
+                    }
+                    XCTAssertEqual(result, "rcode:REFUSED", "\(type), \(context)")
+                    XCTAssertEqual(preview.lookup(outside, type), plain.lookup(outside, type), "Unrelated \(type), \(context)")
+                }
+                for network in ["tcp", "udp"] {
+                    let result = preview.dial(client, name: name, answer: [localAddress], network: network) { _ in
+                        XCTFail("Protected connection reached route resolution: \(context)")
+                    }
+                    XCTAssertEqual(result, "reject", "\(network), \(context)")
+                    XCTAssertEqual(preview.connect(client, name: outside, ip: EngineWalk.fake, network: network),
+                                   plain.connect(client, name: outside, ip: EngineWalk.fake, network: network),
+                                   "Unrelated \(network), \(context)")
+                    for ip in [localAddress, Self.publicIP] {
+                        XCTAssertEqual(preview.connect(client, name: nil, ip: ip, network: network),
+                                       plain.connect(client, name: nil, ip: ip, network: network),
+                                       "Literal \(network), \(context)")
+                    }
+                }
+                walked[mode, default: 0] += 1
+            }
+
+            // The ordinary emergency copy has no way to carry a protected scope. Known-empty inputs still use
+            // the unchanged standalone fallback, including its existing admission check.
+            XCTAssertThrowsError(try Compiler.manualProtectionPreview(input, rules: rules, mode: .plainFallback), c.label)
+            let empty = try Compiler.manualProtectionPreview(input, rules: [], mode: .plainFallback)
+            let legacy = try Compiler.fallback(prefs: input.setup.prefs, selfPattern: input.selfPattern)
+            XCTAssertTrue(try ConfigVet.isFallback(ConfigVet.check(legacy)), c.label)
+            let old = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(legacy.utf8)) as? [String: Any])
+            let dns = try JSONSerialization.jsonObject(with: Data(empty.dnsSection.string.utf8)) as? NSDictionary
+            let route = try JSONSerialization.jsonObject(with: Data(empty.routeSection.string.utf8)) as? NSDictionary
+            XCTAssertEqual(dns, try XCTUnwrap(old["dns"] as? NSDictionary), "Emergency DNS, \(c.label)")
+            XCTAssertEqual(route, try XCTUnwrap(old["route"] as? NSDictionary), "Emergency route, \(c.label)")
+            emergency += 1
+        }
+
+        for mode in LocalNamePreview.allCases {
+            XCTAssertEqual(walked[mode], 300, mode.rawValue)
+            XCTAssertGreaterThan(newDNSRefusals[mode, default: 0], 0, mode.rawValue)
+            if mode != .denyAll { XCTAssertGreaterThan(newConnectionRefusals[mode, default: 0], 0, mode.rawValue) }
+        }
+        XCTAssertEqual(emergency, 300)
     }
 
     /// Every outbound, endpoint and resolver a rule, a final, a resolver or a tunnel's detour names is one the config defines.

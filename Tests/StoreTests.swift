@@ -1,4 +1,6 @@
 import CryptoKit
+import Darwin
+import Observation
 import Synchronization
 import XCTest
 
@@ -17,6 +19,1802 @@ private final class KeyBox: Sendable {
 /// The store on a temporary folder, sealed with a key the test holds (never the keychain), and its own defaults.
 @MainActor
 final class StoreTests: XCTestCase {
+    func testNewKeyMenuSelectionSurvivesStoreReload() async throws {
+        let saved = store()
+        let ivpn = NewKeyMenu.selection(for: "ivpn", in: saved)
+        let airvpn = NewKeyMenu.selection(for: "airvpn", in: saved)
+        XCTAssertEqual(ivpn.wrappedValue, .oneWeek)
+        XCTAssertEqual(airvpn.wrappedValue, .never)
+        XCTAssertTrue(saved.setup.opts.isEmpty)
+
+        saved.update { $0.opts["ivpn"] = ["port": "auto"] }
+        ivpn.wrappedValue = .never
+        airvpn.wrappedValue = .twoWeeks
+        await settle()
+
+        let reopened = store()
+        XCTAssertEqual(NewKeyMenu.selection(for: "ivpn", in: reopened).wrappedValue, .never)
+        XCTAssertEqual(NewKeyMenu.selection(for: "airvpn", in: reopened).wrappedValue, .twoWeeks)
+        XCTAssertEqual(reopened.setup.opts["ivpn"], ["port": "auto", "rotate": "off"])
+        XCTAssertEqual(reopened.setup.opts["airvpn"], ["rotate": "14"])
+    }
+
+    func testRenewalInvalidatesDelayedPublication() async throws {
+        let lock = try publicationLock()
+        let s = store(publicationLock: lock)
+        let (owner, ready) = try await readyAccount(s)
+        let (permit, descriptor) = try preparePublication(lock)
+
+        let installed = await s.installRenewal(owner, ready)
+        XCTAssertTrue(installed)
+        XCTAssertEqual(store().accounts["ivpn"], ready.replacement)
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    func testPendingKeyClearInvalidatesDelayedPublication() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let lock = try publicationLock()
+        let s = store(publicationLock: lock)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let (permit, descriptor) = try preparePublication(lock)
+
+        let result = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(result, .verified)
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    func testStartFreshInvalidatesDelayedPublication() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":99}"#.utf8)))
+        let lock = try publicationLock()
+        let s = store(publicationLock: lock)
+        XCTAssertTrue(s.newerSetup)
+        let (permit, descriptor) = try preparePublication(lock)
+
+        XCTAssertTrue(s.startFresh())
+        await settle()
+        XCTAssertFalse(store().newerSetup)
+        XCTAssertTrue(exists("setup.bin.newer"))
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    func testEraseInvalidatesDelayedPublication() async throws {
+        let lock = try publicationLock()
+        let s = store(publicationLock: lock)
+        s.account("ivpn", "fixture")
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
+        XCTAssertTrue(exists("setup.bin"))
+        XCTAssertTrue(exists("accounts.bin"))
+        let (permit, descriptor) = try preparePublication(lock)
+
+        let erased = await s.forgetAll()
+        XCTAssertTrue(erased)
+        XCTAssertFalse(exists("setup.bin"))
+        XCTAssertFalse(exists("accounts.bin"))
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    func testAccountSaveInvalidatesPublicationPreparedAtRename() async throws {
+        let lock = try publicationLock()
+        let prepared = Mutex<PublicationLock.Permit?>(nil)
+        let vault = Sealed(dir: dir, beforeRename: { name in
+            guard name == "accounts.bin", case .entered(let intent) = lock.invalidate(before: { $0 }) else { return }
+            let permit = PublicationLock.Permit(intent: intent, operationDigest: Data(repeating: 1, count: 32))
+            guard lock.prepare(permit) == .entered(true) else { return }
+            prepared.withLock { $0 = permit }
+        }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults, publicationLock: lock)
+        let descriptor = try XCTUnwrap(lock.openHandoff())
+
+        s.account("ivpn", "replacement")
+        await settle()
+        XCTAssertEqual(store().accounts["ivpn"], "replacement")
+        let permit = try XCTUnwrap(prepared.withLock { $0 })
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    func testBusyPublicationGatePreservesAccountFileForRetry() async throws {
+        let lock = try publicationLock()
+        let s = store(publicationLock: lock)
+        s.account("ivpn", "initial")
+        await settle()
+        let (permit, descriptor) = try preparePublication(lock)
+        XCTAssertEqual(flock(descriptor.fileDescriptor, LOCK_EX | LOCK_NB), 0)
+        defer { _ = flock(descriptor.fileDescriptor, LOCK_UN) }
+
+        let ok = await withCheckedContinuation { continuation in
+            s.account("ivpn", "replacement") { continuation.resume(returning: $0) }
+        }
+        XCTAssertFalse(ok)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertEqual(store().accounts["ivpn"], "initial")
+
+        XCTAssertEqual(flock(descriptor.fileDescriptor, LOCK_UN), 0)
+        s.retrySave()
+        await settle()
+        XCTAssertFalse(s.unsaved)
+        XCTAssertEqual(store().accounts["ivpn"], "replacement")
+        assertPublicationRejected(lock, permit, descriptor)
+    }
+
+    private func publicationLock() throws -> PublicationLock {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = dir.appending(path: PublicationLock.name)
+        XCTAssertTrue(FileManager.default.createFile(atPath: file.path, contents: nil, attributes: [.posixPermissions: 0o600]))
+        var info = stat()
+        guard lstat(file.path, &info) == 0 else { throw CocoaError(.fileReadNoSuchFile) }
+        return PublicationLock(directory: dir, identity: .init(device: info.st_dev, inode: info.st_ino))
+    }
+
+    private func preparePublication(_ lock: PublicationLock) throws -> (PublicationLock.Permit, FileHandle) {
+        guard case .entered(let intent) = lock.invalidate(before: { $0 }) else { throw CocoaError(.fileWriteUnknown) }
+        let permit = PublicationLock.Permit(intent: intent, operationDigest: Data(repeating: 1, count: 32))
+        XCTAssertEqual(lock.prepare(permit), .entered(true))
+        let descriptor = try XCTUnwrap(lock.openHandoff())
+        var reachedRename = false
+        XCTAssertEqual(lock.publish(permit, using: descriptor, checking: { true }, rename: {
+            reachedRename = true
+            return false
+        }), .entered(false))
+        XCTAssertTrue(reachedRename)
+        return (permit, descriptor)
+    }
+
+    private func assertPublicationRejected(_ lock: PublicationLock, _ permit: PublicationLock.Permit, _ descriptor: FileHandle) {
+        XCTAssertEqual(lock.publish(permit, using: descriptor, checking: { true }, rename: {
+            XCTFail("Stale permit reached the publication rename")
+            return true
+        }), .entered(false))
+    }
+
+    func testCommitReceiptRefusesDelayedSetupAndAccountWrites() async throws {
+        let s = store()
+        s.account("mullvad", "fixture")
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
+        let initial = await s.committedSetup()
+        let old = try XCTUnwrap(initial)
+
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        FileWork.shared.submit { _ = gate.wait(timeout: .now() + .seconds(10)) }
+        s.confirmSetup { _ in }
+        let pendingSetup = await s.committedSetup()
+        XCTAssertNil(pendingSetup)
+        s.account("mullvad", "fixture")
+        gate.signal()
+        await settle()
+
+        let accountGate = DispatchSemaphore(value: 0)
+        defer { accountGate.signal() }
+        FileWork.shared.submit { _ = accountGate.wait(timeout: .now() + .seconds(10)) }
+        s.account("mullvad", "fixture")
+        let pendingAccount = await s.committedSetup()
+        XCTAssertNil(pendingAccount)
+        accountGate.signal()
+        await settle()
+
+        let stale = await s.consumeCommitReceipt(old)
+        XCTAssertNil(stale)
+        let verified = await s.committedSetup()
+        XCTAssertNotNil(verified)
+    }
+
+    func testCommitReceiptRefusesPartialSaveUntilRetry() async throws {
+        let s = store()
+        s.account("mullvad", "fixture")
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
+        let initial = await s.committedSetup()
+        let old = try XCTUnwrap(initial)
+
+        s.update { $0.apps["sample.app"] = DIRECT }
+        await settle()
+        let savedKey = key.withLock { key in
+            let saved = key
+            key = nil
+            return saved
+        }
+        defer { key.withLock { $0 = savedKey } }
+        s.account("mullvad", "updated-fixture")
+        await settle()
+        key.withLock { $0 = savedKey }
+        XCTAssertTrue(s.unsaved)
+        XCTAssertEqual(store().setup.apps["sample.app"], DIRECT)
+        let partial = await s.committedSetup()
+        let stale = await s.consumeCommitReceipt(old)
+        XCTAssertNil(partial)
+        XCTAssertNil(stale)
+
+        s.retrySave()
+        await settle()
+        XCTAssertFalse(s.unsaved)
+        let repaired = await s.committedSetup()
+        let oldAfterRetry = await s.consumeCommitReceipt(old)
+        XCTAssertNotNil(repaired)
+        XCTAssertNil(oldAfterRetry)
+    }
+
+    func testCommitReceiptRejectsSameAccountAfterSignOutAndSignIn() async throws {
+        let s = store()
+        s.account("mullvad", "fixture")
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
+        let initial = await s.committedSetup()
+        let before = try XCTUnwrap(initial)
+        let original = await s.consumeCommitReceipt(before)
+        let originalIdentity = try XCTUnwrap(original)
+        s.confirmSetup { _ in }
+        await settle()
+        let predecessor = await s.committedSetup()
+        let old = try XCTUnwrap(predecessor)
+
+        s.beginAccountSignOut("mullvad")
+        let departing = await s.committedSetup()
+        XCTAssertNil(departing)
+        s.account("mullvad", nil)
+        await settle()
+        let removed = await s.committedSetup()
+        XCTAssertNil(removed)
+        s.account("mullvad", "fixture")
+        await settle()
+        let current = await s.committedSetup()
+        let fresh = try XCTUnwrap(current)
+        let stale = await s.consumeCommitReceipt(old)
+        let consumed = await s.consumeCommitReceipt(fresh)
+        let replay = await s.consumeCommitReceipt(fresh)
+        let freshIdentity = try XCTUnwrap(consumed)
+        XCTAssertEqual(freshIdentity.storeID, originalIdentity.storeID)
+        XCTAssertGreaterThan(freshIdentity.revision, originalIdentity.revision)
+        XCTAssertNotEqual(freshIdentity.accountIncarnation, originalIdentity.accountIncarnation)
+        XCTAssertNil(stale)
+        XCTAssertNil(replay)
+    }
+
+    func testCommitReceiptRequiresDurableBookkeepingAndFreshVerificationAfterReopen() async throws {
+        let canSync = Mutex(true)
+        let vault = Sealed(dir: dir, sync: { canSync.withLock { $0 } }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        s.account("mullvad", "fixture")
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
+        let initial = await s.committedSetup()
+        let old = try XCTUnwrap(initial)
+        let consumed = await s.consumeCommitReceipt(old)
+        let oldIdentity = try XCTUnwrap(consumed)
+
+        canSync.withLock { $0 = false }
+        let interrupted = await s.committedSetup()
+        XCTAssertNil(interrupted)
+        canSync.withLock { $0 = true }
+        let recovered = await s.committedSetup()
+        let fresh = try XCTUnwrap(recovered)
+        let repaired = await s.consumeCommitReceipt(fresh)
+        let freshIdentity = try XCTUnwrap(repaired)
+        XCTAssertNotEqual(freshIdentity.accountIncarnation, oldIdentity.accountIncarnation)
+        let reopened = store()
+        let verified = await reopened.committedSetup()
+        let current = try XCTUnwrap(verified)
+        let reopenedCommit = await reopened.consumeCommitReceipt(current)
+        let reopenedIdentity = try XCTUnwrap(reopenedCommit)
+        XCTAssertEqual(reopenedIdentity.storeID, freshIdentity.storeID)
+        XCTAssertGreaterThan(reopenedIdentity.revision, freshIdentity.revision)
+        XCTAssertNotEqual(reopenedIdentity.accountIncarnation, freshIdentity.accountIncarnation)
+        let stale = await reopened.consumeCommitReceipt(fresh)
+        XCTAssertNil(stale)
+    }
+
+    func testTailnetDNSWatchSurvivesEnrolledKeyRetirement() throws {
+        let s = store()
+        let id = "synthetic-enrollment"
+        let control = TsEnrolment.tailscaleControl
+        s.update {
+            $0.home.tailscale = true
+            $0.home.tsAuthKey = "fixture-enrollment-key"
+            $0.home.tsEnrolled = id
+        }
+        let running = s.setup.home
+        func current() -> TsDns.Publication.Run? {
+            .init(start: 3, watch: 4, credentials: s.tailnetDNSIdentity, running: running, saved: s.setup.home)
+        }
+        let opened = try XCTUnwrap(current())
+        var publication = TsDns.Publication()
+        func receive(_ address: String) throws -> TsDns? {
+            let report = """
+            {"available":true,"controlURL":"\(control)","routes":[{"domain":"corp.example","resolvers":[{"addr":"\(address)"}]}]}
+            """
+            let run = try XCTUnwrap(TsDns.Publication.Run.forWatch(opened.watch, openedWith: opened, current: current))
+            return publication.receive("Running", from: run, current: { current().map { ($0, s.setup.home) } }, read: { report })
+        }
+        let original = try XCTUnwrap(receive("192.0.2.53"))
+        s.update { $0.home.tsDns = original }
+
+        var enrolment = TsEnrolment()
+        let now = ContinuousClock.now
+        let sealed = EngineWire.Tailscale.SealedIdentity(id: id, control: control, restored: true)
+        XCTAssertEqual(enrolment.update(state: "Running", sealed: sealed, enrolled: id, hasKey: true, control: nil, now: now),
+                       [.checkKey])
+        XCTAssertFalse(enrolment.mayDropKey(id, now: now + .seconds(29)))
+        XCTAssertTrue(enrolment.mayDropKey(id, now: now + .seconds(30)))
+        let credential = s.tailscaleCredentialIdentity
+        let timer = s.tailscaleTimerIdentity
+        s.update { $0.home.tsAuthKey = nil }
+        XCTAssertGreaterThan(s.tailscaleCredentialIdentity, credential)
+        XCTAssertGreaterThan(s.tailscaleTimerIdentity, timer)
+        XCTAssertEqual(current(), opened)
+        let changed = try XCTUnwrap(receive("192.0.2.54"))
+        XCTAssertNotEqual(changed, original)
+        XCTAssertTrue(changed.confirmed)
+        s.update { $0.home.tsDns = changed }
+        XCTAssertNil(try receive("192.0.2.54"))
+
+        s.update { $0.home.tsEnrolled = "other-enrollment" }
+        XCTAssertNil(current())
+        s.update { $0.home.tsEnrolled = id }
+        XCTAssertNotEqual(current(), opened, "Returning to the same marker still invalidates the old watch")
+        XCTAssertNil(try receive("192.0.2.55"))
+    }
+
+    func testTailscaleTimerChecksRequireTheOriginalOwnerEpisodeAndIdentity() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        let initialKey = s.setup.home.tsAuthKey
+        let session = Date(timeIntervalSinceReferenceDate: 100)
+        func owner(watch: Int = 1, operation: Int = 1, since: Date? = nil) -> TsEnrolment.Owner {
+            .init(watch: watch, operation: operation, identity: s.tailscaleTimerIdentity, session: since ?? session)
+        }
+        s.update { $0.home.tsEnrolled = "synthetic-enrollment" }
+        let original = owner(), episode = UUID(), id = s.setup.home.tsEnrolled
+        let check = TsEnrolment.Check(owner: original, episode: episode, id: id)
+        XCTAssertTrue(check.owns(current: original, scheduled: original, episode: episode, id: id, cancelled: false))
+        XCTAssertFalse(check.owns(current: original, scheduled: original, episode: episode, id: id, cancelled: true))
+        XCTAssertFalse(check.owns(current: original, scheduled: original, episode: episode, id: "other", cancelled: false))
+        XCTAssertFalse(check.owns(current: original, scheduled: original, episode: UUID(), id: id, cancelled: false))
+        XCTAssertFalse(check.owns(current: original, scheduled: nil, episode: episode, id: id, cancelled: false))
+        for changed in [owner(watch: 2), owner(operation: 2), owner(since: session.addingTimeInterval(1))] {
+            XCTAssertFalse(check.owns(current: changed, scheduled: original, episode: episode, id: id, cancelled: false))
+        }
+
+        s.update { $0.home.tsEnrolled = nil }
+        let afterClear = owner()
+        XCTAssertNil(check.afterForgetting(current: afterClear, scheduled: original, episode: episode, id: nil, cancelled: true))
+        XCTAssertNil(check.afterForgetting(current: afterClear, scheduled: original, episode: episode, id: id, cancelled: false))
+        XCTAssertNil(check.afterForgetting(current: owner(watch: 2), scheduled: original, episode: episode, id: nil, cancelled: false))
+        XCTAssertEqual(check.afterForgetting(current: afterClear, scheduled: original, episode: episode, id: nil, cancelled: false), afterClear)
+
+        let retryEpisode = UUID()
+        let retry = TsEnrolment.Check(owner: afterClear, episode: retryEpisode, id: nil)
+        XCTAssertTrue(retry.owns(current: afterClear, scheduled: afterClear, episode: retryEpisode, id: nil, cancelled: false))
+        XCTAssertNotNil(s.captureTailscaleSubmission(requiresWipe: false))
+        XCTAssertFalse(retry.owns(current: owner(), scheduled: afterClear, episode: retryEpisode, id: nil, cancelled: false))
+        s.update { $0.home.tsEnrolled = id }
+        XCTAssertFalse(check.owns(current: owner(), scheduled: original, episode: episode, id: id, cancelled: false))
+        XCTAssertNil(check.afterForgetting(current: owner(), scheduled: original, episode: episode, id: nil, cancelled: false))
+
+        let beforeReplacement = owner()
+        s.update { $0.home.tsAuthKey = "synthetic-different-key"; $0.home.tsControlUrl = "https://other.invalid" }
+        s.update { $0.home.tsAuthKey = initialKey; $0.home.tsControlUrl = nil }
+        XCTAssertEqual(s.setup.home.tsEnrolled, id)
+        XCTAssertEqual(s.setup.home.tsAuthKey, initialKey)
+        XCTAssertNotEqual(owner(), beforeReplacement)
+        let beforeWipe = owner()
+        s.extensionWipePending = true
+        s.extensionWipePending = false
+        XCTAssertNotEqual(owner(), beforeWipe)
+        await settle()
+    }
+
+    func testTailscaleIssuanceRequiresAProcessLocalActionAndKeepsUnchangedCredentials() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        let first = try XCTUnwrap(s.issueTailscaleKeyForConnect())
+        XCTAssertEqual(s.currentTailscaleKeyProof, first)
+        s.update { $0.home.subnets = ["192.0.2.0/24"] }
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(s.currentTailscaleKeyProof, first)
+        await settle()
+
+        let second = try XCTUnwrap(s.issueTailscaleKeyForConnect())
+        XCTAssertNotEqual(second, first)
+        s.update { $0.home.tsEnrolled = "synthetic-enrolled" }
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        await settle()
+        XCTAssertNil(s.issueTailscaleKeyForConnect())
+
+        s.update { $0.home.tsEnrolled = nil }
+        XCTAssertNil(s.currentTailscaleKeyProof, "Removing enrollment does not issue authority")
+        await settle()
+        XCTAssertNotNil(s.issueTailscaleKeyForConnect())
+        s.update { $0.home.tsControlUrl = "https://other.invalid" }
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        await settle()
+        XCTAssertNotNil(s.issueTailscaleKeyForConnect())
+        s.extensionWipePending = true
+        s.extensionWipePending = false
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        XCTAssertNil(store().currentTailscaleKeyProof)
+    }
+
+    func testAcceptedTailscaleKeyUsesTheExactClipboardConfirmingSave() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        FileWork.shared.submit { _ = release.wait(timeout: .now() + .seconds(10)) }
+        s.update { $0.home.tsAuthKey = "synthetic-new-key" }
+        let older = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        var cleanups = 0
+        s.afterSave("setup") { cleanups += 1 }
+        let confirmed = expectation(description: "The clipboard-confirming write settled")
+        s.confirmSetup {
+            XCTAssertTrue($0)
+            confirmed.fulfill()
+        }
+        let submission = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        let stale = await s.finishTailscaleSubmission(older)
+        XCTAssertNil(stale)
+        // The intentional old-identity erase during this same explicit paste comes before approval.
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(submission, step: .begin))
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(submission, step: .prepare))
+        s.extensionWipePending = false
+        let waitEntered = expectation(description: "Finishing the accepted submission")
+        waitEntered.assertForOverFulfill = false
+        let finish = Task {
+            await s.finishTailscaleSubmission(submission) { waitEntered.fulfill(); return true }
+        }
+        await fulfillment(of: [waitEntered], timeout: 5)
+        let duplicate = await s.finishTailscaleSubmission(submission) { false }
+        XCTAssertNil(duplicate)
+        release.signal()
+
+        let proof = await finish.value
+        XCTAssertNotNil(proof)
+        XCTAssertEqual(s.currentTailscaleKeyProof, proof)
+        await fulfillment(of: [confirmed], timeout: 5)
+        XCTAssertEqual(cleanups, 1)
+        XCTAssertEqual(store().setup.home.tsAuthKey, "synthetic-new-key")
+        let replay = await s.finishTailscaleSubmission(submission)
+        XCTAssertNil(replay)
+    }
+
+    func testErasingAFailedPendingTailscaleSaveReleasesItsWaiterWithoutIssuing() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        FileWork.shared.submit { _ = release.wait(timeout: .now() + .seconds(10)) }
+        s.confirmSetup { _ in }
+        let submission = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        let waitEntered = expectation(description: "Submission waits for its unconfirmed write")
+        waitEntered.assertForOverFulfill = false
+        let finished = expectation(description: "Erase released the outstanding waiter before disk I/O")
+        let finish = Task {
+            let result = await s.finishTailscaleSubmission(submission) { waitEntered.fulfill(); return true }
+            finished.fulfill()
+            return result
+        }
+        await fulfillment(of: [waitEntered], timeout: 5)
+        let erase = Task { await s.forgetAll() }
+        await fulfillment(of: [finished], timeout: 5)
+        // Let the already-queued save fail. Erase itself doesn't require a vault key.
+        key.withLock { $0 = nil }
+        release.signal()
+        let proof = await finish.value
+        let erased = await erase.value
+        XCTAssertNil(proof)
+        XCTAssertTrue(erased)
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(exists("setup.bin"))
+    }
+
+    func testPendingTailscaleSubmissionCannotIssueFromALateDiscardedApproval() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        let release = DispatchSemaphore(value: 0)
+        defer { release.signal() }
+        FileWork.shared.submit { _ = release.wait(timeout: .now() + .seconds(10)) }
+        s.confirmSetup { _ in }
+        let submission = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        let waitEntered = expectation(description: "Initial caller authority was checked")
+        waitEntered.assertForOverFulfill = false
+        var owns = true
+        let finish = Task {
+            await s.finishTailscaleSubmission(submission) { waitEntered.fulfill(); return owns }
+        }
+        await fulfillment(of: [waitEntered], timeout: 5)
+        owns = false
+        release.signal()
+
+        let stale = await finish.value
+        XCTAssertNil(stale)
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        XCTAssertEqual(store().setup.home.tsAuthKey, s.setup.home.tsAuthKey)
+    }
+
+    func testUnexpectedTailscaleSubmissionWipesAndRejectedFinishCannotReplay() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+
+        let canceled = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        let rejected = await s.finishTailscaleSubmission(canceled) { false }
+        let replay = await s.finishTailscaleSubmission(canceled)
+        XCTAssertNil(rejected)
+        XCTAssertNil(replay)
+
+        let unrelated = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        s.extensionWipePending = true
+        s.extensionWipePending = false
+        let afterUnrelated = await s.finishTailscaleSubmission(unrelated)
+        XCTAssertNil(afterUnrelated)
+
+        let repeated = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(repeated, step: .begin))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(repeated, step: .begin))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(repeated, step: .prepare))
+        let afterRepeated = await s.finishTailscaleSubmission(repeated)
+        XCTAssertNil(afterRepeated)
+
+        let incomplete = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(incomplete, step: .begin))
+        let afterIncomplete = await s.finishTailscaleSubmission(incomplete)
+        XCTAssertNil(afterIncomplete)
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(incomplete, step: .prepare))
+
+        s.extensionWipePending = false
+        let missingErase = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        let withoutOwnErase = await s.finishTailscaleSubmission(missingErase)
+        XCTAssertNil(withoutOwnErase)
+        let exact = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: true))
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(exact, step: .begin))
+        XCTAssertTrue(s.requestTailscaleSubmissionWipe(exact, step: .prepare))
+        s.extensionWipePending = true
+        s.extensionWipePending = false
+        let invalidated = await s.finishTailscaleSubmission(exact)
+        XCTAssertNil(invalidated)
+        XCTAssertNil(s.currentTailscaleKeyProof)
+
+        let successor = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .begin))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .prepare))
+        XCTAssertFalse(s.extensionWipePending)
+        let stale = await s.finishTailscaleSubmission(exact) { false }
+        let verified = await s.finishTailscaleSubmission(successor)
+        XCTAssertNil(stale)
+        XCTAssertNotNil(verified)
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .begin))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .prepare))
+        XCTAssertFalse(s.extensionWipePending)
+        XCTAssertEqual(s.currentTailscaleKeyProof, verified)
+        s.update { $0.home.tsEnrolled = "synthetic-new-node" }
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .begin))
+        XCTAssertFalse(s.requestTailscaleSubmissionWipe(exact, step: .prepare))
+        XCTAssertFalse(s.extensionWipePending)
+        XCTAssertEqual(s.setup.home.tsEnrolled, "synthetic-new-node")
+        await settle()
+    }
+
+    func testTailscaleSubmissionDoesNotPublishOverAReentrantSuccessor() async throws {
+        _ = try seedPendingTailscaleKey()
+        let s = store()
+        let original = try XCTUnwrap(s.captureTailscaleSubmission(requiresWipe: false))
+        var checks = 0
+        var successor: Store.TailscaleSubmission?
+        let stale = await s.finishTailscaleSubmission(original) {
+            checks += 1
+            if checks == 2 { successor = s.captureTailscaleSubmission(requiresWipe: false) }
+            return true
+        }
+        XCTAssertNil(stale)
+        let replacement = try XCTUnwrap(successor)
+        let current = await s.finishTailscaleSubmission(replacement)
+        XCTAssertNotNil(current)
+        XCTAssertEqual(s.currentTailscaleKeyProof, current)
+    }
+
+    func testPendingTailscaleKeyClearRequiresExactLocalSetup() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let oldStamp = s.setupStamp
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let result = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(result, .verified)
+        var cleared = saved
+        cleared.home.tsAuthKey = nil
+        XCTAssertEqual(s.setup, cleared)
+        XCTAssertEqual(s.setup.profileSalt, cleared.profileSalt)
+        XCTAssertEqual(s.setup.localTailscaleName, cleared.localTailscaleName)
+        XCTAssertNotEqual(s.setupStamp, oldStamp)
+        XCTAssertTrue(s.widgetSetupReady)
+        let reopened = store()
+        XCTAssertEqual(reopened.setup, cleared)
+        XCTAssertEqual(reopened.setup.profileSalt, saved.profileSalt)
+        XCTAssertEqual(reopened.setup.localTailscaleName, saved.localTailscaleName)
+        let replay = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(replay, .unchanged)
+    }
+
+    func testPendingTailscaleKeyClearRejectsRetainedAndAmbiguousSources() async throws {
+        for method in [TsLogin.Method.key, .browser] {
+            let saved = try seedPendingTailscaleKey { $0.home.tsMethod = method }
+            XCTAssertNil(store().pendingTailscaleKeyIntent(pendingKeyProof(saved)))
+        }
+        let enrolled = try seedPendingTailscaleKey { $0.home.tsEnrolled = "synthetic-node-id" }
+        XCTAssertNil(store().pendingTailscaleKeyIntent(pendingKeyProof(enrolled)))
+
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        let vault = pendingKeyVault()
+        let original = try XCTUnwrap(vault.open("setup.bin"))
+        let setupFile = dir.appending(path: "setup.bin")
+        let foreignSalt = UUID().uuidString
+        let variants: [(String, (inout [String: Any]) -> Void)] = [
+            ("salt", { $0["profileSalt"] = foreignSalt }),
+            ("hostname", { $0["localTailscaleName"] = "synthetic-other-node" }),
+            ("unknown field", { $0["syntheticUnknown"] = true }),
+            ("malformed method", { root in
+                var home = root["home"] as? [String: Any] ?? [:]
+                home["tsMethod"] = 1
+                root["home"] = home
+            }),
+        ]
+        for (label, alter) in variants {
+            // Reload the old exact bytes for each capture; only the disk image changes before the attempt.
+            XCTAssertTrue(vault.write("setup.bin", original))
+            let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+            var root = try XCTUnwrap(JSONSerialization.jsonObject(with: original) as? [String: Any])
+            alter(&root)
+            XCTAssertTrue(vault.write("setup.bin", try JSONSerialization.data(withJSONObject: root)))
+            let disputed = try Data(contentsOf: setupFile)
+            let result = await s.clearPendingTailscaleKey(intent) { proof }
+            XCTAssertEqual(result, .unchanged, label)
+            XCTAssertEqual(try Data(contentsOf: setupFile), disputed, label)
+            XCTAssertEqual(s.setup.home.tsAuthKey, saved.home.tsAuthKey, label)
+        }
+        XCTAssertTrue(vault.write("setup.bin", original))
+        let duplicate = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let text = String(decoding: original, as: UTF8.self)
+        XCTAssertTrue(vault.write("setup.bin", Data((text.dropLast() + ",\"profileSalt\":\"" + (saved.profileSalt ?? "") + "\"}").utf8)))
+        let duplicated = await s.clearPendingTailscaleKey(duplicate) { proof }
+        XCTAssertEqual(duplicated, .unchanged)
+    }
+
+    func testPendingTailscaleKeyClearRejectsSetupAndAccountABA() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        s.account("ivpn", "synthetic-session")
+        await settle()
+        let accountIntent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        s.account("ivpn", nil)
+        s.account("ivpn", "synthetic-session")
+        await settle()
+        let staleAccount = await s.clearPendingTailscaleKey(accountIntent) { proof }
+        XCTAssertEqual(staleAccount, .unchanged)
+        let setupIntent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        s.update { $0.localTailscaleName = "synthetic-replacement" }
+        s.update { $0.localTailscaleName = saved.localTailscaleName }
+        let pendingSave = s.pendingTailscaleKeyIntent(proof)
+        XCTAssertNil(pendingSave)
+        await settle()
+        let staleSetup = await s.clearPendingTailscaleKey(setupIntent) { proof }
+        XCTAssertEqual(staleSetup, .unchanged)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+    }
+
+    func testPendingTailscaleKeyClearRetryVerifiesRenameAfterReadbackLock() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let savedKey = key.withLock { $0 }
+        let count = Mutex(0)
+        let vault = Sealed(dir: dir, sync: { [key] in
+            let first = count.withLock { value in value += 1; return value == 1 }
+            if first { key.withLock { $0 = nil } }
+            return true
+        }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let unconfirmed = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(unconfirmed, .unconfirmed)
+        XCTAssertNil(s.setup.home.tsAuthKey)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertTrue(s.unsaved)
+        let file = dir.appending(path: "setup.bin")
+        let renamed = try Data(contentsOf: file)
+        key.withLock { $0 = savedKey }
+
+        let verified = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(verified, .verified)
+        XCTAssertEqual(try Data(contentsOf: file), renamed, "Retry only verifies an exact already-installed target")
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertFalse(s.unsaved)
+    }
+
+    func testPendingTailscaleKeyClearDoesNotOverwriteForeignReplacementOnRetryOrSave() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        refusePendingKeyWriteAtStamp(s)
+        defer { try? readOnly(false) }
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let result = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(result, .unconfirmed)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+        try readOnly(false)
+        let foreign = try seedPendingTailscaleKey { $0.home.tsAuthKey = "synthetic-foreign-key" }
+        let file = dir.appending(path: "setup.bin")
+        let expected = try Data(contentsOf: file)
+        s.update { $0.home.subnets = ["192.0.2.0/24"] }
+        let retried = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retried, .unconfirmed)
+        XCTAssertEqual(try Data(contentsOf: file), expected)
+        XCTAssertEqual(store().setup.home.tsAuthKey, foreign.home.tsAuthKey)
+        XCTAssertEqual(s.setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeyClearPreservesAnUnrelatedEditAcrossRename() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let first = Mutex(true)
+        let entered = expectation(description: "Rename completed before durability check")
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        let vault = Sealed(dir: dir, sync: {
+            let wait = first.withLock { value in
+                let wait = value; value = false; return wait
+            }
+            if wait {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + .seconds(10))
+            }
+            return true
+        }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let clearing = Task { await s.clearPendingTailscaleKey(intent) { proof } }
+        await fulfillment(of: [entered], timeout: 5)
+        XCTAssertNil(s.setup.home.tsAuthKey)
+        s.update { $0.home.subnets = ["192.0.2.0/24"] }
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+        var cleanups = 0
+        s.afterSave("setup") { cleanups += 1 }
+        s.confirmSetup { XCTAssertFalse($0) }
+        XCTAssertEqual(cleanups, 0)
+        clearing.cancel()
+        gate.signal()
+
+        let result = await clearing.value
+        XCTAssertEqual(result, .superseded)
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        XCTAssertEqual(s.setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertTrue(s.unsaved)
+        XCTAssertEqual(cleanups, 0)
+        let verified = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(verified, .verified)
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        XCTAssertEqual(store().setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertEqual(cleanups, 1)
+        let replay = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(replay, .unchanged)
+        XCTAssertEqual(cleanups, 1)
+    }
+
+    func testPendingTailscaleKeyRetryNeedsCurrentProofAfterAFailedRename() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        refusePendingKeyWriteAtStamp(s)
+        defer { try? readOnly(false) }
+        let proof = pendingKeyProof(saved)
+        let owner = Mutex<PendingTailscaleKeyProof?>(proof)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let failed = await s.clearPendingTailscaleKey(intent) { owner.withLock { $0 } }
+        XCTAssertEqual(failed, .unconfirmed)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+        try readOnly(false)
+        owner.withLock { $0 = nil }
+        let staleRetry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(staleRetry, .superseded)
+        owner.withLock { $0 = proof }
+        let replay = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(replay, .superseded)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+
+        // Re-entering the same bytes explicitly is a new local edit, not permission to clear them.
+        s.update { $0.home.tsAuthKey = saved.home.tsAuthKey; $0.home.tsEnrolled = "synthetic-new-identity" }
+        let savedAgain = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(savedAgain, .superseded)
+        XCTAssertTrue(s.widgetSetupReady)
+        let current = store().setup.home
+        XCTAssertEqual(current.tsAuthKey, saved.home.tsAuthKey)
+        XCTAssertEqual(current.tsEnrolled, "synthetic-new-identity")
+    }
+
+    func testPendingTailscaleKeyClearCannotOutliveEraseDuringPreflight() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let pauseRead = Mutex(false)
+        let started = expectation(description: "Exact setup read entered")
+        let released = DispatchSemaphore(value: 0)
+        defer { released.signal() }
+        let vault = Sealed(dir: dir, key: { [key] in
+            let wait = pauseRead.withLock { value in let wait = value; value = false; return wait }
+            if wait {
+                started.fulfill()
+                _ = released.wait(timeout: .now() + .seconds(10))
+            }
+            return key.withLock { $0 }
+        })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        pauseRead.withLock { $0 = true }
+        let attempt = Task { await s.clearPendingTailscaleKey(intent) { proof } }
+        await fulfillment(of: [started], timeout: 5)
+        let eraseStarted = expectation(description: "Erase invalidated current setup")
+        withObservationTracking { _ = s.setup } onChange: { eraseStarted.fulfill() }
+        let erase = Task { await s.forgetAll() }
+        await fulfillment(of: [eraseStarted], timeout: 5)
+        released.signal()
+        let skipped = await attempt.value
+        let erased = await erase.value
+        XCTAssertEqual(skipped, .unchanged)
+        XCTAssertTrue(erased)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(exists("setup.bin"))
+    }
+
+    func testPendingTailscaleKeyRetryFinishesAProvenPredecessorAfterFailedRename() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        refusePendingKeyWriteAtStamp(s)
+        defer { try? readOnly(false) }
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let failed = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(failed, .unconfirmed)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+        try readOnly(false)
+        let verified = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(verified, .verified)
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        XCTAssertTrue(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeyDoesNotAcceptAnotherValidSetupAsReadback() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let otherBytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(Store.edited(saved) {
+            $0.localTailscaleName = "synthetic-foreign-node"
+        })
+        let substitute = pendingKeyVault()
+        let first = Mutex(true)
+        let vault = Sealed(dir: dir, sync: {
+            let swap = first.withLock { value in let swap = value; value = false; return swap }
+            return !swap || substitute.write("setup.bin", otherBytes)
+        }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let failed = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(failed, .unconfirmed)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(try substitute.open("setup.bin"), otherBytes)
+        let retry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retry, .unconfirmed)
+        XCTAssertEqual(try substitute.open("setup.bin"), otherBytes)
+    }
+
+    func testPendingTailscaleKeyClearFencesReentrantSetupEditAtStampNotification() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        s.onStamp = { [weak s] in
+            s?.onStamp = nil
+            s?.update { $0.home.subnets = ["192.0.2.0/24"] }
+        }
+        let clearing = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(clearing, .superseded)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(s.setup.home.subnets, ["192.0.2.0/24"])
+        let disk = store().setup
+        XCTAssertNil(disk.home.tsAuthKey)
+        XCTAssertTrue(disk.home.subnets.isEmpty, "Only the first exact clear has verified")
+        let retry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retry, .verified)
+        XCTAssertEqual(store().setup.home.subnets, ["192.0.2.0/24"])
+    }
+
+    func testPendingTailscaleKeyClearDoesNotClaimThroughReentrantEraseAndNewKey() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let file = dir.appending(path: "setup.bin")
+        let original = try Data(contentsOf: file)
+        s.onStamp = { [weak s] in
+            s?.onStamp = nil
+            s?.extensionWipePending = true
+            s?.update { $0.home.tsAuthKey = "synthetic-new-key" }
+        }
+        let result = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(result, .superseded)
+        XCTAssertEqual(s.setup.home.tsAuthKey, "synthetic-new-key")
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertFalse(s.widgetSetupReady)
+        s.extensionWipePending = false
+
+        let retry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retry, .superseded)
+        XCTAssertEqual(store().setup.home.tsAuthKey, "synthetic-new-key")
+        XCTAssertTrue(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeyClearRejectsNoOpAccountSaveWithSameStamp() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        s.account("ivpn", "synthetic-session")
+        await settle()
+        let stamp = s.setupStamp
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        s.account("ivpn", "synthetic-session")
+        await settle()
+        XCTAssertEqual(s.setupStamp, stamp)
+        let result = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(result, .unchanged)
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+    }
+
+    func testPendingTailscaleKeyClearCancelledPreflightNeverClaimsSetup() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let file = dir.appending(path: "setup.bin")
+        let bytes = try Data(contentsOf: file)
+        let entered = expectation(description: "Initial witness read before preflight")
+        entered.assertForOverFulfill = false
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        FileWork.shared.submit { _ = gate.wait(timeout: .now() + .seconds(10)) }
+        let clear = Task {
+            await s.clearPendingTailscaleKey(intent) { entered.fulfill(); return proof }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        clear.cancel()
+        gate.signal()
+        let cancelled = await clear.value
+        XCTAssertEqual(cancelled, .unchanged)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(s.setup.home.tsAuthKey, saved.home.tsAuthKey)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeyClearRechecksWitnessAndDiskAccountsAfterPreflight() async throws {
+        for replaceAccounts in [false, true] {
+            let saved = try seedPendingTailscaleKey()
+            let vault = pendingKeyVault()
+            let accounts = try JSONEncoder().encode(["ivpn": "synthetic-original"])
+            XCTAssertTrue(vault.write("accounts.bin", accounts))
+            let s = store()
+            let (entered, gate) = pausePendingKeyWriteAtStamp(s)
+            defer { gate.signal() }
+            let proof = pendingKeyProof(saved)
+            let live = Mutex<PendingTailscaleKeyProof?>(proof)
+            let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+            let file = dir.appending(path: "setup.bin")
+            let bytes = try Data(contentsOf: file)
+            let clear = Task { await s.clearPendingTailscaleKey(intent) { live.withLock { $0 } } }
+            await fulfillment(of: [entered], timeout: 5)
+            XCTAssertNil(s.setup.home.tsAuthKey, "The provisional setup was claimed before the file write")
+            if replaceAccounts {
+                XCTAssertTrue(vault.write("accounts.bin", try JSONEncoder().encode(["ivpn": "synthetic-replacement"])))
+            } else {
+                let changed = pendingKeyProof(saved)
+                live.withLock { $0 = changed }
+            }
+            gate.signal()
+            let refused = await clear.value
+            XCTAssertEqual(refused, replaceAccounts ? .unconfirmed : .superseded)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+        }
+    }
+
+    func testPendingTailscaleKeyClearRevokesOnAccountOrControllerEditAfterClaim() async throws {
+        for changeController in [false, true] {
+            let saved = try seedPendingTailscaleKey()
+            let s = store()
+            s.account("ivpn", "synthetic-session")
+            await settle()
+            let proof = pendingKeyProof(saved)
+            let stamp = s.setupStamp
+            let (entered, gate) = pausePendingKeyWriteAtStamp(s)
+            defer { gate.signal() }
+            let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+            let file = dir.appending(path: "setup.bin")
+            let bytes = try Data(contentsOf: file)
+            let clear = Task { await s.clearPendingTailscaleKey(intent) { proof } }
+            await fulfillment(of: [entered], timeout: 5)
+            if changeController {
+                s.update { $0.home.tsControlUrl = "https://other.invalid" }
+                XCTAssertEqual(s.setup.home.tsControlUrl, "https://other.invalid")
+            } else {
+                let claimedStamp = s.setupStamp
+                XCTAssertNotEqual(claimedStamp, stamp)
+                s.account("ivpn", "synthetic-session")
+                XCTAssertEqual(s.setupStamp, claimedStamp)
+            }
+            gate.signal()
+            let result = await clear.value
+            await settle()
+            let retry = await s.retryPendingTailscaleKeyClear()
+            XCTAssertEqual(result, .superseded)
+            XCTAssertEqual(retry, .superseded)
+            XCTAssertEqual(try Data(contentsOf: file), bytes)
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+        }
+    }
+
+    func testPendingTailscaleKeyClearRefusesHeldOrNewerSetup() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let proof = pendingKeyProof(saved)
+        let beforeLock = key.withLock { value in let original = value; value = nil; return original }
+        let held = store()
+        XCTAssertTrue(held.isHeld)
+        XCTAssertNil(held.pendingTailscaleKeyIntent(proof))
+        key.withLock { $0 = beforeLock }
+        XCTAssertEqual(held.reloadHeld(), ["setup.bin"])
+        XCTAssertNotNil(held.pendingTailscaleKeyIntent(proof))
+        let newer = Data(#"{"version":99,"home":{"tsAuthKey":"synthetic-pending-key"}}"#.utf8)
+        XCTAssertTrue(pendingKeyVault().write("setup.bin", newer))
+        let afterUpgrade = store()
+        XCTAssertTrue(afterUpgrade.newerSetup)
+        XCTAssertNil(afterUpgrade.pendingTailscaleKeyIntent(proof))
+        XCTAssertEqual(try pendingKeyVault().open("setup.bin"), newer)
+    }
+
+    func testPendingTailscaleKeyClearTreatsFailedDirectorySyncAsUnconfirmed() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let canSync = Mutex(false)
+        let vault = Sealed(dir: dir, sync: { canSync.withLock { $0 } }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let file = dir.appending(path: "setup.bin")
+        let before = try Data(contentsOf: file)
+        let unconfirmed = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(unconfirmed, .unconfirmed)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertTrue(s.unsaved)
+        let renamed = try Data(contentsOf: file)
+        XCTAssertNotEqual(renamed, before)
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        canSync.withLock { $0 = true }
+
+        let verified = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(verified, .verified)
+        XCTAssertEqual(try Data(contentsOf: file), renamed)
+        XCTAssertTrue(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeySettlementKeepsReentrantEditUnsaved() async throws {
+        for observeReadiness in [false, true] {
+            let saved = try seedPendingTailscaleKey()
+            let canSync = Mutex(false)
+            let vault = Sealed(dir: dir, sync: { canSync.withLock { $0 } }, key: { [key] in key.withLock { $0 } })
+            let s = Store(dir: dir, vault: vault, defaults: defaults)
+            let proof = pendingKeyProof(saved)
+            let owner = Mutex<PendingTailscaleKeyProof?>(proof)
+            let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+            let interrupted = await s.clearPendingTailscaleKey(intent) { owner.withLock { $0 } }
+            XCTAssertEqual(interrupted, .unconfirmed)
+            XCTAssertNil(store().setup.home.tsAuthKey, "The exact keyless target was renamed before the failed sync")
+
+            owner.withLock { $0 = nil }
+            canSync.withLock { $0 = true }
+            let firstEdit = ["192.0.2.0/24"]
+            let laterEdit = ["198.51.100.0/24"]
+            s.update { $0.home.subnets = firstEdit }
+            let observed = Mutex(false)
+            let cleanups = Mutex(0)
+            withObservationTracking {
+                _ = observeReadiness ? s.widgetSetupReady : s.unsaved
+            } onChange: {
+                observed.withLock { $0 = true }
+                MainActor.assumeIsolated {
+                    s.afterSave("setup") { cleanups.withLock { $0 += 1 } }
+                    s.update { $0.home.subnets = laterEdit }
+                }
+            }
+
+            let retry = await s.retryPendingTailscaleKeyClear()
+            XCTAssertEqual(retry, .superseded, "Verified disk contents never restore the revoked permission")
+            XCTAssertTrue(observed.withLock { $0 })
+            XCTAssertEqual(s.setup.home.subnets, laterEdit)
+            XCTAssertEqual(store().setup.home.subnets, firstEdit)
+            XCTAssertNil(s.currentTailscaleKeyProof)
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+            XCTAssertEqual(cleanups.withLock { $0 }, 0)
+
+            let final = await s.retryPendingTailscaleKeyClear()
+            XCTAssertEqual(final, .superseded)
+            XCTAssertEqual(store().setup.home.subnets, laterEdit)
+            XCTAssertNil(store().setup.home.tsAuthKey)
+            XCTAssertFalse(s.unsaved)
+            XCTAssertTrue(s.widgetSetupReady)
+            XCTAssertEqual(cleanups.withLock { $0 }, 1)
+        }
+    }
+
+    func testPendingTailscaleKeySettlementKeepsFenceWhenWipeIsRequested() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let canSync = Mutex(false)
+        let vault = Sealed(dir: dir, sync: { canSync.withLock { $0 } }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let interrupted = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(interrupted, .unconfirmed)
+        canSync.withLock { $0 = true }
+        let file = dir.appending(path: "setup.bin")
+        let renamed = try Data(contentsOf: file)
+        withObservationTracking { _ = s.widgetSetupReady } onChange: {
+            MainActor.assumeIsolated { s.extensionWipePending = true }
+        }
+
+        let retry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retry, .superseded)
+        XCTAssertTrue(s.extensionWipePending)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(try Data(contentsOf: file), renamed)
+        let blocked = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(blocked, .unconfirmed)
+
+        s.extensionWipePending = false
+        let confirmed = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(confirmed, .superseded)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertEqual(try Data(contentsOf: file), renamed)
+    }
+
+    func testPendingTailscaleKeySettlementKeepsRevokedPredecessorAndDirtyEdit() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        refusePendingKeyWriteAtStamp(s)
+        defer { try? readOnly(false) }
+        let proof = pendingKeyProof(saved)
+        let owner = Mutex<PendingTailscaleKeyProof?>(proof)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let file = dir.appending(path: "setup.bin")
+        let original = try Data(contentsOf: file)
+        let interrupted = await s.clearPendingTailscaleKey(intent) { owner.withLock { $0 } }
+        XCTAssertEqual(interrupted, .unconfirmed)
+        try readOnly(false)
+
+        owner.withLock { $0 = nil }
+        let cleanups = Mutex(0)
+        s.afterSave("setup") { cleanups.withLock { $0 += 1 } }
+        s.update { $0.home.subnets = ["192.0.2.0/24"] }
+        let retry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(retry, .superseded)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(s.setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertNil(s.setup.home.tsAuthKey, "Refusal never publishes the old pending key back into memory")
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertEqual(cleanups.withLock { $0 }, 0)
+    }
+
+    func testPendingTailscaleKeyConfirmationPreservesEdits() async throws {
+        let (s, proof, original) = try await revokedPendingKeyWithDirtyEdit()
+        let file = dir.appending(path: "setup.bin")
+        let legacyRetry = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(legacyRetry, .superseded)
+        let first = try await pendingKeyResolution(s)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+        let firstWitness = retirement(first, proof: proof, original: original)
+        let declined = await s.confirmPendingTailscaleKeyResolution(first) { nil }
+        let replay = await s.confirmPendingTailscaleKeyResolution(first) { firstWitness }
+        XCTAssertEqual(declined, .refused)
+        XCTAssertEqual(replay, .refused)
+        let next = try await pendingKeyResolution(s)
+        XCTAssertNotEqual(first.nonce, next.nonce)
+        let wrongWitness = await s.confirmPendingTailscaleKeyResolution(next) { firstWitness }
+        XCTAssertEqual(wrongWitness, .refused, "Equal original storage does not let the old proof confirm a successor")
+        XCTAssertEqual(try Data(contentsOf: file), original)
+
+        let unwritable = try await pendingKeyResolution(s)
+        let unwritableWitness = retirement(unwritable, proof: proof, original: original)
+        try readOnly(true)
+        defer { try? readOnly(false) }
+        let failedWrite = await s.confirmPendingTailscaleKeyResolution(unwritable) { unwritableWitness }
+        try readOnly(false)
+        let failedWriteReplay = await s.confirmPendingTailscaleKeyResolution(unwritable) { unwritableWitness }
+        XCTAssertEqual(failedWrite, .refused)
+        XCTAssertEqual(failedWriteReplay, .refused)
+        XCTAssertEqual(try Data(contentsOf: file), original)
+
+        let cleanups = Mutex(0)
+        s.afterSave("setup") { cleanups.withLock { $0 += 1 } }
+        s.confirmSetup { XCTAssertFalse($0, "Generic setup save cannot lift the fence") }
+        let current = try await pendingKeyResolution(s)
+        let witness = retirement(current, proof: proof, original: original)
+        let saved = await s.confirmPendingTailscaleKeyResolution(current) { witness }
+        XCTAssertEqual(saved, .persisted)
+        let after = await s.confirmPendingTailscaleKeyResolution(current) { witness }
+        XCTAssertEqual(after, .refused)
+        XCTAssertNotEqual(try Data(contentsOf: file), original)
+        XCTAssertEqual(store().setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertNil(store().setup.home.tsAuthKey)
+        XCTAssertNil(s.currentTailscaleKeyProof)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertEqual(cleanups.withLock { $0 }, 1)
+    }
+
+    func testPendingTailscaleKeyConfirmationRechecksImmediatelyBeforeRename() async throws {
+        enum Change: CaseIterable { case witness, encryptedPredecessor, cancellation, edit }
+        for change in Change.allCases {
+            let active = Mutex<PendingTailscaleKeyRetirement?>(nil)
+            let cut = Mutex(false)
+            let observed = Mutex(false)
+            let rewritten = Mutex<Data?>(nil)
+            let checkReached = change == .cancellation || change == .edit
+                ? expectation(description: "Prepared replacement reaches final predecessor check") : nil
+            let held = DispatchSemaphore(value: 0)
+            defer { held.signal() }
+            let folder = dir!
+            let independent = pendingKeyVault()
+            let vault = Sealed(dir: folder, key: { [key] in
+                if cut.withLock({ $0 }),
+                   (try? FileManager.default.contentsOfDirectory(atPath: folder.path))?.contains(where: {
+                       $0.hasPrefix(".setup.bin.") && $0.hasSuffix(".tmp")
+                   }) == true {
+                    cut.withLock { $0 = false }
+                    observed.withLock { $0 = true }
+                    if change == .encryptedPredecessor,
+                       let source = try? independent.open("setup.bin"), independent.write("setup.bin", source) {
+                        rewritten.withLock { $0 = try? Data(contentsOf: folder.appending(path: "setup.bin")) }
+                    } else if change == .witness {
+                        active.withLock { $0 = nil }
+                    } else if let checkReached {
+                        checkReached.fulfill()
+                        _ = held.wait(timeout: .now() + .seconds(10))
+                    }
+                }
+                return key.withLock { $0 }
+            })
+            let (s, proof, original) = try await revokedPendingKeyWithDirtyEdit(vault: vault)
+            let resolution = try await pendingKeyResolution(s)
+            let witness = retirement(resolution, proof: proof, original: original)
+            active.withLock { $0 = witness }
+            cut.withLock { $0 = true }
+            let write = Task { await s.confirmPendingTailscaleKeyResolution(resolution) { active.withLock { $0 } } }
+            if let checkReached {
+                await fulfillment(of: [checkReached], timeout: 5)
+                if change == .cancellation { write.cancel() }
+                if change == .edit { s.update { $0.home.subnets = ["198.51.100.0/24"] } }
+                held.signal()
+            }
+            let result = await write.value
+            XCTAssertTrue(observed.withLock { $0 })
+            XCTAssertEqual(result, .refused)
+            let expected = change == .encryptedPredecessor ? try XCTUnwrap(rewritten.withLock { $0 }) : original
+            XCTAssertEqual(try Data(contentsOf: folder.appending(path: "setup.bin")), expected)
+            XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: folder.path).contains {
+                $0.hasPrefix(".setup.bin.") && $0.hasSuffix(".tmp")
+            })
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+            active.withLock { $0 = witness }
+            let replay = await s.confirmPendingTailscaleKeyResolution(resolution) { active.withLock { $0 } }
+            XCTAssertEqual(replay, .refused)
+        }
+    }
+
+    func testPendingTailscaleKeyConfirmationCancellationBeforeWriteConsumesDecision() async throws {
+        let (s, proof, original) = try await revokedPendingKeyWithDirtyEdit()
+        let resolution = try await pendingKeyResolution(s)
+        let witness = retirement(resolution, proof: proof, original: original)
+        let entered = expectation(description: "Confirmation reserved while FIFO is blocked")
+        let held = DispatchSemaphore(value: 0)
+        defer { held.signal() }
+        FileWork.shared.submit { _ = held.wait(timeout: .now() + .seconds(10)) }
+        let first = Mutex(true)
+        let write = Task {
+            await s.confirmPendingTailscaleKeyResolution(resolution) {
+                if first.withLock({ let value = $0; $0 = false; return value }) { entered.fulfill() }
+                return witness
+            }
+        }
+        await fulfillment(of: [entered], timeout: 5)
+        let duplicate = await s.confirmPendingTailscaleKeyResolution(resolution) { witness }
+        XCTAssertEqual(duplicate, .refused)
+        write.cancel()
+        held.signal()
+        let cancelled = await write.value
+        let replay = await s.confirmPendingTailscaleKeyResolution(resolution) { witness }
+        XCTAssertEqual(cancelled, .refused)
+        XCTAssertEqual(replay, .refused)
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: "setup.bin")), original)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertFalse(s.widgetSetupReady)
+    }
+
+    func testPendingTailscaleKeyConfirmationAfterRenameReportsOnlySavedEdit() async throws {
+        for loseDurability in [false, true] {
+            let entered = expectation(description: "Replacement renamed before the durability check")
+            let held = DispatchSemaphore(value: 0)
+            defer { held.signal() }
+            let holdNextSync = Mutex(false)
+            let canSync = Mutex(!loseDurability)
+            let witnessed = Mutex<PendingTailscaleKeyRetirement?>(nil)
+            let vault = Sealed(dir: dir, sync: {
+                if holdNextSync.withLock({ let value = $0; $0 = false; return value }) {
+                    entered.fulfill()
+                    _ = held.wait(timeout: .now() + .seconds(10))
+                }
+                return canSync.withLock { $0 }
+            }, key: { [key] in key.withLock { $0 } })
+            let (s, proof, original) = try await revokedPendingKeyWithDirtyEdit(vault: vault)
+            let resolution = try await pendingKeyResolution(s)
+            let witness = retirement(resolution, proof: proof, original: original)
+            witnessed.withLock { $0 = witness }
+            holdNextSync.withLock { $0 = true }
+            let write = Task { await s.confirmPendingTailscaleKeyResolution(resolution) { witnessed.withLock { $0 } } }
+            await fulfillment(of: [entered], timeout: 5)
+            s.update { $0.home.subnets = ["198.51.100.0/24"] }
+            witnessed.withLock { $0 = nil }
+            write.cancel()
+            held.signal()
+            let outcome = await write.value
+            XCTAssertEqual(outcome, loseDurability ? .uncertain : .persisted)
+            XCTAssertEqual(store().setup.home.subnets, ["192.0.2.0/24"])
+            XCTAssertEqual(s.setup.home.subnets, ["198.51.100.0/24"])
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+            let inspection = await s.inspectPendingTailscaleKeyResolution()
+            XCTAssertEqual(inspection, .clearedTarget)
+            canSync.withLock { $0 = true }
+            let retry = await s.retryPendingTailscaleKeyClear()
+            XCTAssertEqual(retry, .superseded)
+            XCTAssertFalse(s.unsaved)
+            XCTAssertTrue(s.widgetSetupReady)
+            XCTAssertEqual(store().setup.home.subnets, ["198.51.100.0/24"])
+            XCTAssertNil(s.currentTailscaleKeyProof)
+        }
+    }
+
+    func testPendingTailscaleKeyConfirmationRejectsChangedSourceOrScope() async throws {
+        enum Change: CaseIterable { case equalPlaintext, edit, account, sameKeyAgain, wipe, foreignOwner, locked }
+        for change in Change.allCases {
+            let (s, proof, original) = try await revokedPendingKeyWithDirtyEdit()
+            let vault = pendingKeyVault()
+            let resolution = try await pendingKeyResolution(s)
+            let savedKey = key.withLock { $0 }
+            defer { key.withLock { $0 = savedKey } }
+            var attested = proof
+            switch change {
+            case .equalPlaintext:
+                let source = try XCTUnwrap(try vault.open("setup.bin"))
+                XCTAssertTrue(vault.write("setup.bin", source))
+                XCTAssertEqual(try vault.open("setup.bin"), source)
+            case .edit: s.update { $0.home.subnets = ["198.51.100.0/24"] }
+            case .account:
+                s.account("ivpn", nil)
+                await settle()
+            case .sameKeyAgain:
+                let old = try XCTUnwrap(store().setup.home.tsAuthKey)
+                s.update { $0.home.tsAuthKey = old }
+                s.update { $0.home.tsAuthKey = nil }
+            case .wipe:
+                s.extensionWipePending = true
+                s.extensionWipePending = false
+            case .foreignOwner:
+                attested = .init(owner: UUID(), identity: proof.identity, engineEpoch: proof.engineEpoch,
+                                 controller: proof.controller, keyFingerprint: proof.keyFingerprint)
+            case .locked: key.withLock { $0 = nil }
+            }
+            let file = dir.appending(path: "setup.bin")
+            let expected = try Data(contentsOf: file)
+            if change == .equalPlaintext { XCTAssertNotEqual(expected, original) }
+            let witness = retirement(resolution, proof: attested, original: original)
+            let result = await s.confirmPendingTailscaleKeyResolution(resolution) { witness }
+            XCTAssertEqual(result, .refused, "\(change)")
+            XCTAssertEqual(try Data(contentsOf: file), expected, "\(change)")
+            XCTAssertNil(s.setup.home.tsAuthKey)
+            XCTAssertNil(s.currentTailscaleKeyProof)
+            XCTAssertTrue(s.unsaved)
+            XCTAssertFalse(s.widgetSetupReady)
+            if change == .equalPlaintext || change == .sameKeyAgain || change == .wipe || change == .locked {
+                let inspection = await s.inspectPendingTailscaleKeyResolution()
+                XCTAssertEqual(inspection, .unavailable, "\(change)")
+            }
+        }
+    }
+
+    private func revokedPendingKeyWithDirtyEdit(vault: Sealed? = nil) async throws
+        -> (Store, PendingTailscaleKeyProof, Data) {
+        let saved = try seedPendingTailscaleKey()
+        let original = try Data(contentsOf: dir.appending(path: "setup.bin"))
+        let s = Store(dir: dir, vault: vault ?? pendingKeyVault(), defaults: defaults)
+        refusePendingKeyWriteAtStamp(s)
+        defer { try? readOnly(false) }
+        let proof = pendingKeyProof(saved)
+        let owner = Mutex<PendingTailscaleKeyProof?>(proof)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let failed = await s.clearPendingTailscaleKey(intent) { owner.withLock { $0 } }
+        XCTAssertEqual(failed, .unconfirmed)
+        owner.withLock { $0 = nil }
+        try readOnly(false)
+        s.update { $0.home.subnets = ["192.0.2.0/24"] }
+        return (s, proof, original)
+    }
+
+    private func pendingKeyResolution(_ store: Store) async throws -> PendingTailscaleKeyResolution {
+        guard case .predecessor(let resolution) = await store.inspectPendingTailscaleKeyResolution() else {
+            throw Fail("Expected a candidate for synthetic confirmation")
+        }
+        return resolution
+    }
+
+    private func retirement(_ resolution: PendingTailscaleKeyResolution, proof: PendingTailscaleKeyProof,
+                            original: Data) -> PendingTailscaleKeyRetirement {
+        .init(nonce: resolution.nonce, operation: resolution.operation, historicalProof: proof,
+              encryptedPredecessorDigest: Data(SHA256.hash(data: original)))
+    }
+
+    func testPendingTailscaleKeyClearPreservesReentrantObservationEditBeforePublishing() async throws {
+        let saved = try seedPendingTailscaleKey()
+        let s = store()
+        let proof = pendingKeyProof(saved)
+        let intent = try XCTUnwrap(s.pendingTailscaleKeyIntent(proof))
+        let file = dir.appending(path: "setup.bin")
+        let bytes = try Data(contentsOf: file)
+        // The readiness change can call an observer before the provisional setup is assigned.
+        let first = Mutex(true)
+        withObservationTracking { _ = s.widgetSetupReady } onChange: {
+            let enter = first.withLock { value in let enter = value; value = false; return enter }
+            guard enter else { return }
+            MainActor.assumeIsolated {
+                s.update { $0.home.subnets = ["192.0.2.0/24"] }
+            }
+        }
+        let superseded = await s.clearPendingTailscaleKey(intent) { proof }
+        XCTAssertEqual(superseded, .superseded)
+        XCTAssertEqual(s.setup.home.tsAuthKey, saved.home.tsAuthKey)
+        XCTAssertEqual(s.setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertTrue(s.unsaved)
+        let pending = await s.retryPendingTailscaleKeyClear()
+        XCTAssertEqual(pending, .unchanged)
+        s.retrySave()
+        await settle()
+        XCTAssertEqual(store().setup.home.subnets, ["192.0.2.0/24"])
+        XCTAssertEqual(store().setup.home.tsAuthKey, saved.home.tsAuthKey)
+    }
+
+    private func refusePendingKeyWriteAtStamp(_ s: Store) {
+        let folder = dir!
+        s.onStamp = { [weak s] in
+            s?.onStamp = nil
+            do { try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: folder.path) }
+            catch { XCTFail("Could not make the synthetic vault read-only") }
+        }
+    }
+
+    private func pausePendingKeyWriteAtStamp(_ s: Store) -> (XCTestExpectation, DispatchSemaphore) {
+        let entered = expectation(description: "Claimed keyless setup before FIFO persistence")
+        let gate = DispatchSemaphore(value: 0)
+        s.onStamp = { [weak s] in
+            s?.onStamp = nil
+            FileWork.shared.submit {
+                entered.fulfill()
+                _ = gate.wait(timeout: .now() + .seconds(10))
+            }
+        }
+        return (entered, gate)
+    }
+
+    private func pendingKeyVault() -> Sealed { Sealed(dir: dir, key: { [key] in key.withLock { $0 } }) }
+
+    private func seedPendingTailscaleKey(_ edit: (inout Setup) -> Void = { _ in }) throws -> Setup {
+        var setup = Setup()
+        setup.profileSalt = UUID().uuidString
+        setup.localTailscaleName = "synthetic-node"
+        setup.home.tsControlUrl = "https://control.invalid"
+        setup.home.tsAuthKey = "synthetic-pending-key"
+        edit(&setup)
+        let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(setup)
+        XCTAssertTrue(pendingKeyVault().write("setup.bin", bytes))
+        return setup
+    }
+
+    private func pendingKeyProof(_ setup: Setup) -> PendingTailscaleKeyProof {
+        PendingTailscaleKeyProof(owner: UUID(), identity: UUID(), engineEpoch: [1, 2],
+                                 controller: setup.home.tsControlUrl, keyFingerprint: Running.fingerprint(setup.home.tsAuthKey ?? ""))
+    }
+
+    func testWidgetSetupReadinessFollowsOnlyTheLatestVerifiedWrite() async throws {
+        let s = store()
+        XCTAssertFalse(s.widgetSetupReady)
+        s.update { $0.routes = [Route(id: "saved-1")]; $0.defaultRoute = DIRECT }
+        await settle()
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertTrue(store().widgetSetupReady)
+
+        func published() -> [Snapshot.SavedRoute] {
+            Snapshot.make(phase: .off, since: nil, pausedUntil: nil, failed: false,
+                          edited: s.setup, running: nil, exits: 0, week: [], savedSetupReady: s.widgetSetupReady)
+                .visibleSavedRoutes(live: true)
+        }
+        XCTAssertEqual(published().count, 1)
+        let beforeFirst = DispatchSemaphore(value: 0)
+        let beforeSecond = DispatchSemaphore(value: 0)
+        defer { beforeFirst.signal(); beforeSecond.signal() }
+        FileWork.shared.submit { _ = beforeFirst.wait(timeout: .now() + .seconds(10)) }
+        let (firstDone, reportFirst) = AsyncStream<Bool>.makeStream()
+        var first = firstDone.makeAsyncIterator()
+        s.confirmSetup { ok in reportFirst.yield(ok); reportFirst.finish() }
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(published().isEmpty)
+
+        FileWork.shared.submit { _ = beforeSecond.wait(timeout: .now() + .seconds(10)) }
+        s.update { $0.routes.append(Route(id: "saved-2")) }
+        beforeFirst.signal()
+        let oldWriteSucceeded = await first.next()
+        XCTAssertEqual(oldWriteSucceeded, true)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(published().isEmpty)
+        beforeSecond.signal()
+        await settle()
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertEqual(published().count, 2)
+
+        try readOnly(true)
+        s.update { $0.routes.append(Route(id: "saved-3")) }
+        await settle()
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertTrue(published().isEmpty)
+        try readOnly(false)
+        s.retrySave()
+        XCTAssertFalse(s.widgetSetupReady)
+        await settle()
+        XCTAssertTrue(s.widgetSetupReady)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertEqual(published().count, 3)
+    }
+
+    func testWidgetSetupReadinessClearsWhenErasingLoadedSetup() async throws {
+        let saved = try seedWidgetSetup()
+        let s = store()
+        XCTAssertEqual(s.setup.profileSalt, saved.profileSalt)
+        XCTAssertTrue(s.widgetSetupReady)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        FileWork.shared.submit { _ = gate.wait(timeout: .now() + .seconds(10)) }
+        let (entered, reportEntry) = AsyncStream<Void>.makeStream()
+        var entry = entered.makeAsyncIterator()
+        withObservationTracking { _ = s.setup } onChange: {
+            reportEntry.yield(())
+            reportEntry.finish()
+        }
+
+        let erase = Task { await s.forgetAll() }
+        _ = await entry.next()
+        XCTAssertTrue(exists("setup.bin"), "Deletion is still queued")
+        XCTAssertFalse(s.widgetSetupReady)
+        gate.signal()
+        let erased = await erase.value
+        XCTAssertTrue(erased)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(exists("setup.bin"))
+    }
+
+    func testWidgetSetupReadinessReturnsWhenHeldSetupReopensWithoutMigration() async throws {
+        let saved = try seedWidgetSetup()
+        let file = dir.appending(path: "setup.bin")
+        let bytes = try Data(contentsOf: file)
+        let savedKey = key.withLock { state in
+            let previous = state
+            state = nil
+            return previous
+        }
+        let s = store()
+        XCTAssertTrue(s.isHeld)
+        XCTAssertFalse(s.widgetSetupReady)
+        key.withLock { $0 = savedKey }
+
+        XCTAssertEqual(s.reloadHeld(), ["setup.bin"])
+        XCTAssertFalse(s.isHeld)
+        XCTAssertEqual(s.setup.profileSalt, saved.profileSalt)
+        XCTAssertEqual(s.setup.routes.map(\.id), saved.routes.map(\.id))
+        XCTAssertTrue(s.widgetSetupReady)
+        await FileWork.shared.drain()
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testWidgetSetupReadinessDoesNotTrustAbsentOrNewerSetup() {
+        let absent = store()
+        XCTAssertFalse(absent.setupStandIn)
+        XCTAssertFalse(absent.widgetSetupReady)
+
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":99,"routes":[],"defaultRoute":"DIRECT","apps":{}}"#.utf8)))
+        let newer = store()
+        XCTAssertTrue(newer.newerSetup)
+        XCTAssertTrue(newer.setupStandIn)
+        XCTAssertFalse(newer.widgetSetupReady)
+    }
+
+    private func seedWidgetSetup() throws -> Setup {
+        var setup = Setup(routes: [Route(id: "saved-1")], defaultRoute: DIRECT)
+        setup.profileSalt = UUID().uuidString
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(setup)
+        XCTAssertTrue(vault.write("setup.bin", bytes))
+        return setup
+    }
+
+    func testWidgetSetupReadinessCannotBeRestoredByAWriteFromBeforeErase() async {
+        let s = store()
+        s.update { $0.routes = [Route(id: "saved-1")] }
+        await settle()
+        XCTAssertTrue(s.widgetSetupReady)
+        let gate = DispatchSemaphore(value: 0)
+        defer { gate.signal() }
+        FileWork.shared.submit { _ = gate.wait(timeout: .now() + .seconds(10)) }
+        let (writes, reportWrite) = AsyncStream<Bool>.makeStream()
+        var write = writes.makeAsyncIterator()
+        s.confirmSetup { ok in reportWrite.yield(ok); reportWrite.finish() }
+        let (started, reportErase) = AsyncStream<Void>.makeStream()
+        var eraseStarted = started.makeAsyncIterator()
+        withObservationTracking { _ = s.setup } onChange: {
+            reportErase.yield(())
+            reportErase.finish()
+        }
+        let erase = Task { await s.forgetAll() }
+        _ = await eraseStarted.next()
+        XCTAssertFalse(s.widgetSetupReady)
+        gate.signal()
+        let confirmed = await write.next()
+        let erased = await erase.value
+        XCTAssertEqual(confirmed, false)
+        XCTAssertTrue(erased)
+        XCTAssertFalse(s.widgetSetupReady)
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(s.setup.routes.isEmpty)
+    }
+
+
+    func testLocalTailscaleNameTrustedSetupOnly() async throws {
+        let first = store()
+        let name = "synthetic-node"
+        first.update { $0.localTailscaleName = name }
+        await settle()
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let stored = try XCTUnwrap(vault.read("setup.bin"))
+        assertFormat8Refuses(stored)
+        XCTAssertThrowsError(try Setup.readWithLocalRules(stored, trusted: false)) {
+            XCTAssertTrue($0 is Setup.UnsupportedDNSRules)
+        }
+        XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: stored).localTailscaleName, name)
+        let reopened = store()
+        XCTAssertNil(reopened.setupReadBlock)
+        XCTAssertEqual(reopened.setup.localTailscaleName, name)
+        XCTAssertNil(try Data(contentsOf: dir.appending(path: "setup.bin")).range(of: Data(name.utf8)))
+
+        let portable = JSONEncoder()
+        portable.userInfo[Setup.includeProfileSalt] = true
+        let exported = try portable.encode(first.setup)
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: exported) as? [String: Any])
+        XCTAssertNil(object["localTailscaleName"])
+        XCTAssertNotNil(object["profileSalt"])
+        let malformed = Data(#"{"localTailscaleName":{},"home":{"tailscale":true}}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(Setup.self, from: malformed).localTailscaleName)
+        let decoded = try Setup.trustedDecoder().decode(Setup.self, from: malformed)
+        XCTAssertTrue(decoded.home.tailscale)
+        XCTAssertNil(decoded.localTailscaleName)
+
+        first.update { $0.home.tailscale = true }
+        Running.save(.init(setup: first.setup, links: [:]), store: first, vault: vault)
+        Running.sealed(first.setup, linked: [], store: first, vault: vault)
+        let running = await Running.load(store: first, vault: vault)
+        XCTAssertEqual(running?.setup.localTailscaleName, name)
+        let sealed = await Running.sealedState(store: first, vault: vault)
+        XCTAssertEqual(sealed?.setup.localTailscaleName, name)
+        XCTAssertEqual(sealed?.linked, [])
+        if case .record(let current) = await Running.read(store: first, vault: vault) {
+            XCTAssertEqual(current.setup.localTailscaleName, name)
+        } else {
+            XCTFail("The applied setup must remain available for takeover")
+        }
+    }
+
+    func testNamedTailscaleSetupIsRefusedByThePreviousBuildAndRoundTrips() throws {
+        for tailscale in [false, true] {
+            var named = Setup()
+            named.home.tailscale = tailscale
+            named.localTailscaleName = "synthetic-node"
+            named.opts = ["mullvad": ["disguise": "on"]]
+            named.prefs.testAllRoutes = false
+            let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(named)
+            XCTAssertEqual(named.format, 11)
+            assertFormat8Refuses(bytes)
+            let current = try Setup.readWithLocalRules(bytes, trusted: true)
+            XCTAssertEqual(current.localTailscaleName, named.localTailscaleName)
+            XCTAssertEqual(current.home.tailscale, tailscale)
+            XCTAssertEqual(current, named)
+        }
+    }
+
+    func testNamedFormat11SetupStillValidatesDNSRules() throws {
+        var setup = Setup()
+        setup.localTailscaleName = "synthetic-node"
+        setup.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+        let bytes = try Setup.trustedEncoder().encode(setup)
+        assertFormat8Refuses(bytes)
+        XCTAssertEqual(try Setup.readWithLocalRules(bytes, trusted: true), setup)
+        let portable = try Setup.readWithLocalRules(bytes, trusted: false)
+        XCTAssertNil(portable.localTailscaleName)
+        XCTAssertEqual(portable.prefs.dnsRules, setup.prefs.dnsRules)
+
+        let malformed = Data(#"{"version":11,"localTailscaleName":"synthetic-node","prefs":{"dnsRules":{}}}"#.utf8)
+        XCTAssertThrowsError(try Setup.readWithLocalRules(malformed, trusted: true)) {
+            XCTAssertTrue($0 is Setup.UnsupportedDNSRules)
+        }
+    }
+
+    func testFormat11WithoutDNSRulesRequiresAValidCustomName() throws {
+        for name in ["null", "{}", #""bad name""#, #""unbraid""#] {
+            let bytes = Data("{\"version\":11,\"localTailscaleName\":\(name)}".utf8)
+            XCTAssertThrowsError(try Setup.readWithLocalRules(bytes, trusted: true)) {
+                XCTAssertTrue($0 is Setup.UnsupportedDNSRules)
+            }
+        }
+    }
+
+    func testLocalTailscaleNameSurvivesRunningRecordPrune() async {
+        let store = store()
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let account = Running.fingerprint("synthetic-account")
+        var setup = Setup()
+        setup.home.tailscale = true
+        setup.localTailscaleName = "synthetic-node"
+        Running.save(.init(setup: setup, links: [:], accounts: ["mullvad": account]), store: store, vault: vault)
+        let before = await Running.load(store: store, vault: vault)
+        XCTAssertEqual(before?.setup.localTailscaleName, setup.localTailscaleName)
+        XCTAssertEqual(before?.accounts?["mullvad"], account)
+
+        let pruned = await Running.prune("mullvad", account: account, store: store, vault: vault)
+        XCTAssertTrue(pruned)
+        let after = await Running.load(store: store, vault: vault)
+        XCTAssertEqual(after?.setup.localTailscaleName, setup.localTailscaleName)
+        XCTAssertEqual(after?.accounts, [:])
+    }
+
     func testProfileSaltPersistsOnlyInSealedSetupAndIsForgotten() async throws {
         let first = store()
         let salt = UUID().uuidString
@@ -119,9 +1917,9 @@ final class StoreTests: XCTestCase {
         defaults.removePersistentDomain(forName: suite)
     }
 
-    private func store() -> Store {
+    private func store(publicationLock: PublicationLock? = nil) -> Store {
         let key = key
-        return Store(dir: dir, vault: Sealed(dir: dir, key: { key.withLock { $0 } }), defaults: defaults)
+        return Store(dir: dir, vault: Sealed(dir: dir, key: { key.withLock { $0 } }), defaults: defaults, publicationLock: publicationLock)
     }
 
     /// Queued writes done, and their reports back on the main actor.
@@ -131,6 +1929,1455 @@ final class StoreTests: XCTestCase {
     }
 
     private func exists(_ name: String) -> Bool { FileManager.default.fileExists(atPath: dir.appending(path: name).path) }
+
+    private func readyAccount(_ s: Store) async throws -> (KeyRenewal.Owner, KeyRenewal) {
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let candidate = Data([1])
+        guard case .pending(let first) = await s.renewal(owner, .begin(candidate)),
+              case .pending(let sent) = await s.renewal(owner, .advance(first, .requested, candidate)),
+              case .pending(let ready) = await s.renewal(owner, .ready(sent, "replacement")) else {
+            throw Fail("Failed to prepare a replacement")
+        }
+        return (owner, ready)
+    }
+
+    private nonisolated final class RenewalLinkSpy: Provider {
+        let id = "ivpn"
+        let name = "Fixture"
+        let fields: [Field] = []
+        let help = ""
+        let requests = Mutex(0)
+
+        private func unexpectedRequest() -> Fail {
+            requests.withLock { $0 += 1 }
+            return Fail("Offline link selection called the provider")
+        }
+
+        func signIn(_ input: [String: String]) async throws -> String { throw unexpectedRequest() }
+        func countries(_ account: String) async throws -> [Country] { throw unexpectedRequest() }
+        func connect(_ loc: Location, _ account: String) async throws -> Link { throw unexpectedRequest() }
+        func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] { throw unexpectedRequest() }
+        func signOut(_ account: String) async -> Bool { _ = unexpectedRequest(); return false }
+        // Deliberately trusts both sets of fixture credentials, so the picker must enforce its own account binding.
+        func trusts(_ link: Link, _ account: String) -> Bool { true }
+    }
+
+    private func renewalFixtureLink(_ lastOctet: Int) -> Link {
+        let ip = "203.0.113.\(lastOctet)"
+        let server = Server(name: "Fixture", host: "server-\(lastOctet).example", ip: ip, publicKey: "fixture-peer", load: 0)
+        let peer = WgPeer(name: server.name, privateKey: "fixture-key", address: ["10.0.0.2/32"], publicKey: server.publicKey,
+                          endpoint: "\(ip):51820", allowedIps: ["0.0.0.0/0"], mtu: 1280)
+        return .wg(server, peer)
+    }
+
+    func testRenewalIntentAndReplacementKeepOfflineLinkReuseAccountBound() async throws {
+        let s = store()
+        let spy = RenewalLinkSpy()
+        defer { XCTAssertEqual(spy.requests.withLock { $0 }, 0) }
+        let route = Route(id: "fixture", loc: Location(provider: spy.id, countryCode: "CH"))
+        let setup = Setup(routes: [route], defaultRoute: route.id)
+        let kept = renewalFixtureLink(20)
+        let cached = renewalFixtureLink(21)
+        let replacement = renewalFixtureLink(22)
+        s.account(spy.id, "initial")
+        await settle()
+        let initialAccounts = s.accounts
+        let oldKey = LinkPicker.cacheKey(route, account: initialAccounts[spy.id])
+        s.rememberLinks([oldKey: cached], from: initialAccounts)
+        await settle()
+
+        func pick(_ store: Store, keep: [String: Link]) async throws -> LinkPicker.Result {
+            let accounts = store.accounts
+            let saved = await store.lastLinks()
+            return try await LinkPicker.pick(setup, keep: keep, applied: setup, appliedAccounts: initialAccounts,
+                                             accounts: accounts, last: saved, offline: true) { $0 == spy.id ? spy : nil }
+        }
+
+        let beforeKept = try await pick(s, keep: [route.id: kept])
+        let beforeCache = try await pick(s, keep: [:])
+        XCTAssertEqual(beforeKept.links, [route.id: kept])
+        XCTAssertEqual(beforeCache.links, [route.id: cached])
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let request = Data([1])
+        guard case .pending(let prepared) = await s.renewal(owner, .begin(request)) else { return XCTFail("Missing intent") }
+        XCTAssertEqual(prepared.phase, .prepared)
+        XCTAssertEqual(s.accounts, initialAccounts)
+        let fromKept = try await pick(s, keep: [route.id: kept])
+        XCTAssertEqual(fromKept.links, beforeKept.links)
+        let fromCache = try await pick(s, keep: [:])
+        XCTAssertEqual(fromCache.links, beforeCache.links)
+
+        guard case .pending(let sent) = await s.renewal(owner, .advance(prepared, .requested, request)),
+              case .pending(let ready) = await s.renewal(owner, .ready(sent, "replacement")) else {
+            return XCTFail("Missing synthetic replacement")
+        }
+        let verified = await s.installRenewal(owner, ready)
+        XCTAssertTrue(verified)
+        let reopened = store()
+        for current in [s, reopened] {
+            XCTAssertEqual(current.accounts[spy.id], "replacement")
+            let stillStored = await current.lastLinks()
+            XCTAssertEqual(stillStored[oldKey], cached, "Exercise picker rejection while the old cache still exists")
+            let refused = try await pick(current, keep: [route.id: kept])
+            XCTAssertTrue(refused.links.isEmpty)
+            XCTAssertEqual(refused.blocked[route.id], .waiting)
+        }
+
+        let newKey = LinkPicker.cacheKey(route, account: reopened.accounts[spy.id])
+        XCTAssertNotEqual(newKey, oldKey)
+        reopened.rememberLinks([newKey: replacement], from: reopened.accounts)
+        await settle()
+        let after = store()
+        let saved = await after.lastLinks()
+        XCTAssertEqual(saved, [newKey: replacement])
+        let fromReplacementCache = try await pick(after, keep: [route.id: kept])
+        XCTAssertEqual(fromReplacementCache.links, [route.id: replacement])
+    }
+
+    func testRenewalReentryRejectsOldAuthorityAndSignOutEvictsCachedLink() async throws {
+        let s = store()
+        s.account("airvpn", "unrelated")
+        let (owner, ready) = try await readyAccount(s)
+        let route = Route(id: "fixture", loc: Location(provider: "ivpn", countryCode: "CH"))
+        let unrelated = Route(id: "other", loc: Location(provider: "airvpn", countryCode: "NL"))
+        let cacheKey = LinkPicker.cacheKey(route, account: s.accounts["ivpn"])
+        let unrelatedKey = LinkPicker.cacheKey(unrelated, account: s.accounts["airvpn"])
+        let oldLink = renewalFixtureLink(20)
+        let unrelatedLink = renewalFixtureLink(21)
+        s.rememberLinks([cacheKey: oldLink, unrelatedKey: unrelatedLink], from: s.accounts)
+        await settle()
+        let before = await s.lastLinks()
+        XCTAssertEqual(before, [cacheKey: oldLink, unrelatedKey: unrelatedLink])
+
+        let originalAccount = try XCTUnwrap(s.accounts["ivpn"])
+        s.account("ivpn", originalAccount)
+        await settle()
+        let successor = try XCTUnwrap(s.renewalOwner(.ivpn))
+        XCTAssertNotEqual(successor, owner)
+        let stale = await s.installRenewal(owner, ready)
+        XCTAssertFalse(stale)
+        XCTAssertEqual(s.accounts["ivpn"], originalAccount)
+
+        s.account("ivpn", nil)
+        await settle()
+        let reopened = store()
+        let after = await reopened.lastLinks()
+        XCTAssertNil(reopened.accounts["ivpn"])
+        XCTAssertEqual(after, [unrelatedKey: unrelatedLink])
+    }
+
+    func testReadyAccountSurvivesReopenBeforeAndAfterInstallation() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let early = await s.renewal(owner, .finish(ready))
+        XCTAssertEqual(early, .unavailable)
+        XCTAssertEqual(s.accounts["ivpn"], "initial")
+        let reopened = store(), file = dir.appending(path: owner.provider.file)
+        let old = try XCTUnwrap(reopened.renewalOwner(.ivpn))
+        let stamp = reopened.setupStamp
+        let installed = await reopened.installRenewal(old, ready)
+        XCTAssertTrue(installed)
+        XCTAssertEqual(reopened.accounts["ivpn"], "replacement")
+        XCTAssertNotEqual(reopened.setupStamp, stamp)
+        XCTAssertTrue(exists(owner.provider.file))
+        XCTAssertNil(try Data(contentsOf: file).range(of: Data("replacement".utf8)))
+        let stale = await reopened.renewal(old, .finish(ready))
+        XCTAssertEqual(stale, .unavailable)
+        let after = store()
+        let current = try XCTUnwrap(after.renewalOwner(.ivpn))
+        XCTAssertEqual(after.accounts["ivpn"], "replacement")
+        let found = await after.renewal(current)
+        XCTAssertEqual(found, .pending(ready))
+        let duplicate = await after.installRenewal(current, ready)
+        XCTAssertFalse(duplicate)
+        try readOnly(true)
+        let failed = await after.renewal(current, .finish(ready))
+        try readOnly(false)
+        XCTAssertEqual(failed, .unavailable)
+        let finished = await after.renewal(current, .finish(ready))
+        XCTAssertEqual(finished, .missing)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testAQueuedAccountSaveCannotLoseTheReadyRecord() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        let other = Task { @MainActor in
+            s.account("airvpn", "unrelated")
+            release.signal()
+        }
+        let changed = await s.installRenewal(owner, ready)
+        await other.value
+        await settle()
+        XCTAssertFalse(changed)
+        XCTAssertEqual(s.accounts, ["ivpn": "initial", "airvpn": "unrelated"])
+        let pending = await s.renewal(owner)
+        XCTAssertEqual(pending, .pending(ready))
+        let retried = await s.installRenewal(owner, ready)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(store().accounts, ["ivpn": "replacement", "airvpn": "unrelated"])
+    }
+
+    func testReplacementCannotPublishOverANewSignIn() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        let signIn = Task { @MainActor in
+            s.account("ivpn", "initial")
+            release.signal()
+        }
+        let changed = await s.installRenewal(owner, ready)
+        await signIn.value
+        await settle()
+        XCTAssertFalse(changed)
+        XCTAssertEqual(store().accounts["ivpn"], "initial")
+        XCTAssertNotEqual(s.renewalOwner(.ivpn), owner)
+        let late = await s.installRenewal(owner, ready)
+        XCTAssertFalse(late)
+        XCTAssertEqual(s.accounts["ivpn"], "initial")
+    }
+
+    func testRenewalCannotResurrectAnAccountDuringForget() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        let erase = Task { @MainActor in
+            release.signal()
+            return await s.forgetAll()
+        }
+        let installed = await s.installRenewal(owner, ready)
+        let erased = await erase.value
+        XCTAssertFalse(installed)
+        XCTAssertTrue(erased)
+        XCTAssertTrue(s.accounts.isEmpty)
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testReadyAccountCannotOverwriteADifferentDiskSnapshot() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let stale = store()
+        stale.account("airvpn", "unseen")
+        await settle()
+        let old = try Data(contentsOf: dir.appending(path: "accounts.bin"))
+        let installed = await s.installRenewal(owner, ready)
+        XCTAssertFalse(installed)
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: "accounts.bin")), old)
+        let fresh = store()
+        let current = try XCTUnwrap(fresh.renewalOwner(.ivpn))
+        let verified = await fresh.installRenewal(current, ready)
+        XCTAssertTrue(verified)
+        XCTAssertEqual(store().accounts, ["ivpn": "replacement", "airvpn": "unseen"])
+    }
+
+    func testRelaunchAfterRenameRejectsThePriorSealEvenAfterCleanup() async throws {
+        let (_, ready) = try await readyAccount(store())
+        let file = dir.appending(path: "accounts.bin")
+        let old = try Data(contentsOf: file)
+        let vault = Sealed(dir: dir) { [key] in
+            guard (try? Data(contentsOf: file)) == old else { return nil }
+            return key.withLock { $0 }
+        }
+        let interrupted = Store(dir: dir, vault: vault, defaults: defaults)
+        let owner = try XCTUnwrap(interrupted.renewalOwner(.ivpn))
+        let prior = interrupted.setupStamp
+        let installed = await interrupted.installRenewal(owner, ready)
+        XCTAssertFalse(installed)
+        let replaced = try Data(contentsOf: file)
+        XCTAssertNotEqual(replaced, old)
+        let recovered = store()
+        XCTAssertEqual(recovered.accounts["ivpn"], "replacement")
+        let stamp = recovered.setupStamp
+        XCTAssertTrue(SetupStamp.valid(stamp))
+        XCTAssertNotEqual(stamp, prior)
+        XCTAssertEqual(SetupStamp.unattended(sealed: prior, fallbackCopy: false,
+                                             noted: .stamp(stamp), hasFallback: false), .refused)
+        let current = try XCTUnwrap(recovered.renewalOwner(.ivpn))
+        let finished = await recovered.renewal(current, .finish(ready))
+        XCTAssertEqual(finished, .missing)
+        XCTAssertEqual(try Data(contentsOf: file), replaced)
+        let reopened = store()
+        XCTAssertEqual(reopened.setupStamp, stamp)
+        reopened.update { $0.prefs.killSwitch.toggle() }
+        await settle()
+        XCTAssertNotEqual(reopened.setupStamp, stamp)
+        XCTAssertEqual(store().setupStamp, reopened.setupStamp)
+    }
+
+    func testVerifiedRenameSurvivesCancellationDuringReadBack() async throws {
+        let (_, ready) = try await readyAccount(store())
+        let file = dir.appending(path: "accounts.bin")
+        let old = try Data(contentsOf: file)
+        let task = Mutex<Task<Bool, Never>?>(nil)
+        let vault = Sealed(dir: dir) { [key] in
+            if (try? Data(contentsOf: file)) != old { task.withLock { $0?.cancel() } }
+            return key.withLock { $0 }
+        }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let install = Task { @MainActor in await s.installRenewal(owner, ready) }
+        task.withLock { $0 = install }
+        let verified = await install.value
+        task.withLock { $0 = nil }
+        XCTAssertTrue(install.isCancelled)
+        XCTAssertTrue(verified)
+        XCTAssertEqual(s.accounts["ivpn"], "replacement")
+        XCTAssertEqual(store().setupStamp, s.setupStamp)
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    func testForeignReceiptAndFailedPriorSaveCannotReplaceAnAccount() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let other = KeyRenewal(id: UUID(), provider: ready.provider, source: ready.source,
+                               phase: ready.phase, payload: ready.payload)
+        let foreign = await s.installRenewal(owner, other)
+        XCTAssertFalse(foreign)
+        try readOnly(true)
+        s.account("airvpn", "unwritten")
+        let installed = await s.installRenewal(owner, ready)
+        await settle()
+        try readOnly(false)
+        XCTAssertFalse(installed)
+        XCTAssertTrue(s.unsaved)
+        XCTAssertEqual(store().accounts, ["ivpn": "initial"])
+        s.retrySave()
+        await settle()
+        let receipt = await s.renewal(owner)
+        XCTAssertEqual(receipt, .pending(ready))
+        let retried = await s.installRenewal(owner, ready)
+        XCTAssertTrue(retried)
+        XCTAssertEqual(store().accounts, ["ivpn": "replacement", "airvpn": "unwritten"])
+    }
+
+    func testRenewableAccountStampsCannotReturnAfterRemoval() async {
+        let s = store()
+        var updates = 0
+        s.onStamp = { updates += 1 }
+        let original = s.setupStamp
+        s.account("airvpn", "first")
+        let a = s.setupStamp
+        XCTAssertNotEqual(a, original)
+        s.account("airvpn", "first")
+        XCTAssertEqual(s.setupStamp, a)
+        s.account("airvpn", nil)
+        XCTAssertNotEqual(s.setupStamp, original)
+        s.account("airvpn", "first")
+        XCTAssertNotEqual(s.setupStamp, a)
+        XCTAssertEqual(updates, 3)
+        await settle()
+        XCTAssertEqual(store().setupStamp, s.setupStamp)
+    }
+
+    func testUnverifiedReplacementWaitsForReadBack() async throws {
+        let (_, ready) = try await readyAccount(store())
+        let file = dir.appending(path: "accounts.bin")
+        let old = try Data(contentsOf: file)
+        let unlocked = Mutex(false)
+        let vault = Sealed(dir: dir) { [key] in
+            if !unlocked.withLock({ $0 }), (try? Data(contentsOf: file)) != old { return nil }
+            return key.withLock { $0 }
+        }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let stamp = s.setupStamp
+        try readOnly(true)
+        let failed = await s.installRenewal(owner, ready)
+        try readOnly(false)
+        XCTAssertFalse(failed)
+        XCTAssertEqual(try Data(contentsOf: file), old)
+        let uncertain = await s.installRenewal(owner, ready)
+        XCTAssertFalse(uncertain)
+        let replaced = try Data(contentsOf: file)
+        XCTAssertNotEqual(replaced, old)
+        XCTAssertEqual(s.accounts["ivpn"], "initial")
+        XCTAssertEqual(s.setupStamp, stamp)
+        XCTAssertTrue(exists(owner.provider.file))
+        unlocked.withLock { $0 = true }
+        let verified = await s.installRenewal(owner, ready)
+        XCTAssertTrue(verified)
+        XCTAssertEqual(s.accounts["ivpn"], "replacement")
+        XCTAssertEqual(try Data(contentsOf: file), replaced)
+    }
+
+    func testRestoredPreparationCannotBeDispatched() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let current = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let original = await s.renewal(current, .begin(Data([1])))
+        guard case .pending(let prepared) = original else { return XCTFail("No preparation") }
+        let reopened = store()
+        let owner = try XCTUnwrap(reopened.renewalOwner(.ivpn))
+        let seen = await reopened.renewal(owner)
+        XCTAssertEqual(seen, original)
+        let request = await reopened.renewal(owner, .advance(prepared, .requested, Data([2])))
+        XCTAssertEqual(request, .unavailable)
+        let kept = await reopened.renewal(owner)
+        XCTAssertEqual(kept, original)
+    }
+
+    func testEditedSetupCannotAdvanceAStalePreparation() async throws {
+        let s = store()
+        s.account("airvpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+        let original = await s.renewal(owner, .begin(Data([1])))
+        guard case .pending(let prepared) = original else { return XCTFail("No preparation") }
+        s.renewStamp()
+        let stale = await s.renewal(owner, .advance(prepared, .requested, Data([2])))
+        XCTAssertEqual(stale, .unavailable)
+        let kept = await s.renewal(owner)
+        XCTAssertEqual(kept, original)
+    }
+
+    func testIdenticalSignInCannotAdoptAQueuedPreparation() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        let replacement = Task { @MainActor in
+            s.account("ivpn", "initial")
+            release.signal()
+        }
+        let response = await s.renewal(owner, .begin(Data([1])))
+        await replacement.value
+        await settle()
+        XCTAssertEqual(response, .unavailable)
+        let fresh = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let evidence = await s.renewal(fresh)
+        guard case .pending(let old) = evidence else { return XCTFail("Missing prior intent") }
+        let request = await s.renewal(fresh, .advance(old, .requested, Data([2])))
+        XCTAssertEqual(request, .unavailable)
+        let kept = await s.renewal(fresh)
+        XCTAssertEqual(kept, evidence)
+    }
+
+    func testRenewalReservationsAreExclusiveAndCannotReleaseTheirSuccessor() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        s.account("airvpn", "other")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let other = try XCTUnwrap(s.renewalOwner(.airvpn))
+        let first = try XCTUnwrap(s.reserveRenewal(owner, expecting: nil, engine: [1]))
+        XCTAssertNil(s.reserveRenewal(owner, expecting: nil, engine: [1]))
+        let air = try XCTUnwrap(s.reserveRenewal(other, expecting: nil, engine: [1]))
+        let missing = await s.reconcileRenewal(first) { [1] }
+        XCTAssertEqual(missing, .absent)
+        s.releaseRenewal(first)
+        let second = try XCTUnwrap(s.reserveRenewal(owner, expecting: nil, engine: [1]))
+        XCTAssertNotEqual(first, second)
+        s.releaseRenewal(first)
+        let stale = await s.reconcileRenewal(first) { [1] }
+        XCTAssertEqual(stale, .superseded)
+        let collision = await s.renewal(owner, .begin(Data([1])))
+        XCTAssertEqual(collision, .unavailable)
+        XCTAssertFalse(exists(owner.provider.file))
+        let changed = await s.reconcileRenewal(second) { [2] }
+        XCTAssertEqual(changed, .superseded)
+        s.account("ivpn", "replaced")
+        let invalid = await s.reconcileRenewal(air) { [1] }
+        XCTAssertEqual(invalid, .superseded)
+        s.releaseRenewal(air)
+        await settle()
+    }
+
+    func testRenewalObservationRechecksOwnershipAfterBlockedRead() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let first = try XCTUnwrap(s.reserveRenewal(owner, expecting: nil, engine: [1]))
+        let gate = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { gate.wait() }
+        let signIn = Task { @MainActor in
+            defer { gate.signal() }
+            s.account("ivpn", "initial")
+            let replacement = try XCTUnwrap(s.renewalOwner(.ivpn))
+            return try XCTUnwrap(s.reserveRenewal(replacement, expecting: nil, engine: [1]))
+        }
+        let result = await s.reconcileRenewal(first) { [1] }
+        XCTAssertEqual(result, .superseded)
+        let second = try await signIn.value
+        s.releaseRenewal(first)
+        await settle()
+        let actual = await s.reconcileRenewal(second) { [1] }
+        XCTAssertEqual(actual, .absent)
+        s.releaseRenewal(second)
+    }
+
+    func testRenewalFactsTrackExactRecordAndInstallation() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        func fact(_ store: Store, _ expected: KeyRenewal?) async throws -> KeyRenewal.Fact {
+            let current = try XCTUnwrap(store.renewalOwner(.ivpn))
+            let claim = try XCTUnwrap(store.reserveRenewal(current, expecting: expected, engine: [1]))
+            defer { store.releaseRenewal(claim) }
+            return await store.reconcileRenewal(claim) { [1] }
+        }
+        guard case .pending(let prepared) = await s.renewal(owner, .begin(Data([1])), engineEpoch: { [1] })
+        else { return XCTFail("No preparation") }
+        let local = try await fact(s, prepared)
+        let restored = try await fact(store(), prepared)
+        XCTAssertEqual(local, .preparedHere(prepared))
+        XCTAssertEqual(restored, .inherited(prepared))
+        guard case .pending(let sent) = await s.renewal(owner, .advance(prepared, .requested, Data([2])), engineEpoch: { [1] })
+        else { return XCTFail("No request record") }
+        let stale = try await fact(s, prepared)
+        let pending = try await fact(s, sent)
+        XCTAssertEqual(stale, .superseded)
+        XCTAssertEqual(pending, .inherited(sent))
+        guard case .pending(let ready) = await s.renewal(owner, .ready(sent, "replacement"))
+        else { return XCTFail("No receipt") }
+        let before = try await fact(store(), ready)
+        XCTAssertEqual(before, .ready(ready))
+        let installed = await s.installRenewal(owner, ready)
+        XCTAssertTrue(installed)
+        let after = try await fact(store(), ready)
+        XCTAssertEqual(after, .installed(ready))
+        let savedKey = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        let locked = try await fact(s, ready)
+        key.withLock { $0 = savedKey }
+        XCTAssertEqual(locked, .unavailable)
+        s.account("ivpn", "different")
+        await settle()
+        let foreign = try await fact(s, nil)
+        XCTAssertEqual(foreign, .unavailable)
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    func testRenewalCannotAcknowledgeARequestAcrossAnEngineChange() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        var epoch = [1]
+        guard case .pending(let prepared) = await s.renewal(owner, .begin(Data([1])), engineEpoch: { epoch })
+        else { return XCTFail("No preparation") }
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        let restart = Task { @MainActor in
+            epoch = [2]
+            release.signal()
+        }
+        let request = KeyRenewal.Change.advance(prepared, .requested, Data([2]))
+        let result = await s.renewal(owner, request, engineEpoch: { epoch })
+        await restart.value
+        XCTAssertEqual(result, .unavailable)
+        guard case .pending(let sent) = await s.renewal(owner) else { return XCTFail("Lost request") }
+        XCTAssertEqual(sent.phase, .requested)
+        let retry = await s.renewal(owner, request, engineEpoch: { epoch })
+        XCTAssertEqual(retry, .unavailable)
+        let held = try XCTUnwrap(s.reserveRenewal(owner, expecting: sent, engine: epoch))
+        defer { s.releaseRenewal(held) }
+        let fact = await s.reconcileRenewal(held) { epoch }
+        XCTAssertEqual(fact, .inherited(sent))
+    }
+
+    func testFailedRenewalWriteConsumesPreparation() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        guard case .pending(let note) = await s.renewal(owner, .begin(Data([1])))
+        else { return XCTFail("No preparation") }
+        let request = KeyRenewal.Change.advance(note, .requested, Data([2]))
+        try readOnly(true)
+        let first = await s.renewal(owner, request)
+        try readOnly(false)
+        let replay = await s.renewal(owner, request)
+        let kept = await s.renewal(owner)
+        XCTAssertEqual(first, .unavailable)
+        XCTAssertEqual(replay, .unavailable)
+        XCTAssertEqual(kept, .pending(note))
+    }
+
+    func testCancelledCleanupCannotReactivateARestoredPreparation() async throws {
+        let task = Mutex<Task<KeyRenewal.State, Never>?>(nil)
+        let vault = Sealed(dir: dir) { [key] in
+            task.withLock { $0?.cancel() }
+            return key.withLock { $0 }
+        }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        guard case .pending(let prepared) = await s.renewal(owner, .begin(Data([1])))
+        else { return XCTFail("No preparation") }
+        let file = dir.appending(path: owner.provider.file)
+        let saved = try Data(contentsOf: file)
+        let cleanup = Task { @MainActor in await s.renewal(owner, .finish(prepared)) }
+        task.withLock { $0 = cleanup }
+        let result = await cleanup.value
+        task.withLock { $0 = nil }
+        XCTAssertTrue(cleanup.isCancelled)
+        XCTAssertEqual(result, .unavailable)
+        XCTAssertFalse(exists(owner.provider.file))
+        try saved.write(to: file)
+        let request = await s.renewal(owner, .advance(prepared, .requested, Data([2])))
+        XCTAssertEqual(request, .unavailable)
+        XCTAssertEqual(try Data(contentsOf: file), saved)
+    }
+
+    func testCancellationDuringPreparationLeavesOnlyRecoveryEvidence() async throws {
+        let task = Mutex<Task<KeyRenewal.State, Never>?>(nil)
+        let vault = Sealed(dir: dir) { [key] in
+            task.withLock { $0?.cancel() }
+            return key.withLock { $0 }
+        }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let begin = Task { @MainActor in await s.renewal(owner, .begin(Data([1]))) }
+        task.withLock { $0 = begin }
+        let result = await begin.value
+        task.withLock { $0 = nil }
+        XCTAssertTrue(begin.isCancelled)
+        XCTAssertEqual(result, .unavailable)
+        guard case .pending(let prepared) = await s.renewal(owner) else { return XCTFail("No evidence") }
+        let request = await s.renewal(owner, .advance(prepared, .requested, Data([2])))
+        XCTAssertEqual(request, .unavailable)
+        let after = await s.renewal(owner)
+        XCTAssertEqual(after, .pending(prepared))
+    }
+
+    func testRenewalObservationCannotOutliveForgetOrPermitConcurrentInstallation() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let claim = try XCTUnwrap(s.reserveRenewal(owner, expecting: ready, engine: [1]))
+        defer { s.releaseRenewal(claim) }
+        let install = await s.installRenewal(owner, ready)
+        XCTAssertFalse(install)
+        XCTAssertEqual(store().accounts["ivpn"], "initial")
+        let gate = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { gate.wait() }
+        let erase = Task { @MainActor in
+            gate.signal()
+            return await s.forgetAll()
+        }
+        let result = await s.reconcileRenewal(claim) { [1] }
+        let erased = await erase.value
+        XCTAssertTrue(erased)
+        XCTAssertEqual(result, .superseded)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testVerifiedInstallationSurvivesAnEngineChangeWithoutContinuing() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        var epoch = [1]
+        let gate = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { gate.wait() }
+        let restart = Task { @MainActor in
+            epoch = [2]
+            gate.signal()
+        }
+        let result = await s.installRenewal(owner, ready, engineEpoch: { epoch })
+        await restart.value
+        XCTAssertEqual(result, .superseded)
+        XCTAssertEqual(s.accounts["ivpn"], "replacement")
+        XCTAssertEqual(s.accounts, store().accounts)
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    func testCancelledInstallationWaitingForTheFileQueueKeepsTheOriginal() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let gate = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { gate.wait() }
+        let install = Task { @MainActor in
+            await s.installRenewal(owner, ready, engineEpoch: { [1] })
+        }
+        let cancel = Task { @MainActor in
+            install.cancel()
+            gate.signal()
+        }
+        let result = await install.value
+        await cancel.value
+        XCTAssertEqual(result, .unverified)
+        XCTAssertEqual(s.accounts["ivpn"], "initial")
+        XCTAssertEqual(s.accounts, store().accounts)
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    func testSingleSignOutRetiresOnlyItsOwnConfirmedRecord() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        s.account("airvpn", "other")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let other = try XCTUnwrap(s.renewalOwner(.airvpn))
+        guard case .pending = await s.renewal(owner, .begin(Data([1]))),
+              case .pending(let saved) = await s.renewal(other, .begin(Data([2])))
+        else { return XCTFail("No records") }
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertFalse(exists(owner.provider.file))
+        let reopened = store()
+        XCTAssertEqual(reopened.accounts, ["airvpn": "other"])
+        let current = try XCTUnwrap(reopened.renewalOwner(.airvpn))
+        let kept = await reopened.renewal(current)
+        XCTAssertEqual(kept, .pending(saved))
+    }
+
+    func testSignedOutReplacementDropsItsOwnVerifiedReceipt() async throws {
+        let s = store()
+        let (owner, ready) = try await readyAccount(s)
+        let installed = await s.installRenewal(owner, ready)
+        XCTAssertTrue(installed)
+        XCTAssertTrue(exists(owner.provider.file))
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testRetryOfFailedSignOutRetiresTheExactPendingRecord() async throws {
+        let s = store()
+        let (owner, _) = try await readyAccount(s)
+        try readOnly(true)
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(s.unsaved)
+        XCTAssertTrue(exists(owner.provider.file))
+        try readOnly(false)
+        XCTAssertEqual(store().accounts["ivpn"], "initial")
+        s.retrySave()
+        await settle()
+        XCTAssertFalse(s.unsaved)
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testSignOutCannotRemoveAnInheritedOrReplacedRenewal() async throws {
+        let s = store()
+        let (owner, _) = try await readyAccount(s)
+        let note = dir.appending(path: owner.provider.file)
+        let old = try Data(contentsOf: note)
+        let reopened = store()
+        reopened.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: note), old)
+        reopened.account("ivpn", "initial")
+        await settle()
+        let fresh = try XCTUnwrap(reopened.renewalOwner(.ivpn))
+        let replacement = await reopened.renewal(fresh, .begin(Data([2])))
+        XCTAssertEqual(replacement, .unavailable)
+        reopened.account("ivpn", nil)
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: note), old)
+        let erased = await reopened.forgetAll()
+        XCTAssertTrue(erased)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testSignOutNeverRetriesAnOlderRemovalAgainstANewRecord() async throws {
+        let s = store()
+        let (owner, old) = try await readyAccount(s)
+        try readOnly(true)
+        s.account("ivpn", nil)
+        await settle()
+        try readOnly(false)
+        XCTAssertTrue(s.unsaved)
+        let other = store()
+        let next = try XCTUnwrap(other.renewalOwner(.ivpn))
+        let installed = await other.installRenewal(next, old)
+        XCTAssertTrue(installed)
+        let adopted = try XCTUnwrap(other.renewalOwner(.ivpn))
+        let removed = await other.renewal(adopted, .finish(old))
+        XCTAssertEqual(removed, .missing)
+        other.account("ivpn", "initial")
+        await settle()
+        let login = try XCTUnwrap(other.renewalOwner(.ivpn))
+        guard case .pending(let newer) = await other.renewal(login, .begin(Data([7])))
+        else { return XCTFail("No newer record") }
+        XCTAssertNotEqual(newer.id, old.id)
+        let file = dir.appending(path: owner.provider.file)
+        let bytes = try Data(contentsOf: file)
+        s.retrySave()
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testSignOutWithFailedDirectorySyncRetainsTheReceipt() async throws {
+        let sync = Mutex(true)
+        let vault = Sealed(dir: dir, sync: { sync.withLock { $0 } }) { [key] in key.withLock { $0 } }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let (owner, _) = try await readyAccount(s)
+        let file = dir.appending(path: owner.provider.file)
+        let bytes = try Data(contentsOf: file)
+        sync.withLock { $0 = false }
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        sync.withLock { $0 = true }
+        s.account("ivpn", "initial")
+        await settle()
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testUnconfirmedReceiptAndUnlinkNeverReturnSuccess() async throws {
+        let sync = Mutex(true)
+        let vault = Sealed(dir: dir, sync: { sync.withLock { $0 } }) { [key] in key.withLock { $0 } }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        s.account("airvpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+        sync.withLock { $0 = false }
+        let uncertain = await s.renewal(owner, .begin(Data([1])))
+        XCTAssertEqual(uncertain, .unavailable)
+        sync.withLock { $0 = true }
+        guard case .pending(let note) = await s.renewal(owner) else { return XCTFail("Evidence missing") }
+        let advance = await s.renewal(owner, .advance(note, .requested, Data([2])))
+        XCTAssertEqual(advance, .unavailable)
+        let file = dir.appending(path: owner.provider.file)
+        let partial = Sealed(dir: dir, sync: { FileManager.default.fileExists(atPath: file.path) }) { [key] in key.withLock { $0 } }
+        let restored = Store(dir: dir, vault: partial, defaults: defaults)
+        let login = try XCTUnwrap(restored.renewalOwner(.airvpn))
+        let result = await restored.renewal(login, .finish(note))
+        XCTAssertEqual(result, .unavailable)
+        XCTAssertFalse(exists(owner.provider.file))
+        guard case .pending(let next) = await s.renewal(owner, .begin(Data([2])))
+        else { return XCTFail("No new record") }
+        let retry = await restored.renewal(login, .finish(note))
+        XCTAssertEqual(retry, .unavailable)
+        let kept = await s.renewal(owner)
+        XCTAssertEqual(kept, .pending(next))
+    }
+
+    func testChangedReceiptBetweenSignOutAndUnlinkIsPreserved() async throws {
+        let path = dir.appending(path: KeyRenewal.Provider.ivpn.file)
+        let before = Mutex<Data?>(nil)
+        let accountFile = dir.appending(path: "accounts.bin")
+        let vault = Sealed(dir: dir, sync: {
+            let swap = before.withLock { old -> Bool in
+                guard let bytes = old, (try? Data(contentsOf: accountFile)) != bytes else { return false }
+                old = nil
+                return true
+            }
+            if swap { try? Data([3, 4]).write(to: path, options: .atomic) }
+            return true
+        }) { [key] in key.withLock { $0 } }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        _ = try await readyAccount(s)
+        let bytes = try Data(contentsOf: accountFile)
+        before.withLock { $0 = bytes }
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(store().accounts.isEmpty)
+        XCTAssertEqual(try Data(contentsOf: path), Data([3, 4]))
+    }
+
+    func testUnsyncedReplacementStaysUnconfirmedUntilReadBack() async throws {
+        let sync = Mutex(true)
+        let vault = Sealed(dir: dir, sync: { sync.withLock { $0 } }) { [key] in key.withLock { $0 } }
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let (owner, ready) = try await readyAccount(s)
+        sync.withLock { $0 = false }
+        let first = await s.installRenewal(owner, ready)
+        XCTAssertFalse(first)
+        XCTAssertEqual(s.accounts["ivpn"], "initial")
+        XCTAssertTrue(exists(owner.provider.file))
+        XCTAssertEqual(store().accounts["ivpn"], "replacement")
+        let stillPending = await s.installRenewal(owner, ready)
+        XCTAssertFalse(stillPending)
+        sync.withLock { $0 = true }
+        let confirmed = await s.installRenewal(owner, ready)
+        XCTAssertTrue(confirmed)
+        XCTAssertEqual(s.accounts["ivpn"], "replacement")
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    func testSingleSignOutKeepsEvidenceIfAccountWasAlreadyAbsentOnDisk() async throws {
+        let s = store()
+        let (owner, _) = try await readyAccount(s)
+        let vault = Sealed(dir: dir) { [key] in key.withLock { $0 } }
+        XCTAssertTrue(vault.write("accounts.bin", try JSONEncoder().encode([String: String]())))
+        s.account("ivpn", nil)
+        await settle()
+        XCTAssertTrue(exists(owner.provider.file))
+    }
+
+    private func idleRenewal(_ epoch: [Int] = [1, 0, 0]) -> KeyRenewal.Admission? {
+        .init(epoch: epoch, phase: .off, testing: false, busy: false, erasing: false)
+    }
+
+    private func airForObservation(owned: Bool, key: String = String(repeating: "a", count: 64),
+                                   id: String = "current") throws -> String {
+        let account = KeyAccount(privateKey: "synthetic", address: [], dns: [], port: 0, mtu: 0,
+                                 apiKey: key, deviceId: id, ownDevice: owned)
+        return String(decoding: try JSONEncoder().encode(account), as: UTF8.self)
+    }
+
+    func testKeyObservationReportsRestoredEvidenceWithoutWriting() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let air = AirCleanup(vault: Sealed(dir: dir, key: { [key] in key.withLock { $0 } }))
+        let login = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let missing = await s.observeRenewal(login, air: air) { self.idleRenewal() }
+        XCTAssertEqual(missing, .absent)
+        XCTAssertFalse(exists(login.provider.file))
+        guard case .pending(let prepared) = await s.renewal(login, .begin(Data([1])), engineEpoch: { [1, 0, 0] })
+        else { return XCTFail("No preparation") }
+        let restored = store()
+        let owner = try XCTUnwrap(restored.renewalOwner(.ivpn))
+        let file = dir.appending(path: owner.provider.file)
+        let account = dir.appending(path: "accounts.bin")
+        let bytes = try Data(contentsOf: file), identity = try Data(contentsOf: account)
+        let here = await s.observeRenewal(login, expecting: prepared, air: air) { self.idleRenewal() }
+        XCTAssertEqual(here, .preparedHere(prepared))
+        let fact = await restored.observeRenewal(owner, expecting: prepared, air: air) { self.idleRenewal() }
+        XCTAssertEqual(fact, .inherited(prepared))
+        let saved = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        let locked = await restored.observeRenewal(owner, air: air) { self.idleRenewal() }
+        key.withLock { $0 = saved }
+        XCTAssertEqual(locked, .unavailable)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertEqual(try Data(contentsOf: account), identity)
+        restored.account("ivpn", "foreign")
+        await settle()
+        let other = try XCTUnwrap(restored.renewalOwner(.ivpn))
+        let foreign = await restored.observeRenewal(other, air: air) { self.idleRenewal() }
+        XCTAssertEqual(foreign, .unavailable)
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+    }
+
+    func testObservationRequiresAnIdleConnectionAndStableSetup() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let air = AirCleanup(vault: Sealed(dir: dir, key: { [key] in key.withLock { $0 } }))
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        for phase in [Snapshot.Phase.on, .connecting, .paused] {
+            XCTAssertNil(KeyRenewal.Admission(epoch: [1], phase: phase, testing: false, busy: false, erasing: false))
+        }
+        XCTAssertNil(KeyRenewal.Admission(epoch: [1], phase: .off, testing: true, busy: false, erasing: false))
+        XCTAssertNil(KeyRenewal.Admission(epoch: [1], phase: .off, testing: false, busy: true, erasing: false))
+        XCTAssertNil(KeyRenewal.Admission(epoch: [1], phase: .off, testing: false, busy: false, erasing: true))
+        defaults.set(["active": true], forKey: "pause")
+        let paused = await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+        XCTAssertEqual(paused, .unavailable)
+        XCTAssertEqual(defaults.dictionary(forKey: "pause")?.count, 1)
+        defaults.removeObject(forKey: "pause")
+        var epoch = [1]
+        for edit in 0..<4 {
+            let release = DispatchSemaphore(value: 0)
+            FileWork.shared.submit { _ = release.wait(timeout: .now() + .seconds(5)) }
+            let change = Task { @MainActor in
+                defer { release.signal() }
+                if edit == 0 { epoch = [2] }
+                if edit == 1 { s.renewStamp() }
+                if edit == 2 { s.extensionWipePending = true }
+                if edit == 3 { defaults.removeObject(forKey: "setupStamp") }
+            }
+            let fact = await s.observeRenewal(owner, air: air) { self.idleRenewal(epoch) }
+            await change.value
+            XCTAssertEqual(fact, .superseded)
+            if edit == 2 { s.extensionWipePending = false }
+        }
+        XCTAssertNil(defaults.string(forKey: "setupStamp"))
+        let missingSeed = await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+        XCTAssertEqual(missingSeed, .unavailable)
+        XCTAssertNil(defaults.string(forKey: "setupStamp"))
+    }
+
+    func testObservationRequiresOwnedAirDeviceAndNoCleanupClaim() async throws {
+        let s = store()
+        let air = AirCleanup(vault: Sealed(dir: dir, key: { [key] in key.withLock { $0 } }))
+        let item = AirCleanup.Record(key: String(repeating: "a", count: 64), id: "current")
+        let malformed = try [
+            "unreadable",
+            airForObservation(owned: false),
+            airForObservation(owned: true, key: String(repeating: "f", count: 63)),
+            airForObservation(owned: true, key: String(repeating: "g", count: 64)),
+            airForObservation(owned: true, id: " \n"),
+        ]
+        for value in malformed {
+            s.account("airvpn", value)
+            await settle()
+            let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+            let fact = await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+            XCTAssertEqual(fact, .unavailable)
+        }
+        s.account("airvpn", try airForObservation(owned: true))
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+        try await air.add(item)
+        await air.release(item)
+        let batch = try await air.owed(excluding: [])
+        let collision = await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+        XCTAssertEqual(collision, .unavailable)
+        let claim = try XCTUnwrap(batch.first)
+        let started = await air.start(claim)
+        XCTAssertTrue(started)
+        _ = try await air.complete(claim, removed: false, refused: false)
+        let available = await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+        XCTAssertEqual(available, .absent)
+        let owed = try await air.owed(excluding: [])
+        XCTAssertEqual(owed.map(\.item), [item])
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testAirObservationRechecksAccountAfterARead() async throws {
+        let item = AirCleanup.Record(key: String(repeating: "a", count: 64), id: "current")
+        for change in 0..<3 {
+            let reading = AsyncStream<Void>.makeStream()
+            let release = DispatchSemaphore(value: 0)
+            let armed = Mutex(false)
+            let vault = Sealed(dir: dir) { [key] in
+                if armed.withLock({ active in defer { active = false }; return active }) {
+                    reading.continuation.finish()
+                    _ = release.wait(timeout: .now() + .seconds(5))
+                }
+                return key.withLock { $0 }
+            }
+            let s = Store(dir: dir, vault: vault, defaults: defaults)
+            let air = AirCleanup(vault: vault)
+            let blob = try airForObservation(owned: true)
+            s.account("airvpn", blob)
+            await settle()
+            let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+            armed.withLock { $0 = true }
+            let read = Task { @MainActor in
+                defer { reading.continuation.finish() }
+                return await s.observeRenewal(owner, air: air) { self.idleRenewal() }
+            }
+            for await _ in reading.stream {}
+            let competing = await air.reserveRenewal(item)
+            XCTAssertNil(competing)
+            XCTAssertNil(s.reserveRenewal(owner, expecting: nil, engine: [1]))
+            var nextStore: KeyRenewal.Reservation?
+            var nextAir: AirCleanup.Claim?
+            if change == 0 { read.cancel() }
+            if change == 1 {
+                s.account("airvpn", blob)
+                if let current = s.renewalOwner(.airvpn) {
+                    nextStore = s.reserveRenewal(current, expecting: nil, engine: [1])
+                }
+                XCTAssertNotNil(nextStore)
+            }
+            if change == 2 {
+                _ = try? await air.beginForgetting()
+                let resumed = await air.resumeWrites()
+                XCTAssertTrue(resumed)
+                nextAir = await air.reserveRenewal(item)
+                XCTAssertNotNil(nextAir)
+            }
+            release.signal()
+            let result = await read.value
+            XCTAssertEqual(result, .superseded)
+            if let nextStore {
+                if let current = s.renewalOwner(.airvpn) {
+                    XCTAssertNil(s.reserveRenewal(current, expecting: nil, engine: [1]))
+                } else {
+                    XCTFail("Replacement login disappeared")
+                }
+                s.releaseRenewal(nextStore)
+            }
+            if let nextAir {
+                let stillOwned = await air.ownsRenewal(nextAir)
+                XCTAssertTrue(stillOwned)
+                await air.releaseRenewal(nextAir)
+            }
+            await settle()
+            let next = await air.reserveRenewal(item)
+            let fresh = try XCTUnwrap(next)
+            await air.releaseRenewal(fresh)
+            let current = try XCTUnwrap(s.renewalOwner(.airvpn))
+            let after = await s.observeRenewal(current, air: air) { self.idleRenewal() }
+            XCTAssertEqual(after, .absent)
+        }
+    }
+
+    func testIVPNObservationRechecksAccountAfterABlockedRead() async throws {
+        enum Change: String, CaseIterable {
+            case cancellation, identicalLogin, otherProviderSave, forgetAll
+        }
+
+        for change in Change.allCases {
+            let folder = dir.appending(path: change.rawValue)
+            let reading = AsyncStream<Bool>.makeStream()
+            let release = DispatchSemaphore(value: 0)
+            let armed = Mutex(false)
+            let timedOut = Mutex(false)
+            let vault = Sealed(dir: folder) { [key] in
+                if armed.withLock({ active in defer { active = false }; return active }) {
+                    reading.continuation.yield(true)
+                    if release.wait(timeout: .now() + .seconds(10)) == .timedOut {
+                        timedOut.withLock { $0 = true }
+                    }
+                }
+                return key.withLock { $0 }
+            }
+            let s = Store(dir: folder, vault: vault, defaults: defaults)
+            let air = AirCleanup(vault: vault)
+            let airSaved = await withCheckedContinuation { saved in
+                s.account("airvpn", "other") { saved.resume(returning: $0) }
+            }
+            let ivpnSaved = await withCheckedContinuation { saved in
+                s.account("ivpn", "initial") { saved.resume(returning: $0) }
+            }
+            XCTAssertTrue(airSaved && ivpnSaved)
+            let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+            let stamp = s.setupStamp
+            guard case .pending(let note) = await s.renewal(owner, .begin(Data([1])), engineEpoch: { [1, 0, 0] })
+            else { return XCTFail("No preparation for \(change)") }
+            let evidence = folder.appending(path: owner.provider.file)
+            let bytes = try Data(contentsOf: evidence)
+
+            armed.withLock { $0 = true }
+            var event = reading.stream.makeAsyncIterator()
+            let read = Task { @MainActor in
+                defer { reading.continuation.finish() }
+                return await s.observeRenewal(owner, expecting: note, air: air) { self.idleRenewal() }
+            }
+            defer { release.signal() }
+            let blocked = await event.next()
+            XCTAssertEqual(blocked, true, "Read did not reach the vault for \(change)")
+            XCTAssertNil(s.reserveRenewal(owner, expecting: note, engine: [1, 0, 0]))
+
+            switch change {
+            case .cancellation:
+                read.cancel()
+            case .identicalLogin:
+                s.account("ivpn", "initial")
+                XCTAssertNotEqual(s.renewalOwner(.ivpn), owner)
+            case .otherProviderSave:
+                // The bytes and IVPN owner stay the same. Only the account file version advances.
+                s.account("airvpn", "other")
+                XCTAssertEqual(s.renewalOwner(.ivpn), owner)
+                XCTAssertEqual(s.setupStamp, stamp)
+                XCTAssertFalse(s.unsaved)
+            case .forgetAll:
+                // Sign-out invalidates the reservation before rotating the stamp or waiting on FileWork.
+                s.onStamp = { release.signal() }
+                let erased = await s.forgetAll()
+                s.onStamp = nil
+                XCTAssertTrue(erased)
+            }
+            release.signal()
+            let result = await read.value
+            XCTAssertFalse(timedOut.withLock { $0 }, "Read timed out for \(change)")
+            XCTAssertEqual(result, .superseded, "\(change)")
+
+            if change == .forgetAll {
+                XCTAssertNil(s.renewalOwner(.ivpn))
+                XCTAssertFalse(FileManager.default.fileExists(atPath: evidence.path))
+            } else {
+                await FileWork.shared.drain()
+                XCTAssertEqual(try Data(contentsOf: evidence), bytes)
+                let current = try XCTUnwrap(s.renewalOwner(.ivpn))
+                let next = try XCTUnwrap(s.reserveRenewal(current, expecting: note, engine: [1, 0, 0]))
+                s.releaseRenewal(next)
+            }
+        }
+    }
+
+    func testRenewalIntentSurvivesOnlyInItsSealedFile() async throws {
+        let s = store()
+        s.account("ivpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let accountFile = dir.appending(path: "accounts.bin")
+        let before = try Data(contentsOf: accountFile)
+        let data = Data(UUID().uuidString.utf8)
+        let created = await s.renewal(owner, .begin(data))
+        guard case .pending(let note) = created else { return XCTFail("missing intent") }
+        XCTAssertEqual(note.payload, data)
+        XCTAssertEqual(note.phase, .prepared)
+        XCTAssertFalse(try Data(contentsOf: dir.appending(path: owner.provider.file)).contains(data))
+        XCTAssertEqual(try Data(contentsOf: accountFile), before)
+        let again = store()
+        XCTAssertEqual(again.accounts, s.accounts)
+        let current = try XCTUnwrap(again.renewalOwner(.ivpn))
+        let found = await again.renewal(current)
+        XCTAssertEqual(found, created)
+        let stale = await again.renewal(owner)
+        XCTAssertEqual(stale, .unavailable)
+        let erased = await again.forgetAll()
+        XCTAssertTrue(erased)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testOnlyTheExpectedRenewalCanAdvanceOrFinish() async throws {
+        let s = store()
+        s.account("ivpn", "first")
+        s.account("airvpn", "second")
+        await settle()
+        let one = try XCTUnwrap(s.renewalOwner(.ivpn)), two = try XCTUnwrap(s.renewalOwner(.airvpn))
+        let a = Data([1]), b = Data([2])
+        let start = await s.renewal(one, .begin(a))
+        guard case .pending(let original) = start else { return XCTFail("missing intent") }
+        let other = await s.renewal(two, .begin(b))
+        guard case .pending(let foreign) = other else { return XCTFail("missing second intent") }
+        let duplicate = await s.renewal(one, .begin(b))
+        XCTAssertEqual(duplicate, .unavailable)
+        let wrong = await s.renewal(two, .finish(original))
+        XCTAssertEqual(wrong, .unavailable)
+        let updated = await s.renewal(one, .advance(original, .requested, b))
+        guard case .pending(let sent) = updated else { return XCTFail("could not advance") }
+        XCTAssertEqual(sent.id, original.id)
+        XCTAssertEqual(sent.payload, b)
+        XCTAssertEqual(sent.phase, .requested)
+        for action in [KeyRenewal.Change.finish(original), .advance(original, .requested, b), .advance(sent, .prepared, a), .finish(foreign)] {
+            let refused = await s.renewal(one, action)
+            XCTAssertEqual(refused, .unavailable)
+        }
+        try readOnly(true)
+        let failed = await s.renewal(one, .finish(sent))
+        try readOnly(false)
+        XCTAssertEqual(failed, .unavailable)
+        let saved = await s.renewal(one)
+        XCTAssertEqual(saved, updated)
+        let done = await s.renewal(one, .finish(sent))
+        XCTAssertEqual(done, .missing)
+        let next = await s.renewal(one, .begin(a))
+        XCTAssertNotEqual(next, start)
+        let late = await s.renewal(one, .finish(sent))
+        XCTAssertEqual(late, .unavailable)
+        let unaffected = await s.renewal(two)
+        XCTAssertEqual(unaffected, other)
+    }
+
+    func testAirVpnRenewalCannotGoDirectlyFromPreparedToReady() async throws {
+        let s = store()
+        s.account("airvpn", "initial")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+        guard case .pending(let prepared) = await s.renewal(owner, .begin(Data([1])))
+        else { return XCTFail("No preparation") }
+        let result = await s.renewal(owner, .ready(prepared, "replacement"))
+        XCTAssertEqual(result, .unavailable)
+        let saved = await s.renewal(owner)
+        XCTAssertEqual(saved, .pending(prepared))
+    }
+
+    func testRenewalRequiresADurableAccountAndVerifiedRecord() async throws {
+        let s = store()
+        s.account("ivpn", "original")
+        await settle()
+        let start = KeyRenewal.Change.begin(Data([1]))
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        let path = dir.appending(path: owner.provider.file).path
+        let vault = Sealed(dir: dir) { [key] in
+            FileManager.default.fileExists(atPath: path) ? nil : key.withLock { $0 }
+        }
+        let locked = Store(dir: dir, vault: vault, defaults: defaults)
+        let ticket = try XCTUnwrap(locked.renewalOwner(.ivpn))
+        let unverified = await locked.renewal(ticket, start)
+        XCTAssertEqual(unverified, .unavailable)
+        XCTAssertTrue(exists(owner.provider.file))
+        let seen = await s.renewal(owner)
+        guard case .pending = seen else { return XCTFail("lost on failed read-back") }
+        try Data([0]).write(to: URL(fileURLWithPath: path))
+        let damaged = await s.renewal(owner, start)
+        XCTAssertEqual(damaged, .unavailable)
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: path)), Data([0]))
+        try FileManager.default.removeItem(atPath: path)
+        try readOnly(true)
+        let refused = await s.renewal(owner, start)
+        XCTAssertEqual(refused, .unavailable)
+        s.account("ivpn", "unsaved")
+        await settle()
+        try readOnly(false)
+        XCTAssertNil(s.renewalOwner(.ivpn))
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testRenewalSerializesCompetingWriters() async throws {
+        let s = store()
+        s.account("ivpn", "original")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.ivpn))
+        async let left = s.renewal(owner, .begin(Data([1])))
+        async let right = s.renewal(owner, .begin(Data([2])))
+        let replies = await [left, right]
+        let current = await s.renewal(owner)
+        guard case .pending(let first) = current else { return XCTFail("no winner") }
+        XCTAssertEqual(replies.filter { $0 == .unavailable }.count, 1)
+        XCTAssertEqual(replies.filter { $0 == current }.count, 1)
+        let request = await s.renewal(owner, .advance(first, .requested, first.payload))
+        guard case .pending(let sent) = request else { return XCTFail("missing dispatch") }
+        let receipt = await s.renewal(owner, .advance(sent, .observed, Data([3])))
+        guard case .pending(let seen) = receipt else { return XCTFail("missing observation") }
+        XCTAssertEqual(seen.phase, .observed)
+        let replay = await s.renewal(owner, .advance(seen, .requested, first.payload))
+        XCTAssertEqual(replay, .unavailable)
+        let late = await s.renewal(owner, .finish(sent))
+        XCTAssertEqual(late, .unavailable)
+        let again = store()
+        let fresh = try XCTUnwrap(again.renewalOwner(.ivpn))
+        let after = await again.renewal(fresh)
+        XCTAssertEqual(after, receipt)
+    }
+
+    func testRenewalQueuedBeforeAnIdenticalSignInIsNotAcknowledged() async throws {
+        let s = store()
+        s.account("airvpn", "same")
+        await settle()
+        let owner = try XCTUnwrap(s.renewalOwner(.airvpn))
+        let release = DispatchSemaphore(value: 0)
+        FileWork.shared.submit { release.wait() }
+        // The current main-actor task submits the journal write before it yields to the sign-out.
+        let replacement = Task { @MainActor in
+            s.account("airvpn", nil)
+            s.account("airvpn", "same")
+            release.signal()
+        }
+        let result = await s.renewal(owner, .begin(Data([1])))
+        await replacement.value
+        XCTAssertEqual(result, .unavailable)
+        await settle()
+        XCTAssertNotEqual(owner, s.renewalOwner(.airvpn))
+        let forgotten = await s.forgetAll()
+        XCTAssertTrue(forgotten)
+        XCTAssertFalse(exists(owner.provider.file))
+    }
+
+    func testRenewalRejectsSupersededAccountsAndForget() async throws {
+        let s = store()
+        s.account("airvpn", "same")
+        await settle()
+        let old = try XCTUnwrap(s.renewalOwner(.airvpn))
+        s.account("airvpn", nil)
+        s.account("airvpn", "same")
+        let start = KeyRenewal.Change.begin(Data([1]))
+        let late = await s.renewal(old, start)
+        XCTAssertEqual(late, .unavailable)
+        await settle()
+        let current = try XCTUnwrap(s.renewalOwner(.airvpn))
+        s.account("ivpn", "unrelated")
+        await settle()
+        let saved = await s.renewal(current, start)
+        guard case .pending = saved else { return XCTFail("unrelated account invalidated renewal") }
+        s.account("airvpn", "different")
+        await settle()
+        let replacement = try XCTUnwrap(s.renewalOwner(.airvpn))
+        let stale = await s.renewal(replacement, start)
+        XCTAssertEqual(stale, .unavailable)
+        let gone = await s.forgetAll()
+        XCTAssertTrue(gone)
+        let after = await s.renewal(replacement, start)
+        XCTAssertEqual(after, .unavailable)
+        XCTAssertFalse(exists(old.provider.file))
+    }
+
+    func testNodeTestRequiresVerifiedExclusiveRecoveryNote() throws {
+        let s = store()
+        XCTAssertEqual(s.nodeTestNote(), .missing)
+        let first = try XCTUnwrap(s.beginNodeTest())
+        guard case .recorded = first else { return XCTFail("No recovery token") }
+        XCTAssertTrue(defaults.bool(forKey: "tsTestNode"))
+        let relaunched = store()
+        XCTAssertTrue(relaunched.tsTestNode)
+        XCTAssertEqual(relaunched.nodeTestNote(), first)
+        XCTAssertNil(relaunched.beginNodeTest())
+        XCTAssertFalse(relaunched.clearNodeTest(.legacy))
+        XCTAssertTrue(relaunched.clearNodeTest(first))
+        XCTAssertTrue(relaunched.clearNodeTest(first))
+        XCTAssertFalse(relaunched.tsTestNode)
+        let next = try XCTUnwrap(relaunched.beginNodeTest())
+        XCTAssertNotEqual(first, next)
+        XCTAssertFalse(relaunched.clearNodeTest(first), "a late restore cannot clear another test")
+        XCTAssertEqual(relaunched.nodeTestNote(), next)
+        relaunched.forgetNodeTest()
+        XCTAssertEqual(store().nodeTestNote(), .missing)
+
+        defaults.set(true, forKey: "tsTestNode")
+        XCTAssertEqual(s.nodeTestNote(), .legacy)
+        XCTAssertNil(s.beginNodeTest())
+        XCTAssertTrue(s.clearNodeTest(.legacy))
+        let saved = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        XCTAssertNil(s.beginNodeTest(), "failed write")
+        XCTAssertFalse(s.tsTestNode)
+        key.withLock { $0 = saved }
+        let path = dir.appending(path: "ts-test.bin").path
+        let vault = Sealed(dir: dir) { [key] in
+            FileManager.default.fileExists(atPath: path) ? nil : key.withLock { $0 }
+        }
+        let interrupted = Store(dir: dir, vault: vault, defaults: defaults)
+        XCTAssertNil(interrupted.beginNodeTest(), "failed verification must prevent a switch")
+        XCTAssertTrue(interrupted.tsTestNode)
+        XCTAssertEqual(interrupted.nodeTestNote(), .unreadable)
+        guard case .recorded = store().nodeTestNote() else { return XCTFail("unverified note was deleted") }
+    }
+
+    func testNodeTestRefusesUnsyncedRecoveryNote() throws {
+        let durable = Mutex(false)
+        let syncCalls = Mutex(0)
+        let vault = Sealed(dir: dir, sync: {
+            syncCalls.withLock { $0 += 1 }
+            return durable.withLock { $0 }
+        }, key: { [key] in key.withLock { $0 } })
+        let s = Store(dir: dir, vault: vault, defaults: defaults)
+        let saved = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        XCTAssertNil(s.beginNodeTest())
+        XCTAssertEqual(syncCalls.withLock { $0 }, 0, "A failed write must never reach the directory sync")
+        key.withLock { $0 = saved }
+
+        XCTAssertNil(s.beginNodeTest(), "A readable but unsynced note must not authorize a switch")
+        XCTAssertEqual(syncCalls.withLock { $0 }, 2, "Write and confirm both use this store's vault")
+        XCTAssertEqual(s.nodeTestNote(), .missing, "The failed attempt releases its own note")
+
+        durable.withLock { $0 = true }
+        let note = try XCTUnwrap(s.beginNodeTest())
+        XCTAssertEqual(store().nodeTestNote(), note)
+    }
+
+    func testUnreadableNodeTestNeverLooksMissing() throws {
+        let s = store(), file = dir.appending(path: "ts-test.bin"), fm = FileManager.default
+        let note = try XCTUnwrap(s.beginNodeTest())
+        defaults.removeObject(forKey: "tsTestNode")
+        try Data("invalid".utf8).write(to: file)
+        XCTAssertTrue(store().tsTestNode)
+        XCTAssertEqual(s.nodeTestNote(), .unreadable)
+        XCTAssertNil(s.beginNodeTest())
+        XCTAssertFalse(s.clearNodeTest(note))
+        XCTAssertTrue(exists("ts-test.bin"))
+        defaults.set(true, forKey: "tsTestNode")
+        XCTAssertTrue(s.clearNodeTest(.unreadable), "A confirmed restore can retire a damaged regular note")
+        XCTAssertFalse(s.tsTestNode)
+        XCTAssertEqual(store().nodeTestNote(), .missing)
+        let next = try XCTUnwrap(s.beginNodeTest(), "Recovery allows another test")
+        XCTAssertFalse(s.clearNodeTest(.unreadable), "An older restore cannot clear a new readable note")
+        XCTAssertTrue(s.clearNodeTest(next))
+
+        try fm.createDirectory(at: file, withIntermediateDirectories: false)
+        XCTAssertEqual(s.nodeTestNote(), .unreadable)
+        XCTAssertFalse(s.clearNodeTest(.unreadable))
+        s.forgetNodeTest()
+        XCTAssertTrue(exists("ts-test.bin"))
+        try fm.removeItem(at: file)
+        try fm.createSymbolicLink(at: file, withDestinationURL: dir.appending(path: "absent"))
+        XCTAssertEqual(s.nodeTestNote(), .unreadable)
+        XCTAssertNil(s.beginNodeTest())
+        XCTAssertFalse(s.clearNodeTest(.unreadable))
+        s.forgetNodeTest()
+        XCTAssertNoThrow(try fm.destinationOfSymbolicLink(atPath: file.path))
+    }
+
     /// Every change of the setup renews its stamp, and tells; a change to nothing leaves it. The stamp survives a relaunch.
     func testEveryChangeRenewsTheSetupStampAndOnlyAChange() {
         let s = store()
@@ -150,6 +3397,31 @@ final class StoreTests: XCTestCase {
         XCTAssertNotEqual(s.setupStamp, second)
         XCTAssertEqual(told, 2)
         XCTAssertEqual(store().setupStamp, s.setupStamp)
+    }
+
+    func testBrowserSetupKeyRemovalInvalidatesThePreviousSetupStamp() async {
+        let s = store()
+        s.update {
+            $0.home.tailscale = true
+            $0.home.tsAuthKey = "fixture-pending-key"
+        }
+        let prior = s.setupStamp
+        var noted: String?
+        s.onStamp = { [weak s] in noted = s?.setupStamp }
+        XCTAssertEqual(SetupStamp.unattended(sealed: prior, fallbackCopy: false,
+                                             noted: .stamp(prior), hasFallback: false), .sealed)
+
+        s.update { TailscaleBrowserSetup.prepare(in: &$0) }
+        XCTAssertTrue(s.setup.home.tailscale)
+        XCTAssertNil(s.setup.home.tsAuthKey)
+        XCTAssertNotEqual(s.setupStamp, prior)
+        XCTAssertEqual(noted, s.setupStamp)
+        XCTAssertEqual(SetupStamp.unattended(sealed: prior, fallbackCopy: false,
+                                             noted: .stamp(s.setupStamp), hasFallback: false), .refused)
+        await settle()
+        let reopened = store()
+        XCTAssertNil(reopened.setup.home.tsAuthKey)
+        XCTAssertEqual(reopened.setupStamp, s.setupStamp)
     }
 
     /// A domain on offer is withdrawn alone: the domain accepted before stays.
@@ -883,6 +4155,24 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(exists("accounts.bin.bad"))
     }
 
+    /// Whoever must act before a held file's contents are used (Proton's lists, before a takeover reads the accounts) is
+    /// told inside `reloadHeld`, once, and not when nothing came back.
+    func testHeldFilesComingBackAreToldBeforeTheCallerUsesThem() async throws {
+        _ = await signedIn()
+        let real = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        let locked = store()
+        var told: [[String: String]] = []
+        locked.heldReloaded = { told.append(locked.accounts) }
+        XCTAssertEqual(locked.reloadHeld(), [])
+        XCTAssertTrue(told.isEmpty)
+        key.withLock { $0 = real }
+        locked.reloadHeld()
+        XCTAssertEqual(told, [["mullvad": "A"]])
+        locked.reloadHeld()
+        XCTAssertEqual(told.count, 1)
+    }
+
     /// What the widgets read (`setupStandIn`) is observed: once the keychain answers and the stand-in is gone, whoever
     /// watched it is told, even where no other field changed.
     func testTheStandInStateIsObserved() async throws {
@@ -1094,6 +4384,264 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(store().setup.apps["com.blocked"], BLOCK)
     }
 
+    func testProviderSignOutCannotSealDirectFallbackWithSavedBlocks() async throws {
+        let s = store()
+        s.account("ivpn", "first account fixture")
+        s.account("mullvad", "second account fixture")
+        s.update {
+            $0.apps["com.example.blocked"] = BLOCK
+            $0.sites["blocked.example"] = BLOCK
+        }
+        s.account("ivpn", nil)
+        XCTAssertEqual(Set(s.accounts.keys), ["mullvad"])
+        // The signed-out copy was dropped and macOS refused to save Connect on Demand off.
+        let empty = Lifecycle.Engine(running: nil, durable: nil, foreign: false, startable: false, fallback: false)
+        XCTAssertTrue(Lifecycle.fallbackNeeded(onDemand: true, engine: empty))
+        XCTAssertNil(s.fallbackScope, "Neither blocked traffic rule can be forwarded by a Direct fallback")
+        s.update { $0.sites = [:] }
+        XCTAssertNil(s.fallbackScope, "An app Block alone prevents a new Direct fallback")
+        s.update {
+            $0.apps = [:]
+            $0.sites["blocked.example"] = BLOCK
+        }
+        XCTAssertNil(s.fallbackScope, "A website Block alone prevents a new Direct fallback")
+        s.update { $0.sites = [:] }
+        let scope = try XCTUnwrap(s.fallbackScope)
+        let json = try Compiler.fallback(prefs: scope.prefs, selfPattern: "/unbraid")
+        XCTAssertTrue(ConfigVet.isFallback(try ConfigVet.check(json)))
+        await settle()
+    }
+
+    func testTailscaleSignOutClearsSavedCredentialsBeforeLogoutReturns() async {
+        let s = store()
+        s.update {
+            $0.home.tailscale = true
+            $0.home.tsAuthKey = "synthetic-key"
+            $0.home.tsEnrolled = "fixture-node"
+        }
+        await settle()
+        XCTAssertNotNil(store().setup.home.tsAuthKey)
+        XCTAssertNotNil(store().setup.home.tsEnrolled)
+
+        s.extensionWipePending = true
+        s.clearTailscaleSignOutCredentials()
+        // Quit drains saves at this point, with logout and disconnect still outstanding.
+        await FileWork.shared.drain()
+        let reopened = store()
+        XCTAssertTrue(reopened.extensionWipePending)
+        XCTAssertNil(reopened.setup.home.tsAuthKey)
+        XCTAssertNil(reopened.setup.home.tsEnrolled)
+        XCTAssertTrue(reopened.setup.tailscaleConfigured, "The ongoing logout can still see that Tailscale was configured")
+    }
+
+    func testTailscaleSignOutQueuesCredentialClearBeforeLogout() throws {
+        // The host-less target cannot instantiate the app model or talk to the VPN.
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/AppModel.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func changeTailscale(to credentials:"))
+        let erase = try XCTUnwrap(source.range(of: "vpn.requestErase()", range: start.upperBound..<source.endIndex))
+        let logout = try XCTUnwrap(source.range(of: "await leaveTailnet()", range: erase.upperBound..<source.endIndex))
+        XCTAssertTrue(source[erase.upperBound..<logout.lowerBound].contains("if credentials == nil { store.clearTailscaleSignOutCredentials() }"))
+    }
+
+    func testSignOutAllQueuesCredentialRemovalBeforeVPNStops() async {
+        let s = store()
+        s.account("mullvad", "fixture account")
+        s.update {
+            $0.home.tailscale = true
+            $0.home.tsAuthKey = "fixture-key"
+            $0.home.tsEnrolled = "fixture-node"
+        }
+        await settle()
+        let saved = store()
+        XCTAssertFalse(saved.accounts.isEmpty)
+        XCTAssertNotNil(saved.setup.home.tsAuthKey)
+        XCTAssertNotNil(saved.setup.home.tsEnrolled)
+
+        s.beginForgetAll()
+        XCTAssertNil(s.setup.home.tsAuthKey)
+        XCTAssertNil(s.setup.home.tsEnrolled)
+        XCTAssertTrue(s.setup.tailscaleConfigured)
+        XCTAssertFalse(s.accounts.isEmpty, "The active account stays available until the VPN stops")
+        // A separate provider sign-out can finish cleaning up unreadable copies during the wait.
+        await s.forgetBadCopies()
+        await FileWork.shared.drain()
+        let reopened = store()
+        XCTAssertTrue(reopened.accounts.isEmpty)
+        XCTAssertNil(reopened.setup.home.tsAuthKey)
+        XCTAssertNil(reopened.setup.home.tsEnrolled)
+        XCTAssertFalse(exists("setup.bin"))
+        XCTAssertFalse(exists("accounts.bin"))
+    }
+
+    func testQuitDuringUnansweredTailnetLogoutStopsVPNAndDeletesCredentials() async {
+        let saved = await signedIn()
+        saved.update { $0.home.tailscale = true }
+        await settle()
+        XCTAssertTrue(Store.credentialFiles.allSatisfy(exists))
+        saved.beginForgetAll()
+
+        let (requests, requested) = AsyncStream<Void>.makeStream()
+        let (replies, reply) = AsyncStream<Bool>.makeStream()
+        defer { reply.finish() }
+        var running = true
+        var onDemand = true
+        let work = SignOutAllLocalWork(
+            leaveTailnet: {
+                // The fake extension receives tailscaleLogout but never replies. Cancelling the
+                // wait returns nil, like the app's extension call does when cancelled.
+                requested.yield(())
+                requested.finish()
+                var answers = replies.makeAsyncIterator()
+                return await answers.next() ?? false
+            },
+            stop: {
+                XCTAssertTrue(self.exists("accounts.bin"), "Stop before deleting the active account")
+                onDemand = false
+                running = false
+            },
+            forget: {
+                XCTAssertFalse(running)
+                XCTAssertFalse(onDemand)
+                return await saved.forgetAll()
+            }
+        )
+        var request = requests.makeAsyncIterator()
+        _ = await request.next()
+        XCTAssertTrue(running)
+        XCTAssertTrue(onDemand)
+
+        let finished = await bounded(2) { await work.settleForQuit() }
+        XCTAssertTrue(finished, "Quit must finish local cleanup without an extension reply")
+        XCTAssertFalse(running)
+        XCTAssertFalse(onDemand)
+        XCTAssertTrue(Store.credentialFiles.allSatisfy { !exists($0) })
+        if finished {
+            let (loggedOut, erased) = await work.result.value
+            XCTAssertEqual(loggedOut, false)
+            XCTAssertTrue(erased)
+        }
+    }
+
+    func testSignOutAllQueuesRemovalBeforeWaitsAndJoinsQuitDrain() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/AppModel.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let drainStart = try XCTUnwrap(source.range(of: "func settleSignOuts() async {"))
+        let start = try XCTUnwrap(source.range(of: "func signOutAll() async {", range: drainStart.upperBound..<source.endIndex))
+        XCTAssertTrue(source[drainStart.upperBound..<start.lowerBound].contains("await signOutAllTask?.value"))
+
+        let end = try XCTUnwrap(source.range(of: "func protonSetup(", range: start.upperBound..<source.endIndex))
+        let signOut = source[start.upperBound..<end.lowerBound]
+        let firstWait = try XCTUnwrap(signOut.range(of: "await "))
+        XCTAssertTrue(signOut[..<firstWait.lowerBound].contains("store.beginForgetAll()"))
+        XCTAssertTrue(signOut.contains("signOutAllTask = task\n        await task.value"))
+        XCTAssertTrue(signOut.contains("leaveTailnet: { await self.leaveTailnet() }"))
+        XCTAssertTrue(signOut.contains("stop: { await self.vpn.disconnect() }"))
+        XCTAssertTrue(signOut.contains("await store.forgetAll()"))
+
+        let quit = try String(contentsOf: file.deletingLastPathComponent().appending(path: "UnbraidApp.swift"), encoding: .utf8)
+        let local = try XCTUnwrap(quit.range(of: "await AppModel.shared.settleSignOutAllForQuit()"))
+        XCTAssertTrue(quit[local.upperBound...].contains("await bounded(10) { await AppModel.shared.settleSignOuts() }"))
+    }
+
+    func testFallbackScopePreservesKnownPreferencesAndNewerAbsence() throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        var setup = Setup()
+        setup.prefs.killLevel = .home
+        setup.profileSalt = UUID().uuidString
+        XCTAssertTrue(vault.write("setup.bin", try Setup.trustedEncoder(includeProfileSalt: true).encode(setup)))
+        let known = store()
+        XCTAssertEqual(known.fallbackScope?.prefs.killLevel, .home)
+
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":99}"#.utf8)))
+        let newer = store()
+        XCTAssertTrue(newer.newerSetup)
+        XCTAssertNil(newer.fallbackScope)
+    }
+
+    func testFallbackScopeRequiresReadableSetup() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        var setup = Setup()
+        setup.prefs.killLevel = .home
+        setup.profileSalt = UUID().uuidString
+        XCTAssertTrue(vault.write("setup.bin", try Setup.trustedEncoder(includeProfileSalt: true).encode(setup)))
+
+        let real = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        let locked = store()
+        XCTAssertTrue(locked.isHeld)
+        XCTAssertFalse(locked.newerSetup)
+        XCTAssertNil(locked.fallbackScope, "An unread setup cannot supply fallback preferences")
+        key.withLock { $0 = real }
+        locked.reloadHeld()
+        let known = try XCTUnwrap(locked.fallbackScope)
+        XCTAssertEqual(known.prefs.killLevel, .home)
+
+        locked.update { $0.apps["fixture"] = DIRECT }
+        let newer = try XCTUnwrap(locked.fallbackScope)
+        XCTAssertEqual(newer.prefs, known.prefs)
+        XCTAssertNotEqual(newer, known, "A new setup revision supersedes a snapshot even with the same preferences")
+        await settle()
+
+        // Hold only accounts by refusing its recovery copy. The setup is still readable with its exact preferences.
+        let accountFile = dir.appending(path: "accounts.bin")
+        let badCopy = dir.appending(path: "accounts.bin.bad")
+        let missing = dir.appending(path: "missing-copy-target")
+        try Data("unread account fixture".utf8).write(to: accountFile)
+        // fileExists follows the dangling symlink, but copyItem still refuses the occupied destination.
+        try FileManager.default.createSymbolicLink(at: badCopy, withDestinationURL: missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badCopy.path))
+        XCTAssertThrowsError(try FileManager.default.copyItem(at: accountFile, to: badCopy))
+        let accountsHeld = store()
+        XCTAssertTrue(accountsHeld.isHeld)
+        XCTAssertFalse(accountsHeld.newerSetup)
+        XCTAssertEqual(accountsHeld.fallbackScope?.prefs.killLevel, .home)
+    }
+
+    func testFallbackScopeRefusesCorruptSetupWhenRecoveryCopyCannotBeKept() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.keyAvailable)
+        let setupFile = dir.appending(path: "setup.bin")
+        let badCopy = dir.appending(path: "setup.bin.bad")
+        let missing = dir.appending(path: "missing-copy-target")
+        let original = Data("unread setup fixture".utf8)
+        try original.write(to: setupFile)
+        try FileManager.default.createSymbolicLink(at: badCopy, withDestinationURL: missing)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: badCopy.path))
+        XCTAssertThrowsError(try FileManager.default.copyItem(at: setupFile, to: badCopy))
+        let target = try FileManager.default.destinationOfSymbolicLink(atPath: badCopy.path)
+        let s = store()
+        XCTAssertTrue(s.isHeld)
+        XCTAssertFalse(s.newerSetup)
+        XCTAssertNil(s.fallbackScope)
+
+        s.update { $0.apps["attempt"] = DIRECT }
+        s.retrySave()
+        await settle()
+
+        XCTAssertTrue(s.isHeld)
+        XCTAssertNil(s.fallbackScope)
+        XCTAssertEqual(try Data(contentsOf: setupFile), original)
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: badCopy.path), target)
+    }
+
+    func testStartFreshForgetsTheLocalTailscaleName() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":99,"routes":[{"id":"main"}],"defaultRoute":"main","apps":{},"sites":{},"opts":{}}"#.utf8)))
+        let s = store()
+        XCTAssertTrue(s.newerSetup)
+        s.update { $0.localTailscaleName = "synthetic-node" }
+        XCTAssertEqual(s.setup.localTailscaleName, "synthetic-node")
+        XCTAssertTrue(s.startFresh())
+        XCTAssertNil(s.setup.localTailscaleName)
+        await settle()
+        let reopened = store()
+        XCTAssertFalse(reopened.newerSetup, "the reopened store reads the fresh setup, not the newer one")
+        XCTAssertNil(reopened.setup.localTailscaleName)
+    }
+
     /// A setup saved by a newer unbraid is never read in part, copied as ".bad" or written over; accounts are as usual.
     /// Start Fresh keeps it as ".newer" and saves the default setup in its place.
     func testASetupFromANewerBuildIsNeverSavedOverUntilStartFresh() async throws {
@@ -1157,6 +4705,515 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(forgotten)
         XCTAssertFalse(exists("setup.bin.newer"))
         XCTAssertFalse(exists("networks.bin.newer"))
+    }
+
+    func testUnsupportedDNSRulesProtectEncryptedSetupAcrossUnlockAndRetry() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let setupFile = dir.appending(path: "setup.bin")
+        let priorBad = dir.appending(path: "setup.bin.bad")
+        let previousCopy = Data("existing fixture recovery copy".utf8)
+        let real = key.withLock { $0 }
+        let cases = [
+            #"{"version":2,"routes":[],"opts":{},"apps":{"saved":"DIRECT"},"prefs":{"dnsRules":[{"names":"lab","server":"192.0.2.1","via":"wg"}]}}"#,
+            #"{"version":"malformed","routes":[],"opts":{},"apps":{"saved":"DIRECT"},"home":{"subnets":true,"tsDns":{"routes":null}}}"#,
+        ]
+        for initiallyLocked in [false, true] {
+            for json in cases {
+                key.withLock { $0 = real }
+                XCTAssertTrue(vault.write("setup.bin", Data(json.utf8)))
+                let original = try Data(contentsOf: setupFile)
+                try previousCopy.write(to: priorBad)
+                if initiallyLocked { key.withLock { $0 = nil } }
+                let s = store()
+                XCTAssertEqual(s.isHeld, initiallyLocked)
+                XCTAssertEqual(s.newerSetup, !initiallyLocked)
+                if initiallyLocked {
+                    key.withLock { $0 = real }
+                    s.reloadHeld()
+                }
+                XCTAssertFalse(s.isHeld)
+                XCTAssertTrue(s.newerSetup)
+                XCTAssertTrue(s.setupStandIn)
+                XCTAssertFalse(s.widgetSetupReady)
+                XCTAssertNil(s.setup.apps["saved"], "Never adopt unsupported data as legacy routing")
+
+                s.update { $0.apps["attempt"] = DIRECT }
+                let finished = expectation(description: "an unsupported setup cannot confirm a save")
+                s.confirmSetup { ok in
+                    XCTAssertFalse(ok)
+                    finished.fulfill()
+                }
+                await fulfillment(of: [finished], timeout: 5)
+                s.retrySave()
+                await settle()
+
+                let reopened = store()
+                XCTAssertFalse(reopened.isHeld)
+                XCTAssertTrue(reopened.newerSetup)
+                XCTAssertFalse(reopened.widgetSetupReady)
+                XCTAssertEqual(try Data(contentsOf: setupFile), original)
+                XCTAssertEqual(try Data(contentsOf: priorBad), previousCopy)
+                XCTAssertFalse(exists("setup.bin.newer"))
+
+                let kept = dir.appending(path: "setup.bin.newer")
+                let fm = FileManager.default
+                try fm.createDirectory(at: kept, withIntermediateDirectories: false)
+                try Data("blocked copy target".utf8).write(to: kept.appending(path: "child"))
+                try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+                do {
+                    defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+                    XCTAssertFalse(reopened.startFresh())
+                    XCTAssertTrue(reopened.newerSetup)
+                    XCTAssertEqual(try Data(contentsOf: setupFile), original)
+                }
+
+                try fm.removeItem(at: kept)
+                XCTAssertTrue(reopened.startFresh())
+                await settle()
+                guard exists("setup.bin.newer") else {
+                    XCTFail("Start Fresh did not keep a copy of the original setup")
+                    continue
+                }
+                XCTAssertFalse(store().newerSetup)
+                XCTAssertEqual(try Data(contentsOf: kept), original)
+                XCTAssertEqual(try Data(contentsOf: priorBad), previousCopy)
+                try fm.removeItem(at: kept)
+            }
+        }
+    }
+
+    func testStartFreshDoesNotReplaceAChangedUnsupportedSetup() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let name = "setup.bin"
+        let file = dir.appending(path: name)
+        let recovery = dir.appending(path: name + ".newer")
+        let olderCopy = Data("existing fixture recovery copy".utf8)
+        let original = Data(#"{"prefs":{"dnsRules":[{"names":"lab","server":"192.0.2.1","via":"wg"}]}}"#.utf8)
+        let replacement = Data(#"{"prefs":{"dnsRules":[{"names":"other","server":"192.0.2.2","via":"ts"}]}}"#.utf8)
+        XCTAssertTrue(vault.write(name, original))
+        try olderCopy.write(to: recovery)
+        let s = store()
+        XCTAssertTrue(s.newerSetup)
+        XCTAssertTrue(vault.write(name, replacement))
+        let exactReplacement = try Data(contentsOf: file)
+
+        XCTAssertFalse(s.startFresh(), "Start Fresh must not replace settings other than the observed setup")
+        await settle()
+        XCTAssertTrue(s.newerSetup)
+        XCTAssertEqual(try Data(contentsOf: file), exactReplacement)
+        XCTAssertEqual(try Data(contentsOf: recovery), olderCopy)
+    }
+
+    func testUnsupportedSetupResetUsesCurrentObservationAndRequiresItsVerifiedCopy() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let name = "setup.bin"
+        let file = dir.appending(path: name)
+        let recovery = dir.appending(path: name + ".newer")
+        let original = Data(#"{"prefs":{"dnsRules":[{"names":"lab","server":"192.0.2.1","via":"wg"}]}}"#.utf8)
+        XCTAssertTrue(vault.write(name, original))
+        XCTAssertTrue(vault.write("accounts.bin", try JSONEncoder().encode(["ivpn": "fixture"])))
+        let exactOriginal = try Data(contentsOf: file)
+        let s = store()
+        let stale = try XCTUnwrap(store().unsupportedSetupReset)
+        let approved = try XCTUnwrap(s.unsupportedSetupReset)
+
+        XCTAssertEqual(s.startFresh(unsupported: stale), .changed)
+        XCTAssertFalse(s.unsupportedSetupChanged)
+        XCTAssertFalse(exists("setup.bin.newer"))
+        XCTAssertEqual(try Data(contentsOf: file), exactOriginal)
+        // A temporary keychain lock must not publish the copy or revoke the unchanged observation.
+        let unlocked = key.withLock { $0 }
+        do {
+            key.withLock { $0 = nil }
+            defer { key.withLock { $0 = unlocked } }
+            XCTAssertEqual(s.startFresh(unsupported: approved), .copyFailed)
+            XCTAssertEqual(s.unsupportedSetupReset, approved)
+            XCTAssertFalse(s.unsupportedSetupChanged)
+            XCTAssertFalse(exists("setup.bin.newer"))
+            XCTAssertEqual(try Data(contentsOf: file), exactOriginal)
+        }
+        // Prevent publishing the checked copy without changing the saved setup or its receipt.
+        let fm = FileManager.default
+        try fm.createDirectory(at: recovery, withIntermediateDirectories: false)
+        try Data().write(to: recovery.appending(path: "child"))
+        try fm.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+        do {
+            defer { try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+            XCTAssertEqual(s.startFresh(unsupported: approved), .copyFailed)
+            XCTAssertEqual(try Data(contentsOf: file), exactOriginal)
+        }
+        try fm.removeItem(at: recovery)
+        XCTAssertEqual(s.startFresh(unsupported: approved), .started)
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: recovery), exactOriginal)
+        XCTAssertNil(s.setupReadBlock)
+        XCTAssertEqual(store().accounts, ["ivpn": "fixture"])
+        XCTAssertEqual(s.startFresh(unsupported: approved), .changed)
+    }
+
+    func testConfirmedUnsupportedSetupMismatchRequiresAReopen() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let name = "setup.bin"
+        let file = dir.appending(path: name)
+        let recovery = dir.appending(path: name + ".newer")
+        let original = Data(#"{"prefs":{"dnsRules":[{"names":"lab","server":"192.0.2.1","via":"wg"}]}}"#.utf8)
+        let replacement = Data(#"{"prefs":{"dnsRules":[{"names":"lab","server":"192.0.2.2","via":"wg"}]}}"#.utf8)
+        XCTAssertTrue(vault.write(name, original))
+        XCTAssertTrue(vault.write(name + ".newer", original))
+        let exactRecovery = try Data(contentsOf: recovery)
+        let s = store()
+        let oldRequest = try XCTUnwrap(s.unsupportedSetupReset)
+        XCTAssertFalse(s.unsupportedSetupChanged)
+        XCTAssertTrue(vault.write(name, replacement))
+        let exactReplacement = try Data(contentsOf: file)
+
+        XCTAssertEqual(s.startFresh(unsupported: oldRequest), .changed)
+        XCTAssertTrue(s.unsupportedSetupChanged)
+        XCTAssertEqual(s.setupReadBlock, .unsupportedDNSRules)
+        XCTAssertNil(s.unsupportedSetupReset)
+        XCTAssertNil(s.fallbackScope)
+        XCTAssertEqual(s.startFresh(unsupported: oldRequest), .changed)
+        XCTAssertFalse(s.startFresh())
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: file), exactReplacement)
+        XCTAssertEqual(try Data(contentsOf: recovery), exactRecovery)
+
+        let reopened = store()
+        let currentRequest = try XCTUnwrap(reopened.unsupportedSetupReset)
+        XCTAssertNotEqual(currentRequest, oldRequest)
+        XCTAssertFalse(reopened.unsupportedSetupChanged)
+        XCTAssertEqual(reopened.startFresh(unsupported: oldRequest), .changed)
+        XCTAssertEqual(reopened.startFresh(unsupported: currentRequest), .started)
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: recovery), exactReplacement)
+    }
+
+    func testSetupReadBlockRetainsExactCompatibilityReason() throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"prefs":{"dnsRules":[{}]}}"#.utf8)))
+        XCTAssertEqual(store().setupReadBlock, .unsupportedDNSRules)
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":11,"prefs":{"dnsRules":[{}]}}"#.utf8)))
+        XCTAssertEqual(store().setupReadBlock, .unsupportedDNSRules)
+    }
+
+    /// The version check from Setup.init(from:) in 1.4.8, before any policy fields are decoded.
+    private struct Format8SetupReader: Decodable {
+        private enum CodingKeys: String, CodingKey { case version, home }
+        private enum HomeKeys: String, CodingKey { case tailscale }
+
+        let tailscale: Bool
+
+        init(from d: Decoder) throws {
+            let c = try d.container(keyedBy: CodingKeys.self)
+            let stamp = try? c.decodeIfPresent(Int.self, forKey: .version)
+            if let saved = stamp, saved > 8 { throw Setup.Newer(format: saved) }
+            if c.contains(.home) {
+                let home = try c.nestedContainer(keyedBy: HomeKeys.self, forKey: .home)
+                tailscale = try home.saved(.tailscale, false)
+            } else {
+                tailscale = false
+            }
+        }
+    }
+
+    private func assertFormat8Refuses(_ data: Data, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertThrowsError(try JSONDecoder().decode(Format8SetupReader.self, from: data), file: file, line: line) {
+            XCTAssertEqual($0 as? Setup.Newer, .init(format: 11), file: file, line: line)
+        }
+    }
+
+    func testFirstRouteLessTailnetDNSPublicationSavesForFormat8Reader() async throws {
+        let s = store()
+        s.update {
+            $0.home.tailscale = true
+            $0.opts = ["mullvad": ["disguise": "on"]]
+        }
+        XCTAssertEqual(s.setup.prefs, Prefs())
+        XCTAssertEqual(s.setup.tailscaleHostname, "unbraid")
+        XCTAssertEqual(s.setup.format, 8)
+
+        let run = try XCTUnwrap(TsDns.Publication.Run(start: 1, watch: 1, credentials: s.tailnetDNSIdentity,
+                                                       running: s.setup.home, saved: s.setup.home))
+        let empty = #"{"available":true,"controlURL":"https://controlplane.tailscale.com","magicDNSSuffix":"lab.ts.net","routes":[]}"#
+        let routed = #"{"available":true,"controlURL":"https://controlplane.tailscale.com","routes":[{"domain":"lab.example","resolvers":[]}]}"#
+        var publication = TsDns.Publication()
+        func publish(_ report: String) throws {
+            let copy = try XCTUnwrap(publication.receive("Running", from: run, current: { (run, s.setup.home) }, read: { report }))
+            s.update { $0.home.tsDns = copy.withRoutes }
+        }
+
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        func assertLegacySave() throws {
+            XCTAssertEqual(s.setup.format, 8)
+            XCTAssertNil(s.setup.home.tsDns)
+            let bytes = try XCTUnwrap(vault.open("setup.bin"))
+            let root = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+            let home = try XCTUnwrap(root["home"] as? [String: Any])
+            XCTAssertEqual(root["version"] as? Int, 8)
+            XCTAssertNil(home["tsDns"])
+            let legacy = try SavedDecoding.$strict.withValue(true) { try JSONDecoder().decode(Format8SetupReader.self, from: bytes) }
+            XCTAssertTrue(legacy.tailscale)
+        }
+
+        try publish(empty)
+        await settle()
+        try assertLegacySave()
+        try publish(routed)
+        await settle()
+        XCTAssertEqual(s.setup.format, 11)
+        assertFormat8Refuses(try XCTUnwrap(vault.open("setup.bin")))
+        try publish(empty)
+        await settle()
+        try assertLegacySave()
+        let reopened = store()
+        XCTAssertFalse(reopened.setupStandIn)
+        XCTAssertNil(reopened.setup.home.tsDns)
+        XCTAssertTrue(reopened.setup.home.tailscale)
+    }
+
+    func testTailnetDNSReportWithRoutesSavesLocally() throws {
+        let report = #"{"available":true,"controlURL":"https://controlplane.tailscale.com","tailnet":"lab","selfUser":"fixture","routes":[{"domain":"lab.example","resolvers":[]}]}"#
+        let confirmed = try XCTUnwrap(TsDns.parse(report))
+        let unconfirmed = try XCTUnwrap(TsDns.publish(confirmed, nil, configured: nil, backendState: "NeedsLogin", live: true))
+        XCTAssertFalse(unconfirmed.confirmed)
+        for copy in [confirmed, unconfirmed] {
+            var setup = Setup()
+            setup.home.tsDns = copy
+            let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(setup)
+            XCTAssertEqual(setup.format, 11)
+            assertFormat8Refuses(bytes)
+            XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: bytes).home.tsDns, setup.home.tsDns)
+            XCTAssertThrowsError(try JSONEncoder().encode(setup)) { XCTAssertTrue($0 is Setup.UnsupportedDNSRules) }
+        }
+    }
+
+    func testTailnetDNSOffStampsAndRoundTrips() throws {
+        var setup = Setup()
+        setup.opts = ["mullvad": ["disguise": "on"]]
+        let encoder = Setup.trustedEncoder(includeProfileSalt: true)
+        encoder.outputFormatting = [.sortedKeys]
+        let legacy = Data(#"{"apps":{},"defaultRoute":"nl","favorites":[{"country":"United States","countryCode":"US","countryId":228,"provider":"nord"},{"country":"Italy","countryCode":"IT","countryId":106,"provider":"nord"},{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}],"home":{"subnets":[],"tailscale":false,"tsSuffixConfirmed":false},"opts":{"mullvad":{"disguise":"on"}},"prefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"profiles":[],"routes":[{"hue":0,"id":"nl","loc":{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}}],"servers":[],"version":8}"#.utf8)
+        setup.prefs.testAllRoutes = false
+        XCTAssertEqual(try encoder.encode(setup), legacy)
+        XCTAssertNoThrow(try JSONDecoder().decode(Format8SetupReader.self, from: legacy))
+        XCTAssertTrue(try Setup.trustedDecoder().decode(Setup.self, from: legacy).prefs.tailnetDns)
+
+        var named = setup
+        named.localTailscaleName = "synthetic-node"
+        let portable = JSONEncoder()
+        portable.outputFormatting = [.sortedKeys]
+        XCTAssertEqual(try portable.encode(named), legacy)
+        let saved = try encoder.encode(named)
+        var reset = try Setup.trustedDecoder().decode(Setup.self, from: saved)
+        reset.localTailscaleName = nil
+        XCTAssertEqual(reset.format, 8)
+        XCTAssertEqual(try encoder.encode(reset), legacy)
+
+        for place in 0..<3 {
+            var off = setup
+            var prefs = off.prefs
+            prefs.tailnetDns = false
+            if place == 0 { off.prefs = prefs }
+            else {
+                off.profiles = [Profile(name: "Work", defaultRoute: "nl")]
+                off.pendingSwitch = ProfileSwitch(id: UUID(), target: "Work", when: Date(timeIntervalSince1970: 1),
+                                                  switched: off.profiles[0],
+                                                  beforePrefs: place == 1 ? prefs : nil,
+                                                  switchedPrefs: place == 2 ? prefs : nil)
+            }
+            let bytes = try encoder.encode(off)
+            XCTAssertEqual(off.format, 11, "place \(place)")
+            assertFormat8Refuses(bytes)
+            let read = try Setup.trustedDecoder().decode(Setup.self, from: bytes)
+            XCTAssertEqual(read, off)
+            XCTAssertEqual(try encoder.encode(read), bytes)
+            let forged = Data(String(decoding: bytes, as: UTF8.self)
+                .replacingOccurrences(of: #""version":11"#, with: #""version":8"#).utf8)
+            XCTAssertThrowsError(try Setup.trustedDecoder().decode(Setup.self, from: forged)) {
+                XCTAssertTrue($0 is Setup.UnsupportedDNSRules)
+            }
+        }
+    }
+
+    func testOfflineTailnetDNSRejectsOtherStampsAndMalformedRoutes() throws {
+        let snapshot = #"{"controlUrl":"https://controlplane.tailscale.com","tailnet":"","user":"","routes":[{"names":"lab.example","servers":[{"addr":"","tailnet":true,"withExitNode":true}]}]}"#
+        func bytes(_ version: Int, _ dns: String) -> Data {
+            Data(#"{"version":\#(version),"home":{"tailscale":false,"tsSuffixConfirmed":false,"subnets":[],"tsDns":\#(dns)}}"#.utf8)
+        }
+        let back = try Setup.readWithLocalRules(bytes(11, snapshot), trusted: false)
+        XCTAssertEqual(back.home.tsDns?.confirmed, true)
+        XCTAssertEqual(back.home.tsDns?.routes.first?.applies, true)
+        XCTAssertEqual(back.home.tsDns?.routes.first?.servers.first?.addr, "")
+        XCTAssertEqual(back.home.tsDns?.routes.first?.servers.first?.useWithExitNode, true)
+        XCTAssertThrowsError(try Setup.readWithLocalRules(bytes(8, snapshot), trusted: false)) {
+            XCTAssertTrue($0 is Setup.UnsupportedDNSRules)
+        }
+        XCTAssertThrowsError(try Setup.readWithLocalRules(bytes(11, snapshot.replacingOccurrences(of: "true", with: "null")), trusted: false))
+        let empty = snapshot.replacingOccurrences(of: #"{"names":"lab.example","servers":[{"addr":"","tailnet":true,"withExitNode":true}]}"#, with: "")
+        let legacyEmpty = try Setup.readWithLocalRules(bytes(11, empty), trusted: false)
+        XCTAssertNil(legacyEmpty.home.tsDns)
+        let rewritten = try Setup.localRulesEncoder(trusted: false).encode(legacyEmpty)
+        XCTAssertNoThrow(try JSONDecoder().decode(Format8SetupReader.self, from: rewritten))
+        XCTAssertNil(try Setup.readWithLocalRules(rewritten, trusted: false).home.tsDns)
+    }
+
+    /// Legacy bytes are stable across the ordinary, trusted and explicit portable codecs.
+    func testEmptyLocalRulesKeepTodaysBytes() throws {
+        var prefs = Prefs()
+        prefs.testAllRoutes = false
+        let sorted = JSONEncoder()
+        sorted.outputFormatting = [.sortedKeys]
+        // Today's saved preferences, written out by hand: a new field must not change them.
+        let golden = #"{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"#
+            + #""killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true}"#
+        XCTAssertEqual(String(decoding: try sorted.encode(prefs), as: UTF8.self), golden)
+        let offlineSorted = Setup.localRulesEncoder(trusted: false)
+        offlineSorted.outputFormatting = [.sortedKeys]
+        XCTAssertEqual(String(decoding: try offlineSorted.encode(prefs), as: UTF8.self), golden)
+
+        var s = Setup()
+        s.apps = ["com.a": DIRECT]
+        s.sites = ["example.com": BLOCK]
+        s.profiles = [Profile(name: "Work", defaultRoute: DIRECT)]
+        s.profileSalt = "6F1A2B3C-0000-4000-8000-000000000001"
+        s.prefs = prefs
+        s.pendingSwitch = ProfileSwitch(id: UUID(uuidString: "6F1A2B3C-0000-4000-8000-000000000002")!, target: "Work", when: Date(timeIntervalSince1970: 1),
+                                        switched: Profile(name: "Work", defaultRoute: DIRECT), beforePrefs: prefs, switchedPrefs: prefs)
+        XCTAssertEqual(s.format, 2)
+        // This setup as the build at 4a59831 (before local rules) wrote it, recorded from that build, keys sorted: the
+        // trusted store projection, then the portable one.
+        let trustedGolden = #"{"apps":{"com.a":"direct"},"defaultRoute":"nl","favorites":[{"country":"United States","countryCode":"US","countryId":228,"provider":"nord"},{"country":"Italy","countryCode":"IT","countryId":106,"provider":"nord"},{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}],"home":{"subnets":[],"tailscale":false,"tsSuffixConfirmed":false},"opts":{},"pendingSwitch":{"beforePrefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"id":"6F1A2B3C-0000-4000-8000-000000000002","switched":{"apps":{},"defaultRoute":"direct","name":"Work"},"switchedPrefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"target":"Work","when":-978307199},"prefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"profileSalt":"6F1A2B3C-0000-4000-8000-000000000001","profiles":[{"apps":{},"defaultRoute":"direct","name":"Work"}],"routes":[{"hue":0,"id":"nl","loc":{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}}],"servers":[],"sites":{"example.com":"block"},"version":2}"#
+        let plainGolden = #"{"apps":{"com.a":"direct"},"defaultRoute":"nl","favorites":[{"country":"United States","countryCode":"US","countryId":228,"provider":"nord"},{"country":"Italy","countryCode":"IT","countryId":106,"provider":"nord"},{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}],"home":{"subnets":[],"tailscale":false,"tsSuffixConfirmed":false},"opts":{},"pendingSwitch":{"beforePrefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"id":"6F1A2B3C-0000-4000-8000-000000000002","switched":{"apps":{},"defaultRoute":"direct","name":"Work"},"switchedPrefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"target":"Work","when":-978307199},"prefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"profiles":[{"apps":{},"defaultRoute":"direct","name":"Work"}],"routes":[{"hue":0,"id":"nl","loc":{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}}],"servers":[],"sites":{"example.com":"block"},"version":2}"#
+        for (encoder, golden) in [(Setup.trustedEncoder(includeProfileSalt: true), trustedGolden), (Setup.localRulesEncoder(trusted: true), trustedGolden),
+                                  (JSONEncoder(), plainGolden), (Setup.localRulesEncoder(trusted: false), plainGolden)] {
+            encoder.outputFormatting = [.sortedKeys]
+            XCTAssertEqual(String(decoding: try encoder.encode(s), as: UTF8.self), golden)
+        }
+    }
+
+    func testLocalRulesInPendingPrefsStampFormat11() throws {
+        for before in [true, false] {
+            var s = Setup(), prefs = Prefs()
+            s.profiles = [Profile(name: "Work", defaultRoute: "nl")]
+            prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)]
+            s.pendingSwitch = ProfileSwitch(id: UUID(), target: "Work", when: Date(timeIntervalSince1970: 1),
+                                            switched: s.profiles[0], beforePrefs: before ? prefs : nil,
+                                            switchedPrefs: before ? nil : prefs)
+            XCTAssertEqual(s.format, 11)
+            XCTAssertThrowsError(try JSONEncoder().encode(s))
+            let bytes = try Setup.trustedEncoder().encode(s)
+            assertFormat8Refuses(bytes)
+            XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: bytes), s)
+        }
+    }
+
+    func testLocalRulesSetupRoundTripsThroughStore() throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        var s = Setup()
+        s.apps = ["com.a": DIRECT]
+        s.prefs.killLevel = .home
+        s.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard),
+                            DnsRule(names: "lan", server: "10.0.0.53", via: .tailscale)]
+        s.profileSalt = UUID().uuidString
+        let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(s)
+        let stamp = try XCTUnwrap(JSONSerialization.jsonObject(with: bytes) as? [String: Any])
+        XCTAssertEqual(stamp["version"] as? Int, 11)
+        XCTAssertTrue(vault.write("setup.bin", bytes))
+        let original = try Data(contentsOf: dir.appending(path: "setup.bin"))
+
+        XCTAssertNil(original.range(of: Data("lab.example".utf8)))
+        let sealed = try XCTUnwrap(vault.read("setup.bin"))
+        assertFormat8Refuses(sealed)
+        let opened = store()
+        XCTAssertNil(opened.setupReadBlock)
+        XCTAssertEqual(opened.setup, s)
+        XCTAssertEqual(opened.setup.profileSalt, s.profileSalt)
+
+        // Formats 9 and 10 are never taken as 11, and nothing above 11 is read.
+        for version in [9, 10, 12] {
+            var tree = stamp
+            tree["version"] = version
+            let other = try JSONSerialization.data(withJSONObject: tree)
+            XCTAssertThrowsError(try Setup.readWithLocalRules(other, trusted: true)) { XCTAssertEqual($0 as? Setup.Newer, Setup.Newer(format: version)) }
+        }
+    }
+
+    /// The offline codec writes only what it reads back: invalid, repeated or too many rules are refused on encode, in
+    /// the setup's prefs and a pending switch's alike; and a stamp of 11 with no rules is inconsistent, never read as an
+    /// older setup.
+    func testTheOfflineCodecWritesAndReadsOnlyConsistentRules() throws {
+        let good = DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)
+        let bad: [[DnsRule]] = [
+            [good, good],
+            [DnsRule(names: "Lab.Example", server: good.server, via: .wireGuard)],
+            [DnsRule(names: "lab.example", server: "127.0.0.1", via: .wireGuard)],
+            [DnsRule(names: "printer.ts.net", server: good.server, via: .tailscale)],
+            (0...DnsRules.max).map { DnsRule(names: "n\($0).example", server: good.server, via: .wireGuard) },
+        ]
+        for (n, rules) in bad.enumerated() {
+            var s = Setup()
+            s.prefs.dnsRules = rules
+            XCTAssertThrowsError(try Setup.localRulesEncoder(trusted: true).encode(s), "prefs \(n)")
+            XCTAssertThrowsError(try Setup.localRulesEncoder(trusted: false).encode(s), "plain \(n)")
+            var pending = Setup(), prefs = Prefs()
+            prefs.dnsRules = rules
+            pending.pendingSwitch = ProfileSwitch(id: UUID(), target: "Work", when: Date(timeIntervalSince1970: 1),
+                                                  switched: Profile(name: "Work", defaultRoute: DIRECT), switchedPrefs: prefs)
+            XCTAssertThrowsError(try Setup.localRulesEncoder(trusted: true).encode(pending), "pending \(n)")
+        }
+        var ok = Setup()
+        ok.prefs.dnsRules = [good]
+        XCTAssertEqual(try Setup.readWithLocalRules(try Setup.localRulesEncoder(trusted: true).encode(ok), trusted: true), ok)
+
+        // Stamped 11 without a rule anywhere: inconsistent, refused.
+        var tree = try XCTUnwrap(JSONSerialization.jsonObject(with: try Setup.localRulesEncoder(trusted: true).encode(ok)) as? [String: Any])
+        var prefs = try XCTUnwrap(tree["prefs"] as? [String: Any])
+        prefs["dnsRules"] = nil
+        tree["prefs"] = prefs
+        XCTAssertThrowsError(try Setup.readWithLocalRules(try JSONSerialization.data(withJSONObject: tree), trusted: true))
+        prefs["dnsRules"] = [Any]()
+        tree["prefs"] = prefs
+        XCTAssertThrowsError(try Setup.readWithLocalRules(try JSONSerialization.data(withJSONObject: tree), trusted: true))
+    }
+
+    /// A setup that won't encode (invalid local DNS rules) has no digest: the pause baseline already there stays, and
+    /// two such setups never share a fingerprint.
+    func testASetupThatWontEncodeLeavesThePauseBaseline() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let setup = Setup(routes: [Route(id: "main", loc: Location(provider: "mullvad"))], defaultRoute: "main")
+        XCTAssertTrue(Running.pauseBaseline(setup, vault: vault))
+        let before = await Running.pauseBaseline(vault: vault)
+        XCTAssertNotNil(before)
+        var ruled = setup, other = setup
+        let rule = DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)
+        ruled.prefs.dnsRules = [rule, rule]
+        other.prefs.dnsRules = [DnsRule(names: "Lab.example", server: "10.0.0.53", via: .tailscale)]
+        XCTAssertNil(Running.digest(ruled) as String?)
+        XCTAssertNil(Running.digest(other) as String?)
+        XCTAssertFalse(Running.pauseBaseline(ruled, vault: vault))
+        let after = await Running.pauseBaseline(vault: vault)
+        XCTAssertEqual(after, before)
+    }
+
+    /// A record whose setup won't encode (invalid local DNS rules) is a failed write: the sealed record written before
+    /// stays as it was, never deleted for it.
+    func testASealedRecordThatWontEncodeLeavesTheOldOne() async throws {
+        let s = await signedIn()
+        let key = key
+        let vault = Sealed(dir: dir, key: { key.withLock { $0 } })
+        let setup = Setup(routes: [Route(id: "main", loc: Location(provider: "mullvad"))], defaultRoute: "main")
+        Running.sealed(setup, store: s, vault: vault)
+        await settle()
+        let original = try Data(contentsOf: dir.appending(path: "sealed.bin"))
+        var ruled = setup
+        let rule = DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)
+        ruled.prefs.dnsRules = [rule, rule]
+        Running.sealed(ruled, store: s, vault: vault)
+        await settle()
+        XCTAssertTrue(exists("sealed.bin"))
+        XCTAssertEqual(try Data(contentsOf: dir.appending(path: "sealed.bin")), original)
+        let back = await Running.sealed(store: s, vault: vault)
+        XCTAssertEqual(back, setup)
     }
 
     /// Held at launch (keychain locked), then found newer once the key answers: flagged, not copied, not replaced.
@@ -1569,4 +5626,12 @@ final class StoreTests: XCTestCase {
         await settle()
     }
 
+
+    /// A Sign Out of Everything interrupted by a quit is recognised at launch as the full deletion, which also owes the
+    /// keychain's proxy passwords; a single provider's pending files are not.
+    func testOnlyTheFullPendingDeletionCountsAsSignOutOfEverything() {
+        XCTAssertTrue(Store.isFullDeletion(Set(Store.credentialFiles)))
+        XCTAssertFalse(Store.isFullDeletion([]))
+        XCTAssertFalse(Store.isFullDeletion(["links.bin"]))
+    }
 }

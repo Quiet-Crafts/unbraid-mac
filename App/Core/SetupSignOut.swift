@@ -2,7 +2,38 @@ import Foundation
 
 @MainActor
 enum TailscaleServerChange {
-    enum Outcome { case applied, refused, superseded }
+    enum Outcome { case applied, refused, superseded, identityUnavailable }
+
+    enum IdentityErase {
+        case erased, refused, unavailable
+
+        init(reply: [String: String]?) {
+            switch reply?["result"] {
+            case "ok": self = .erased
+            case "refused": self = .refused
+            default: self = .unavailable
+            }
+        }
+    }
+
+    /// Nil asks the caller to use the normal reset after releasing the engine lock.
+    static func whileUnused(phase: () -> Snapshot.Phase, usesTailscale: () -> Bool?, isCurrent: () -> Bool,
+                            refuses: () -> Bool, erase: () async -> IdentityErase, apply: () -> Bool) async -> Outcome? {
+        guard phase() != .paused else { return .superseded }
+        guard phase() == .on, usesTailscale() == false else { return nil }
+        guard isCurrent() else { return .superseded }
+        guard !refuses() else { return .refused }
+        let result = await erase()
+        guard phase() != .paused else { return .superseded }
+        guard phase() == .on, usesTailscale() == false else { return nil }
+        guard isCurrent() else { return .superseded }
+        guard !refuses() else { return .refused }
+        switch result {
+        case .unavailable: return nil
+        case .refused: return .identityUnavailable
+        case .erased: return apply() ? .applied : .superseded
+        }
+    }
 
     static func afterLogout(isCurrent: () -> Bool, refuses: () -> Bool, stop: () async -> Void,
                             apply: () -> Bool, reconnect: (() async -> Void)?) async -> Outcome {
@@ -43,6 +74,11 @@ nonisolated extension Setup {
     /// Applies credentials to the setup after logout, unless an exit route now prevents the server change.
     mutating func applyTailscaleCredentials(url: String?, key: String?, pastedKey: Bool) -> Bool {
         guard !refusesTailscaleServerChange(to: url) else { return false }
+        // The device name belongs to the identity on its server: any accepted change to a different server gets a
+        // new name. A refused change, or an equivalent server, keeps it.
+        let serverChanged = !TsLogin.sameServer(home.tsControlUrl, url)
+        if serverChanged { localTailscaleName = nil }
+        if serverChanged || pastedKey { home.tsDns = nil }
         if home.tsSuffix != nil { home.tsSuffixConfirmed = false }
         home.tsSuffix = nil
         home.tsAuthKey = key
@@ -55,6 +91,7 @@ nonisolated extension Setup {
 
     /// What the Control Server sheet says while a change is refused.
     static let refusedServerChange = "Remove this server’s exit routes first, or sign out of Tailscale."
+    static let serverChangeNeedsVPNOff = "Turn unbraid off, then save the Tailscale server again."
 
     /// Tailscale's sign-out: its exit routes go (their apps follow the default), with its auth key. Everything else stays.
     mutating func dropTailscale() {
@@ -62,8 +99,10 @@ nonisolated extension Setup {
         routes.removeAll { gone.contains($0.id) }
         home.tailscale = false
         home.tsAuthKey = nil
+        home.tsDns = nil
         home.tsEnrolled = nil
         home.tsMethod = nil
+        localTailscaleName = nil
         if gone.contains(defaultRoute) { defaultRoute = nextDefault }
         apps = apps.filter { !gone.contains($0.value) }
     }

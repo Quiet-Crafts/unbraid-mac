@@ -1,6 +1,42 @@
 import XCTest
 
 final class StatsInboxTests: XCTestCase {
+    func testLateSampleAndDisconnectCannotReplaceANewSubscription() throws {
+        let inbox = StatsInbox()
+        let start = Date.now
+        let first = Live.Session(connected: start)
+        let next = Live.Session(connected: start)
+        let now = ContinuousClock.now
+        var reading = Live(downNow: 8_000_000)
+        reading.stamp(first, generation: 0, received: now)
+        XCTAssertTrue(reading.belongs(to: first, connected: start, generation: inbox.currentGeneration))
+        XCTAssertFalse(reading.belongs(to: next, connected: start, generation: inbox.currentGeneration))
+        XCTAssertFalse(reading.belongs(to: first, connected: start.addingTimeInterval(1), generation: inbox.currentGeneration))
+        inbox.advance(to: 1)
+        inbox.send(.status(gen: 1))
+        inbox.send(.lost(gen: 0))
+        inbox.send(.events(gen: 0, [], reset: false))
+        let fresh = try XCTUnwrap(inbox.take())
+        XCTAssertEqual(fresh.message.generation, 1)
+        XCTAssertNil(inbox.take())
+        XCTAssertFalse(reading.belongs(to: first, connected: start, generation: inbox.currentGeneration))
+        reading.stamp(first, generation: 1, received: fresh.received)
+        XCTAssertTrue(reading.belongs(to: first, connected: start, generation: inbox.currentGeneration))
+        XCTAssertEqual(reading.sampledAt, fresh.received)
+        reading.stamp(first, generation: 1, received: nil)
+        XCTAssertNil(MenuRates(reading, since: now, now: .now))
+    }
+
+    func testDelayedSampleCannotCrossAMenuSubscription() throws {
+        let inbox = StatsInbox(capacity: 2)
+        inbox.send(.status(gen: 0))
+        let renewed = ContinuousClock.now.advanced(by: .nanoseconds(1))
+        let delayed = try XCTUnwrap(inbox.take())
+        XCTAssertLessThan(delayed.received, renewed)
+        let old = Live(downNow: 8_000_000, sampledAt: delayed.received)
+        XCTAssertNil(MenuRates(old, since: renewed, now: renewed))
+    }
+
     func testBackpressurePreservesDeltasAndBatchBoundaries() async {
         let inbox = StatsInbox(capacity: 2)
         DispatchQueue.global().async {

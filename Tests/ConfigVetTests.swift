@@ -1,7 +1,1010 @@
+import CoreFoundation
 import XCTest
 
 /// What the tunnel extension requires of every configuration it runs, beyond refusing what the compiler never writes.
 final class ConfigVetTests: XCTestCase {
+    // MARK: The offline local-name previews (E-2a3)
+
+    /// Setups that between them write every shape the previews have: each home tunnel alone and both, a name no tunnel
+    /// carries, a name under another, a blocked website with a Direct name and a local name under it, a blocked app (the
+    /// ownerless refusal), a running proxy's helper and client (process scopes), the LAN, the app's probe, and a tailnet
+    /// suffix of the user's own with Tailscale on and off (trusted names).
+    private func manualPreviewCases() -> [(label: String, input: Compiler.Input, rules: [DnsRule])] {
+        var out: [(label: String, input: Compiler.Input, rules: [DnsRule])] = []
+        for (wireGuard, tailscale) in [(true, false), (false, true), (true, true)] {
+            let (input, rules) = manualPreviewInput(wireGuard: wireGuard, tailscale: tailscale)
+            out.append(("WireGuard \(wireGuard), Tailscale \(tailscale)", input, rules))
+        }
+        var (rich, rules) = manualPreviewInput()
+        rules += [DnsRule(names: "lab.wg.example", server: "192.168.178.54", via: .wireGuard),
+                  DnsRule(names: "dead.example", server: "192.0.2.53", via: .tailscale)]
+        rich.setup.sites = ["blocked.example": BLOCK, "ok.blocked.example": DIRECT]
+        rich.setup.apps["blocked"] = BLOCK
+        rich.apps["blocked"] = ["^/blocked$"]
+        rich.setup.prefs.lan = true
+        rich.probe = (40123, "fixture")
+        let proxy = Socks5Profile(name: "Fixture", host: "127.0.0.1", port: 1080, username: nil,
+                                  item: "00000000-0000-4000-8000-000000000001", proxyApp: "helper")
+        rich.setup.routes.append(Route(id: "proxy", socks5: proxy))
+        rich.links["proxy"] = .socks5(Server(name: "proxy #1", host: "proxy.example", ip: "10.9.0.1", publicKey: "", load: 1), proxy)
+        rich.socks5 = [:]
+        rich.setup.apps["proxy-client"] = "proxy"
+        rich.apps["proxy-client"] = ["^/client$"]
+        rich.apps["helper"] = ["^/helper$"]
+        out.append(("blocking, proxy, LAN, probe", rich, rules))
+        var trusted = rich
+        trusted.setup.home.tsControlUrl = "https://control.example"
+        trusted.setup.home.tsSuffix = "tail.wg.example"
+        trusted.setup.home.tsSuffixConfirmed = true
+        trusted.tsSuffix = "tail.wg.example"
+        out.append(("own tailnet suffix", trusted, rules))
+        var away = trusted
+        away.setup.home.tailscale = false
+        out.append(("own tailnet suffix, Tailscale off", away, rules))
+        // The kill switch at its Internet level with the LAN on: blocked apps keep the local network, before the groups.
+        var lanKill = rich
+        lanKill.setup.prefs.killLevel = .internet
+        out.append(("blocked apps reach the LAN", lanKill, rules))
+        // A tailnet suffix the compiler takes though it ends in "arpa" (`Compiler.tsSuffix`).
+        var arpa = trusted
+        arpa.setup.home.tsSuffix = "home.arpa"
+        arpa.tsSuffix = "home.arpa"
+        out.append(("tailnet suffix home.arpa", arpa, rules))
+        // A blocked app that is only remembered (not on this Mac now): its refusal is written, so is the ownerless one.
+        var (gone, goneRules) = manualPreviewInput(wireGuard: true, tailscale: false)
+        gone.setup.apps["gone"] = BLOCK
+        gone.apps["gone"] = ["^/gone$"]
+        gone.remembered = ["gone"]
+        out.append(("remembered blocked app", gone, goneRules))
+        // A remembered app on a held route (no Block anywhere): its route's refusal is written, so is the ownerless one.
+        var (held, heldRules) = manualPreviewInput(wireGuard: true, tailscale: false)
+        let heldProxy = Socks5Profile(name: "Held", host: "127.0.0.1", port: 1081, username: nil,
+                                      item: "00000000-0000-4000-8000-000000000002", proxyApp: nil)
+        held.setup.routes.append(Route(id: "held", socks5: heldProxy))
+        held.links["held"] = .socks5(Server(name: "held #1", host: "held.example", ip: "10.9.0.2", publicKey: "", load: 1), heldProxy)
+        held.socks5 = [:]
+        held.blocked = ["held"]
+        held.setup.apps["held-client"] = "held"
+        held.apps["held-client"] = ["^/held-client$"]
+        held.remembered = ["held-client"]
+        out.append(("remembered app on a held route", held, heldRules))
+        // A local name that is the tailnet's own suffix: the tailnet answers it, its connections are refused
+        // (`ManualPolicy.protectedNames`), with Tailscale on and off.
+        for (label, base) in [("local name is the tailnet suffix", trusted), ("local name is the tailnet suffix, Tailscale off", away)] {
+            out.append((label, base, rules + [DnsRule(names: "tail.wg.example", server: "192.168.178.53", via: .wireGuard)]))
+        }
+        return out
+    }
+
+    func testManualPreviewsPassPreviewVet() throws {
+        var shapes: Set<String> = []
+        for (label, input, rules) in manualPreviewCases() {
+            let config = try manualConfig(input, rules)
+            let checked = try ConfigVet.check(config, allowManualPreview: true)
+            XCTAssertEqual(Data(try ConfigVet.check(checked, allowManualPreview: true).utf8), Data(checked.utf8), label)
+            XCTAssertThrowsError(try ConfigVet.check(config), "\(label): production vet stays closed to the previews")
+            // The DNS preview is the connect preview's DNS section byte for byte, so it is vetted with it; alone, its
+            // names would have no connection rules, which is refused.
+            XCTAssertEqual(Data(try Compiler.manualDNSPreview(input, rules: rules).section.string.utf8),
+                           Data(try Compiler.manualConnectPreview(input, rules: rules).dnsSection.string.utf8), label)
+            XCTAssertThrowsError(try ConfigVet.check(dnsOnlyConfig(input, rules), allowManualPreview: true), "\(label): DNS side only")
+            // Without rules the previews are the compiled config, which both modes take alike.
+            let empty = try manualConfig(input, [])
+            XCTAssertEqual(Data(try ConfigVet.check(empty, allowManualPreview: true).utf8), Data(try ConfigVet.check(empty).utf8), label)
+            shapes.formUnion(try previewShapes(object(checked)))
+        }
+        XCTAssertEqual(shapes, ["evaluate", "stand-in", "process scope", "ownerless", "trusted", "no tunnel", "Tailscale pin",
+                                "blocked app's LAN", "probe"])
+    }
+
+    func testManualPreviewsPassThePinnedEngine() throws {
+        guard let engine = try ProviderFixtures.engine() else { throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh") }
+        for (label, input, rules) in manualPreviewCases() {
+            let config = try manualConfig(input, rules)
+            XCTAssertNil(ProviderFixtures.engineRefusal(config, engine), label)
+            XCTAssertNil(ProviderFixtures.engineRefusal(try ConfigVet.check(config, allowManualPreview: true), engine), label)
+        }
+    }
+
+    private func effectivePreviewConfig(confirmed: Bool = true) throws -> String {
+        var (input, rules) = manualPreviewInput()
+        input = try withDefaultTunnel(input)
+        input.setup.home.tsControlUrl = "https://control.example"
+        rules.append(.init(names: "manual.example", server: "192.168.178.53", via: .wireGuard))
+        let preview = try Compiler.manualConnectPreview(input, rules: rules, tailnet: CompilerTests.previewTailnet(confirmed: confirmed))
+        var config = try object(Compiler.compile(input))
+        config["dns"] = try object(preview.dnsSection.string)
+        config["route"] = try object(preview.routeSection.string)
+        return try configText(config)
+    }
+
+    private func withDefaultTunnel(_ input: Compiler.Input) throws -> Compiler.Input {
+        var input = input
+        var wg = try XCTUnwrap(input.setup.home.wg)
+        wg.privateKey = Data(repeating: 3, count: 32).base64EncodedString()
+        wg.endpoint = "192.0.2.2:51820"
+        let route = Route(id: "exit", loc: Location(countryId: 1, countryCode: "NL", country: "Netherlands"), hue: 0)
+        input.setup.routes = [route]
+        input.setup.defaultRoute = route.id
+        input.links[route.id] = .wg(Server(name: "Fixture", host: "192.0.2.1", ip: "192.0.2.1", publicKey: "", load: 0), wg)
+        return input
+    }
+
+    func testPreviewVetRefusesExclusionsOnManualWireGuardRules() throws {
+        var (input, _) = manualPreviewInput(tailscale: false)
+        input.setup.sites = [:]
+        let name = "manual.example"
+        let baseline = try manualConfig(input, [.init(names: name, server: "192.168.178.53", via: .wireGuard)])
+        XCTAssertNoThrow(try ConfigVet.check(baseline, allowManualPreview: true))
+        var config = try object(baseline)
+        let actions = ["action", "server", "rcode", "outbound", "rewrite_ttl", "no_drop", "strategy", "disable_cache", "disable_optimistic_cache"]
+        for (section, expectedCount) in [("dns", 6), ("route", 3)] {
+            var count = 0
+            rules(&config, section) { rules in
+                for i in rules.indices {
+                    var match = rules[i]
+                    let children = match["rules"] as? [[String: Any]] ?? []
+                    guard ([match] + children).contains(where: { $0["domain_suffix"] as? [String] == [name] }) else { continue }
+                    var carved: [String: Any] = ["type": "logical", "mode": "and"]
+                    for action in actions { carved[action] = match.removeValue(forKey: action) }
+                    carved["rules"] = [match, ["domain_suffix": ["child.manual.example"], "invert": true]]
+                    rules[i] = carved
+                    count += 1
+                }
+            }
+            XCTAssertEqual(count, expectedCount, section)
+        }
+        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true))
+    }
+
+    func testPreviewVetRefusesDefaultTunnelResolverWithoutTailnetAccess() throws {
+        let (source, _) = manualPreviewInput(tailscale: false)
+        let input = try withDefaultTunnel(source)
+        let baseline = try manualConfig(input, [.init(names: "outside.example", server: "192.168.178.53", via: .wireGuard)])
+        XCTAssertNoThrow(try ConfigVet.check(baseline, allowManualPreview: true))
+        var config = try object(baseline)
+        var dns = try XCTUnwrap(config["dns"] as? [String: Any])
+        var servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let resolver = try XCTUnwrap(servers.firstIndex { $0["tag"] as? String == "dns-rule-0" })
+        servers[resolver]["server"] = "192.0.2.53"
+        servers[resolver]["detour"] = "r-exit"
+        dns["servers"] = servers
+        config["dns"] = dns
+        var route = try XCTUnwrap(config["route"] as? [String: Any])
+        var rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        let pin = try XCTUnwrap(rules.firstIndex { $0["outbound"] as? String == "home-wg" && $0["type"] as? String == "logical" })
+        var children = try XCTUnwrap(rules[pin]["rules"] as? [[String: Any]])
+        children[1]["ip_cidr"] = ["0.0.0.0/0"]
+        rules[pin]["rules"] = children
+        rules[pin]["outbound"] = "r-exit"
+        route["rules"] = rules
+        config["route"] = route
+        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true))
+    }
+
+    func testEffectivePreviewPassesVetAndThePinnedEngine() throws {
+        for confirmed in [true, false] {
+            let config = try effectivePreviewConfig(confirmed: confirmed)
+            let checked = try ConfigVet.check(config, allowManualPreview: true)
+            let walk = try EngineWalk(checked)
+            XCTAssertEqual(walk.lookup("corp.example", "TXT"), confirmed ? "server:dns-tailnet" : "rcode:REFUSED")
+            XCTAssertEqual(checked, try ConfigVet.check(checked, allowManualPreview: true))
+            XCTAssertThrowsError(try ConfigVet.check(config))
+            let engine = try XCTUnwrap(ProviderFixtures.engine())
+            XCTAssertNil(ProviderFixtures.engineRefusal(config, engine))
+            XCTAssertNil(ProviderFixtures.engineRefusal(checked, engine))
+        }
+    }
+
+    func testProductionManualRulesUseThePreviewAndRequireWholeGroups() throws {
+        for (label, source, manual) in manualPreviewCases() {
+            var input = source
+            input.setup.prefs.dnsRules = manual
+            input.tailnetDNSEnabled = false
+            let preview = try Compiler.manualConnectPreview(input, rules: manual)
+            let config = try Compiler.compile(input)
+            let baseline = try object(config)
+            XCTAssertEqual(baseline["dns"] as? NSDictionary,
+                           try JSONSerialization.jsonObject(with: Data(preview.dnsSection.string.utf8)) as? NSDictionary, label)
+            var expectedRoute = try object(preview.routeSection.string)
+            var expectedRules = try XCTUnwrap(expectedRoute["rules"] as? [[String: Any]])
+            let guardIndex = try XCTUnwrap(expectedRules.firstIndex { $0["inbound"] as? String == "tun"
+                && $0["network"] as? String == "tcp" && $0["port"] as? Int == 53 }, label)
+            expectedRules[guardIndex]["inbound"] = ["tun"]
+            expectedRoute["rules"] = expectedRules
+            XCTAssertEqual(baseline["route"] as? NSDictionary, expectedRoute as NSDictionary, label)
+            let checked = try ConfigVet.check(config, tailnetDNSEnabled: false, hasTailnetDNSCopy: false)
+            XCTAssertEqual(checked, try ConfigVet.check(checked), label)
+            let walk = try EngineWalk(checked)
+            let dns = try XCTUnwrap(baseline["dns"] as? [String: Any])
+            let servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+            for (suffix, tunnel, available) in [
+                ("wg.example", "home-wg", input.setup.home.wg != nil),
+                ("ts.example", "home-ts", input.setup.home.tailscale),
+            ] {
+                let name = "printer.\(suffix)"
+                let answer = walk.lookup(name, "TXT")
+                if available {
+                    let resolver = try XCTUnwrap(servers.first { answer == "server:" + ($0["tag"] as? String ?? "") }, label)
+                    XCTAssertEqual(resolver["server"] as? String, "192.168.178.53", label)
+                    XCTAssertEqual(resolver["detour"] as? String, tunnel, label)
+                } else {
+                    XCTAssertEqual(answer, "rcode:REFUSED", label)
+                }
+                XCTAssertEqual(walk.dial(RestoreTraffic.otherProgram, name: name, answer: ["192.168.178.70"]),
+                               available ? "exit:\(tunnel) 192.168.178.70" : "reject", label)
+            }
+
+            var damaged = baseline
+            rules(&damaged, "route") { $0.remove(at: guardIndex) }
+            XCTAssertThrowsError(try ConfigVet.check(configText(damaged)), label)
+        }
+    }
+
+    func testProductionVetAcceptsOnlyCompleteTailnetDNSGroups() throws {
+        var (input, _) = manualPreviewInput()
+        input = try withDefaultTunnel(input)
+        input.setup.home.tsControlUrl = "https://control.example"
+        input.setup.home.tsDns = try CompilerTests.previewTailnet()
+        input.setup.prefs.tailnetDns = false
+        let legacy = try Compiler.compile(input)
+        XCTAssertNoThrow(try ConfigVet.check(legacy), "Legacy home-ts and dns-tailnet still work")
+        input.setup.prefs.tailnetDns = true
+        let text = try Compiler.compile(input)
+        XCTAssertNotEqual(text, legacy)
+        XCTAssertNoThrow(try ConfigVet.check(text), "The extension must accept the production config")
+        XCTAssertThrowsError(try ConfigVet.check(text, tailnetDNSEnabled: false, hasTailnetDNSCopy: true))
+        XCTAssertThrowsError(try ConfigVet.check(text, tailnetDNSEnabled: true, hasTailnetDNSCopy: false))
+        func check(_ config: String) throws -> String {
+            try ConfigVet.check(config)
+        }
+        let checked = try check(text)
+        XCTAssertEqual(checked, try check(checked))
+        let engine = try XCTUnwrap(ProviderFixtures.engine())
+        XCTAssertNil(ProviderFixtures.engineRefusal(checked, engine))
+
+        var config = try object(text)
+        var dns = try XCTUnwrap(config["dns"] as? [String: Any])
+        var servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+        let index = try XCTUnwrap(servers.firstIndex { $0["server"] as? String == "192.0.2.53" })
+        servers[index]["detour"] = "direct"
+        dns["servers"] = servers
+        config["dns"] = dns
+        XCTAssertThrowsError(try check(configText(config)))
+
+        config = try object(text)
+        var route = try XCTUnwrap(config["route"] as? [String: Any])
+        var rules = try ruleList(config, "route")
+        let resolution = try XCTUnwrap(rules.firstIndex { $0["action"] as? String == "resolve" && $0["domain_suffix"] as? [String] == ["outside.example"] })
+        rules.remove(at: resolution)
+        route["rules"] = rules
+        config["route"] = route
+        XCTAssertThrowsError(try check(configText(config)))
+    }
+
+    func testEffectivePreviewVetRequiresWholeGroups() throws {
+        let text = try effectivePreviewConfig()
+        XCTAssertNoThrow(try ConfigVet.check(text, allowManualPreview: true))
+        let baseline = try object(text)
+        var tested = 0
+        for section in ["dns", "route"] {
+            let original = try XCTUnwrap(baseline[section] as? [String: Any])
+            let rules = try XCTUnwrap(original["rules"] as? [[String: Any]])
+            for i in rules.indices {
+                let rule = rules[i]
+                let json = try configText(rule)
+                guard json.contains("\"corp.example\""), !json.contains("manual.example") else { continue }
+                tested += 1
+                for key in rule.keys.sorted() {
+                    for value: Any? in [nil, 42] {
+                        var changed = rules
+                        changed[i][key] = value
+                        var config = baseline
+                        var part = original
+                        part["rules"] = changed
+                        config[section] = part
+                        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true),
+                                             "\(section)[\(i)].\(key) = \(String(describing: value))")
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(tested, 9)
+
+        var config = baseline
+        var route = try XCTUnwrap(config["route"] as? [String: Any])
+        var rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        let pin = try XCTUnwrap(rules.firstIndex { $0["outbound"] as? String == "r-exit"
+            && (try? configText($0).contains("\"outside.example\"")) == true })
+        rules[pin]["outbound"] = "direct"
+        route["rules"] = rules
+        config["route"] = route
+        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true))
+
+        var dns = try XCTUnwrap(baseline["dns"] as? [String: Any])
+        rules = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        let carved = try XCTUnwrap(rules.firstIndex { (try? configText($0).contains("\"magic.corp.example\"")) == true })
+        var children = try XCTUnwrap(rules[carved]["rules"] as? [[String: Any]])
+        children[1]["domain_suffix"] = ["other.corp.example"]
+        rules[carved]["rules"] = children
+        dns["rules"] = rules
+        config = baseline
+        config["dns"] = dns
+        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true))
+    }
+
+    /// Without local names, the preview mode is the production check: the same answer for every golden config, and the
+    /// same refusal for each one made invalid.
+    func testPreviewVetIsProductionVetWithoutLocalNames() throws {
+        let dir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/golden")
+        let files = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".json") }.sorted()
+        XCTAssertGreaterThanOrEqual(files.count, 30)
+        for file in files {
+            let text = try String(contentsOf: dir.appending(path: file), encoding: .utf8)
+            XCTAssertEqual(try ConfigVet.check(text, allowManualPreview: true), try ConfigVet.check(text), file)
+            var broken = try object(text)
+            rules(&broken, "route") { $0.removeFirst() }
+            XCTAssertThrowsError(try ConfigVet.check(configText(broken)), file)
+            XCTAssertThrowsError(try ConfigVet.check(configText(broken), allowManualPreview: true), file)
+            var unknown = try object(text)
+            edit(&unknown, "dns") { $0["reverse_mapping"] = true }
+            XCTAssertThrowsError(try ConfigVet.check(configText(unknown)), file)
+            XCTAssertThrowsError(try ConfigVet.check(configText(unknown), allowManualPreview: true), file)
+        }
+    }
+
+    /// Every rule and resolver the previews add, with any one field taken out or any flag turned false, at its top level
+    /// or in its own rules: never accepted, whatever ordinary rule it now looks like.
+    func testEveryFieldOfEveryPreviewRuleIsRequired() throws {
+        var tried = 0
+        for (label, input, rules) in manualPreviewCases() {
+            let text = try manualConfig(input, rules)
+            let base = try object(text)
+            let ordinary = try object(Compiler.compile(input))
+            XCTAssertNoThrow(try ConfigVet.check(text, allowManualPreview: true), label)
+            for section in ["dns", "route"] {
+                let known = Set(try ruleList(ordinary, section).map(canonical))
+                for (index, rule) in try ruleList(base, section).enumerated() where !known.contains(try canonical(rule)) {
+                    for (change, variant) in variants(rule) {
+                        var config = base
+                        self.rules(&config, section) { $0[index] = variant }
+                        tried += 1
+                        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true),
+                                             "\(label): \(section) rule \(index) \(change)")
+                    }
+                }
+            }
+            let servers = ((base["dns"] as? [String: Any])?["servers"] as? [[String: Any]]) ?? []
+            for (index, server) in servers.enumerated() where (server["tag"] as? String)?.hasPrefix("dns-rule-") == true {
+                for (change, variant) in variants(server) {
+                    var config = base
+                    edit(&config, "dns") { dns in
+                        var list = dns["servers"] as? [[String: Any]] ?? []
+                        list[index] = variant
+                        dns["servers"] = list
+                    }
+                    tried += 1
+                    XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true), "\(label): resolver \(index) \(change)")
+                }
+            }
+        }
+        XCTAssertGreaterThan(tried, 300)
+    }
+
+    /// The previews' own malformed shapes, from both reviews of the first attempt (E-2a2) and the ways a name's rules
+    /// must fit together: each refused.
+    func testMalformedManualShapeIsStillRefused() throws {
+        let cases = manualPreviewCases()
+        let chosen = try XCTUnwrap(cases.first { $0.label == "own tailnet suffix" })
+        let (input, entries) = (chosen.input, chosen.rules)
+        let base = try object(manualConfig(input, entries))
+        XCTAssertNoThrow(try ConfigVet.check(configText(base), allowManualPreview: true))
+
+        func refuses(_ label: String, _ mutate: (inout [String: Any]) throws -> Void) throws {
+            var config = base
+            try mutate(&config)
+            XCTAssertNotEqual(try canonical(config), try canonical(base), "\(label): nothing changed")
+            XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true), label)
+        }
+        /// Changes the first rule of [section] that [matches].
+        func refuses(_ section: String, _ label: String, where matches: @escaping ([String: Any]) -> Bool,
+                     _ mutate: @escaping (inout [String: Any]) -> Void) throws {
+            try refuses(label) { config in
+                var found = false
+                self.rules(&config, section) { list in
+                    guard let index = list.firstIndex(where: matches) else { return }
+                    found = true
+                    mutate(&list[index])
+                }
+                XCTAssertTrue(found, label)
+            }
+        }
+        func named(_ name: String) -> ([String: Any]) -> Bool { { ($0["domain_suffix"] as? [String]) == [name] } }
+        func named(_ name: String, _ action: String) -> ([String: Any]) -> Bool { { named(name)($0) && $0["action"] as? String == action } }
+        let wg = "wg.example"
+        let isEvaluate: ([String: Any]) -> Bool = { $0["action"] as? String == "evaluate" }
+        let isTerminal: ([String: Any]) -> Bool = { $0["disable_cache"] != nil }
+        let isResolve: ([String: Any]) -> Bool = { $0["action"] as? String == "resolve" && $0["inbound"] as? String == "tun" }
+        let isStandIn: ([String: Any]) -> Bool = { rule in
+            (rule["rules"] as? [[String: Any]])?.contains { $0["ip_accept_any"] != nil } == true
+        }
+        let isGuard: ([String: Any]) -> Bool = { $0["network"] as? String == "tcp" && $0["port"] as? Int == 53 }
+        /// The first rule of a carried name's DNS group.
+        let groupStart: ([String: Any]) -> Bool = {
+            Set($0.keys) == ["domain_suffix", "query_type", "action", "rcode"] && $0["query_type"] as? [String] == ["HTTPS", "SVCB"]
+        }
+        let servers = ((base["dns"] as? [String: Any])?["servers"] as? [[String: Any]]) ?? []
+        let home = servers.filter { ($0["tag"] as? String)?.hasPrefix("dns-rule-") == true }
+        func tag(_ rule: [String: Any]) -> String? { rule["server"] as? String }
+        /// The resolver of the other home tunnel.
+        func other(_ tag: Any?) -> String {
+            let detour = home.first { $0["tag"] as? String == tag as? String }?["detour"] as? String
+            return home.first { $0["detour"] as? String != detour }?["tag"] as? String ?? ""
+        }
+        XCTAssertEqual(Set(home.compactMap { $0["detour"] as? String }), ["home-wg", "home-ts"])
+        let resolverOfWG = try XCTUnwrap(try ruleList(base, "dns").first { named(wg)($0) && isEvaluate($0) }.flatMap(tag))
+
+        // First attempt, as tested there.
+        try refuses("dns", "disable_optimistic_cache must be a true flag", where: isEvaluate) { $0["disable_optimistic_cache"] = 1 }
+        try refuses("dns", "evaluate must use its home resolver", where: isEvaluate) { $0["server"] = "local" }
+        try refuses("dns", "respond must match an evaluated reply", where: { $0["action"] as? String == "respond" }) { $0["match_response"] = false }
+        try refuses("dns", "DNS rejection needs a name scope", where: { $0["action"] as? String == "reject" && $0["domain_suffix"] != nil }) {
+            $0.removeValue(forKey: "domain_suffix")
+        }
+        try refuses("dns", "disable_cache is a boolean", where: isTerminal) { $0["disable_cache"] = "true" }
+        try refuses("dns", "ip_accept_any requires match_response", where: isStandIn) { rule in
+            var children = rule["rules"] as? [[String: Any]] ?? []
+            children[1].removeValue(forKey: "match_response")
+            rule["rules"] = children
+        }
+        try refuses("route", "strategy must be ipv4_only", where: isResolve) { $0["strategy"] = "prefer_ipv6" }
+        try refuses("route", "resolve must skip the optimistic cache", where: isResolve) { $0["disable_optimistic_cache"] = false }
+        try refuses("route", "TCP 53 guard cannot target another address", where: isGuard) { $0["ip_cidr"] = ["0.0.0.0/0"] }
+        try refuses("route", "no_drop cannot be attached to a logical OR", where: { $0["type"] as? String == "logical" && $0["no_drop"] != nil }) {
+            $0["mode"] = "or"
+        }
+        for section in ["dns", "route"] {
+            try refuses(section, "\(section): a nested name predicate must be a logical AND", where: { rule in
+                rule["action"] as? String == "reject" && (rule["rules"] as? [[String: Any]])?.contains { $0["type"] as? String == "logical" } == true
+            }) { rule in
+                var children = rule["rules"] as? [[String: Any]] ?? []
+                if let nested = children.firstIndex(where: { $0["type"] as? String == "logical" }) { children[nested]["mode"] = "or" }
+                rule["rules"] = children
+            }
+        }
+        // Review 1: a removed safeguard, or a rule moved to the other tunnel's resolver.
+        try refuses("route", "resolve cannot drop both safeguards", where: isResolve) {
+            $0.removeValue(forKey: "strategy")
+            $0.removeValue(forKey: "disable_optimistic_cache")
+        }
+        try refuses("dns", "terminal rule cannot drop disable_cache", where: isTerminal) { $0.removeValue(forKey: "disable_cache") }
+        try refuses("dns", "evaluate and terminal share the route's resolver", where: { named(wg)($0) && isEvaluate($0) }) { $0["server"] = other($0["server"]) }
+        try refuses("dns", "terminal shares the evaluate resolver", where: { named(wg)($0) && isTerminal($0) }) { $0["server"] = other($0["server"]) }
+        try refuses("route", "route resolve shares the DNS resolver", where: { named(wg)($0) && isResolve($0) }) { $0["server"] = other($0["server"]) }
+        try refuses("route", "suffix-only no_drop needs a nonempty scope", where: named(wg, "reject")) { $0["domain_suffix"] = [String]() }
+        // Review 2: evidence removed, the terminal resolver turned local.
+        try refuses("dns", "a stand-in needs the evaluated answer as evidence", where: isStandIn) { rule in
+            rule["rules"] = Array((rule["rules"] as? [[String: Any]] ?? []).prefix(1))
+        }
+        try refuses("dns", "terminal resolver cannot become local", where: { named(wg)($0) && isTerminal($0) }) {
+            $0.removeValue(forKey: "disable_cache")
+            $0["server"] = "local"
+        }
+        try refuses("route", "route resolve cannot become local", where: { named(wg)($0) && isResolve($0) }) {
+            $0.removeValue(forKey: "strategy")
+            $0.removeValue(forKey: "disable_optimistic_cache")
+            $0["server"] = "local"
+        }
+        // How a name's rules fit together.
+        try refuses("respond before its evaluation") { config in
+            self.rules(&config, "dns") { list in
+                guard let e = list.firstIndex(where: { named(wg)($0) && isEvaluate($0) }) else { return XCTFail("no evaluate") }
+                list.swapAt(e, e + 2)
+            }
+        }
+        try refuses("a name's answer taken before its group") { config in
+            self.rules(&config, "dns") { list in
+                guard let tailnet = list.firstIndex(where: { $0["server"] as? String == "dns-tailnet" }) else { return XCTFail("no tailnet rule") }
+                list.insert(["domain_suffix": [wg], "server": "dns-tailnet"], at: tailnet)
+            }
+        }
+        try refuses("a name's connection taken before its group") { config in
+            self.rules(&config, "route") { list in
+                guard let resolve = list.firstIndex(where: isResolve) else { return XCTFail("no resolve") }
+                list.insert(["domain_suffix": [wg], "outbound": "direct"], at: resolve - 1)
+            }
+        }
+        // Before the groups only the shapes the compiler writes there: none of these, which ordinary validation takes,
+        // may take a local name's lookups or connections (a parent's, a child's, every app's) before its group does.
+        func beforeGroups(_ section: String, _ label: String, _ rule: [String: Any]) throws {
+            try refuses(label) { config in
+                self.rules(&config, section) { list in
+                    let first = section == "dns" ? list.firstIndex(where: groupStart) : list.firstIndex(where: isGuard)
+                    guard let first else { return XCTFail("\(label): no group") }
+                    list.insert(rule, at: first)
+                }
+            }
+            var plain = base
+            rules(&plain, section) { $0.append(rule) }
+            XCTAssertNoThrow(try ConfigVet.check(configText(plain), allowManualPreview: true), "\(label): after the groups it is ordinary")
+        }
+        let addresses = ["A", "AAAA"]
+        try beforeGroups("dns", "a parent's stand-in before the groups",
+                         ["domain_suffix": ["example"], "query_type": addresses, "server": "fake", "rewrite_ttl": 1])
+        try beforeGroups("dns", "a child's stand-in before the groups",
+                         ["domain_suffix": ["deep.\(wg)"], "query_type": addresses, "server": "fake", "rewrite_ttl": 1])
+        try beforeGroups("dns", "a second tailnet rule taking a parent", ["domain_suffix": ["example"], "server": "dns-tailnet"])
+        try beforeGroups("route", "every app sent direct before the groups", ["process_path_regex": ["."], "outbound": "direct"])
+        try beforeGroups("route", "every app's stand-ins sent direct before the groups",
+                         ["process_path_regex": ["."], "ip_cidr": ["198.18.0.0/15"], "outbound": "direct"])
+        try beforeGroups("route", "a parent sent direct for one app before the groups",
+                         ["process_path_regex": ["^/client$"], "domain_suffix": ["example"], "outbound": "direct"])
+        try refuses("an ordinary rule naming a home resolver") { config in
+            self.rules(&config, "dns") { $0.append(["query_type": ["TXT"], "server": resolverOfWG]) }
+        }
+        try refuses("a group split by an ordinary rule") { config in
+            self.rules(&config, "dns") { list in
+                guard let second = list.lastIndex(where: groupStart)
+                else { return XCTFail("no group") }
+                list.insert(["query_type": ["PTR"], "server": "local"], at: second)
+            }
+        }
+        try refuses("two groups out of order") { config in
+            self.rules(&config, "dns") { list in
+                guard let first = list.firstIndex(where: groupStart)
+                else { return XCTFail("no group") }
+                let group = Array(list[first..<(first + 6)])
+                list.removeSubrange(first..<(first + 6))
+                list.insert(contentsOf: group, at: first + 6)
+            }
+        }
+        try refuses("dns", "a group's HTTPS answer is part of it", where: { named(wg)($0) && $0["rcode"] as? String == "NOERROR" }) {
+            $0["rcode"] = "REFUSED"
+        }
+        try refuses("a carried name keeps its final refusal") { config in
+            self.rules(&config, "route") { list in list.removeAll { named(wg, "reject")($0) } }
+        }
+        try refuses("route", "a carried name stays in the resolver's tunnel", where: { $0["outbound"] as? String == "home-wg" && $0["type"] != nil }) {
+            $0["outbound"] = "home-ts"
+        }
+        try refuses("route", "a carried name never goes direct", where: { $0["outbound"] as? String == "home-wg" && $0["type"] != nil }) {
+            $0["outbound"] = "direct"
+        }
+        try refuses("the guard comes with the names") { config in self.rules(&config, "route") { $0.removeAll(where: isGuard) } }
+        try refuses("the guard comes before DNS is taken") { config in
+            self.rules(&config, "route") { list in
+                guard let g = list.firstIndex(where: isGuard) else { return XCTFail("no guard") }
+                list.swapAt(g, g + 1)
+            }
+        }
+        try refuses("the trusted names keep their refusal") { config in
+            self.rules(&config, "route") { list in
+                list.removeAll { rule in
+                    (rule["rules"] as? [[String: Any]])?.contains { child in
+                        (child["rules"] as? [[String: Any]])?.contains { $0["domain_suffix"] as? [String] == ["tail.wg.example"] && $0["invert"] == nil } == true
+                    } == true
+                }
+            }
+        }
+        try refuses("the scope names every local name") { config in
+            self.rules(&config, "dns") { list in
+                guard let i = list.firstIndex(where: { rule in
+                    rule["action"] as? String == "reject" && (rule["rules"] as? [[String: Any]])?.contains { $0["process_path_regex"] != nil } == true
+                }) else { return XCTFail("no process scope") }
+                var children = list[i]["rules"] as? [[String: Any]] ?? []
+                var scope = children[0]
+                var parts = scope["rules"] as? [[String: Any]] ?? []
+                parts[0]["domain_suffix"] = Array((parts[0]["domain_suffix"] as? [String] ?? []).dropFirst())
+                scope["rules"] = parts
+                children[0] = scope
+                list[i]["rules"] = children
+            }
+        }
+        try refuses("the scope trusts only the tailnet's own names") { config in
+            self.rules(&config, "route") { list in
+                for i in list.indices {
+                    guard var children = list[i]["rules"] as? [[String: Any]] else { continue }
+                    for c in children.indices {
+                        guard var parts = children[c]["rules"] as? [[String: Any]], parts.count == 2,
+                              parts[1]["domain_suffix"] as? [String] == ["tail.wg.example"] else { continue }
+                        parts[1]["domain_suffix"] = ["wg.example"]
+                        children[c]["rules"] = parts
+                    }
+                    list[i]["rules"] = children
+                }
+            }
+        }
+        // Review E-2a3: the guard before every DNS interception, with the UDP one right after the other.
+        try refuses("the guard comes before every DNS interception") { config in
+            self.rules(&config, "route") { list in
+                guard let g = list.firstIndex(where: isGuard) else { return XCTFail("no guard") }
+                list.insert(["protocol": "dns", "action": "hijack-dns"], at: g)
+            }
+        }
+        try refuses("the UDP interception follows") { config in
+            self.rules(&config, "route") { list in
+                guard let g = list.firstIndex(where: isGuard) else { return XCTFail("no guard") }
+                XCTAssertEqual(list[g + 2]["network"] as? String, "udp")
+                list.remove(at: g + 2)
+            }
+        }
+        // Review E-2a3: trusted names only as the compiler takes a tailnet suffix (two labels at least, not a country's
+        // public suffix, not ts.net itself).
+        for suffix in ["wg", "co.uk"] {
+            try refuses("trusted names as \(suffix)") { config in replacing("tail.wg.example", with: suffix, in: &config) }
+        }
+        // With Tailscale off the suffix is refused (NXDOMAIN): ts.net itself is never one.
+        let away = try XCTUnwrap(cases.first { $0.label == "own tailnet suffix, Tailscale off" })
+        let awayBase = try object(manualConfig(away.input, away.rules))
+        XCTAssertNoThrow(try ConfigVet.check(configText(awayBase), allowManualPreview: true))
+        for suffix in ["wg", "co.uk", "ts.net"] {
+            var config = awayBase
+            replacing("tail.wg.example", with: suffix, in: &config)
+            XCTAssertNotEqual(try canonical(config), try canonical(awayBase), suffix)
+            XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true), "Tailscale off, trusted names as \(suffix)")
+        }
+        try refuses("one ownerless refusal") { config in
+            self.rules(&config, "route") { list in
+                guard let i = list.firstIndex(where: { rule in
+                    rule["inbound"] == nil && (rule["rules"] as? [[String: Any]])?.contains { $0["network"] != nil } == true && rule["no_drop"] != nil
+                }) else { return XCTFail("no ownerless refusal") }
+                list.insert(list[i], at: i)
+            }
+        // Review E-2a3: with a blocked app, the local names' ownerless refusal is there; without one, it isn't.
+        let isOwnerless: ([String: Any]) -> Bool = { rule in
+            rule["no_drop"] != nil && (rule["rules"] as? [[String: Any]])?.contains { $0["network"] != nil } == true
+        }
+        try refuses("the ownerless refusal comes with a blocked app") { config in
+            self.rules(&config, "route") { list in
+                XCTAssertEqual(list.filter(isOwnerless).count, 1)
+                list.removeAll(where: isOwnerless)
+            }
+        }
+        let plainCase = try XCTUnwrap(cases.first { $0.label == "WireGuard true, Tailscale false" })
+        let plain = try object(manualConfig(plainCase.input, plainCase.rules))
+        var unblocked = plain
+        rules(&unblocked, "route") { list in
+            XCTAssertFalse(list.contains(where: isOwnerless))
+            // The blocked website's refusal carries the scope; the ownerless refusal goes right after it, as the compiler
+            // writes it with a blocked app.
+            guard let site = list.lastIndex(where: { rule in
+                rule["no_drop"] != nil && (rule["rules"] as? [[String: Any]]).map { $0.count >= 3 && $0[1]["domain"] != nil } == true
+            }), let scope = (list[site]["rules"] as? [[String: Any]])?[2] else { return XCTFail("no blocked website") }
+            list.insert(["type": "logical", "mode": "and", "action": "reject", "no_drop": true,
+                         "rules": [["inbound": "tun"], scope, ["network": ["tcp", "udp"]], ["process_path_regex": ["."], "invert": true]]],
+                        at: site + 1)
+        }
+        XCTAssertThrowsError(try ConfigVet.check(configText(unblocked), allowManualPreview: true), "an ownerless refusal with no blocked app")
+        }
+        func resolver(_ change: @escaping (inout [String: Any]) -> Void) -> (inout [String: Any]) throws -> Void {
+            { config in
+                self.edit(&config, "dns") { dns in
+                    var list = dns["servers"] as? [[String: Any]] ?? []
+                    guard let i = list.firstIndex(where: { $0["tag"] as? String == resolverOfWG }) else { return XCTFail("no resolver") }
+                    change(&list[i])
+                    dns["servers"] = list
+                }
+            }
+        }
+        try refuses("a home resolver takes no port", resolver { $0["server_port"] = 53 })
+        try refuses("a home resolver stays in its tunnel", resolver { $0["detour"] = "home-ts" })
+        try refuses("a home resolver never goes direct", resolver { $0["detour"] = "direct" })
+        try refuses("a home resolver is an address", resolver { $0["server"] = "resolver.example" })
+        // Review E-2a3: a home resolver is an address a local-name rule may store (`DnsRules.server`).
+        for address in ["127.0.0.1", "0.0.0.0", "224.0.0.53", "255.255.255.255", "100.100.100.100"] {
+            try refuses("a home resolver at \(address)", resolver { $0["server"] = address })
+        }
+        try refuses("no spare home resolver") { config in
+            self.edit(&config, "dns") { dns in
+                var list = dns["servers"] as? [[String: Any]] ?? []
+                list.append(["type": "udp", "tag": "dns-rule-9", "server": "192.168.178.53", "detour": "home-wg"])
+                dns["servers"] = list
+            }
+        }
+        try refuses("a home resolver keeps its entry's tag") { config in
+            let renamed = "dns-rule-x"
+            try resolver { $0["tag"] = renamed }(&config)
+            for section in ["dns", "route"] {
+                self.rules(&config, section) { list in
+                    for i in list.indices where list[i]["server"] as? String == resolverOfWG { list[i]["server"] = renamed }
+                }
+            }
+        }
+    }
+
+    /// [config]'s DNS and routing sections with every string [old] (at any depth) replaced by [new].
+    private func replacing(_ old: String, with new: String, in config: inout [String: Any]) {
+        func swap(_ v: Any) -> Any {
+            if let s = v as? String { return s == old ? new : s }
+            if let a = v as? [Any] { return a.map(swap) }
+            if let o = v as? [String: Any] { return o.mapValues(swap) }
+            return v
+        }
+        for section in ["dns", "route"] { config[section] = config[section].map(swap) }
+    }
+
+    /// A local name that is the tailnet's suffix: the tailnet's rule names it before the groups (the one rule there that may),
+    /// and only in the compiler's shape, with the trusted names' refusal in routing.
+    func testTailnetSuffixAsLocalNameKeepsItsExactShape() throws {
+        let chosen = try XCTUnwrap(manualPreviewCases().first { $0.label == "local name is the tailnet suffix" })
+        let base = try object(manualConfig(chosen.input, chosen.rules))
+        XCTAssertNoThrow(try ConfigVet.check(configText(base), allowManualPreview: true))
+        let suffix = "tail.wg.example"
+        let isTailnet: ([String: Any]) -> Bool = { $0["server"] as? String == "dns-tailnet" && $0["domain_suffix"] as? [String] == [suffix] }
+        func refuses(_ label: String, _ section: String, _ change: (inout [[String: Any]]) -> Void) throws {
+            var config = base
+            rules(&config, section, change)
+            XCTAssertNotEqual(try canonical(config), try canonical(base), label)
+            XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true), label)
+        }
+        try refuses("without the trusted names' refusal", "route") { list in
+            list.removeAll { rule in
+                rule["no_drop"] != nil && (rule["rules"] as? [[String: Any]]).map { $0.count == 2 && $0[1]["type"] != nil } == true
+            }
+        }
+        try refuses("the tailnet's rule naming another local name", "dns") { list in
+            guard let i = list.firstIndex(where: isTailnet) else { return XCTFail("no tailnet rule") }
+            list[i]["domain_suffix"] = [suffix, "wg.example"]
+        }
+        try refuses("a second rule naming the suffix before the groups", "dns") { list in
+            guard let i = list.firstIndex(where: isTailnet) else { return XCTFail("no tailnet rule") }
+            list.insert(["domain_suffix": [suffix], "action": "predefined", "rcode": "NXDOMAIN"], at: i + 1)
+        }
+    }
+
+    /// The extension can't see the compiler or the stored rules: its copies of their rules stay the same.
+    func testPreviewVetMirrorsTheCompilersRules() {
+        XCTAssertEqual(ConfigVet.tailnetReverse, Compiler.tailnetReverse)
+        let suffixes = ["tail.wg.example", "home.arpa", "a.ts.net", "x.in-addr.arpa", "wg", "ts.net", "co.uk", "com.br", "ac.jp",
+                        "example.co.uk", "Tail.example", "tail.example.", ".tail.example", "a..b", "-a.b", "a-.b", "a_b.c", "1.2",
+                        String(repeating: "a", count: 63) + ".b", String(repeating: "a", count: 64) + ".b", " a.b", "co.ukx", "xco.uk"]
+        for s in suffixes { XCTAssertEqual(ConfigVet.tailnetSuffix(s), Compiler.tsSuffix(s) == s, s) }
+        let servers = ["192.168.178.53", "10.0.0.1", "1.1.1.1", "0.1.2.3", "127.0.0.1", "126.255.255.255", "128.0.0.1", "223.255.255.255",
+                       "224.0.0.1", "239.255.255.255", "240.0.0.1", "255.255.255.254", "255.255.255.255", "100.100.100.100",
+                       "100.100.100.101", "01.2.3.4", "1.2.3", "1.2.3.4.5", "1.2.3.256", " 1.2.3.4", "1.2.3.4 ", "", "a.b.c.d", "1.2.3.+4"]
+        for s in servers { XCTAssertEqual(ConfigVet.localNameServer(s), DnsRules.server(s) == s, s) }
+    }
+
+    func testProtectionPreviewsStayOutsidePreviewVet() throws {
+        let (input, entries) = manualPreviewInput()
+        let preview = try Compiler.manualProtectionPreview(input, rules: entries, mode: .staleFallback)
+        let legacy = try Compiler.staleFallback(input.setup, selfPattern: input.selfPattern, apps: input.apps)
+        XCTAssertTrue(ConfigVet.isFallback(try ConfigVet.check(legacy), blocks: true))
+        var config = try object(legacy)
+        config["dns"] = try JSONSerialization.jsonObject(with: Data(preview.dnsSection.string.utf8))
+        config["route"] = try JSONSerialization.jsonObject(with: Data(preview.routeSection.string.utf8))
+        XCTAssertThrowsError(try ConfigVet.check(configText(config)))
+        XCTAssertThrowsError(try ConfigVet.check(configText(config), allowManualPreview: true))
+    }
+
+    /// Which of the previews' optional shapes [config] holds, read from its rules.
+    private func previewShapes(_ config: [String: Any]) throws -> Set<String> {
+        var out: Set<String> = []
+        func children(_ rule: [String: Any]) -> [[String: Any]] { rule["rules"] as? [[String: Any]] ?? [] }
+        for rule in try ruleList(config, "dns") {
+            if rule["action"] as? String == "evaluate" { out.insert("evaluate") }
+            if children(rule).contains(where: { $0["ip_accept_any"] != nil }) { out.insert("stand-in") }
+            if Set(rule.keys) == ["domain_suffix", "action"] { out.insert("no tunnel") }
+        }
+        for rule in try ruleList(config, "route") {
+            if Set(rule.keys) == ["process_path_regex", "ip_cidr", "outbound"] { out.insert("blocked app's LAN") }
+            if rule["auth_user"] != nil { out.insert("probe") }
+        }
+        for rule in try ruleList(config, "route") where rule["type"] != nil {
+            let own = children(rule)
+            if rule["outbound"] as? String == "home-ts" { out.insert("Tailscale pin") }
+            guard rule["no_drop"] != nil else { continue }
+            if own.contains(where: { $0["process_path_regex"] != nil && $0["invert"] == nil }) { out.insert("process scope") }
+            if own.contains(where: { $0["network"] != nil }) { out.insert("ownerless") }
+            if own.count == 2, children(own[1]).last.map({ $0["invert"] == nil }) == true { out.insert("trusted") }
+        }
+        return out
+    }
+
+    private func manualPreviewInput(wireGuard: Bool = true, tailscale: Bool = true) -> (Compiler.Input, [DnsRule]) {
+        let peer = WgPeer(name: "Home", privateKey: Data(repeating: 1, count: 32).base64EncodedString(),
+                          address: ["192.168.178.1/24"], publicKey: Data(repeating: 2, count: 32).base64EncodedString(),
+                          endpoint: "192.0.2.1:51820", allowedIps: ["192.168.178.0/24"])
+        var setup = Setup(routes: [], defaultRoute: DIRECT,
+                          home: Home(tailscale: tailscale, subnets: ["192.168.178.0/24"], wg: wireGuard ? peer : nil))
+        setup.sites = ["blocked.example": BLOCK]
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "^/Applications/unbraid[.]app/")
+        let rules = [
+            DnsRule(names: "wg.example", server: "192.168.178.53", via: .wireGuard),
+            DnsRule(names: "ts.example", server: "192.168.178.53", via: .tailscale),
+            DnsRule(names: "child.blocked.example", server: "192.168.178.53", via: .wireGuard),
+        ]
+        return (input, rules)
+    }
+
+    /// The compiled config with the connect preview's DNS and routing sections.
+    private func manualConfig(_ input: Compiler.Input, _ rules: [DnsRule]) throws -> String {
+        let preview = try Compiler.manualConnectPreview(input, rules: rules)
+        var config = try object(Compiler.compile(input))
+        config["dns"] = try JSONSerialization.jsonObject(with: Data(preview.dnsSection.string.utf8))
+        config["route"] = try JSONSerialization.jsonObject(with: Data(preview.routeSection.string.utf8))
+        return try configText(config)
+    }
+
+    /// The compiled config with the DNS preview's section and the ordinary routing.
+    private func dnsOnlyConfig(_ input: Compiler.Input, _ rules: [DnsRule]) throws -> String {
+        var config = try object(Compiler.compile(input))
+        config["dns"] = try JSONSerialization.jsonObject(with: Data(Compiler.manualDNSPreview(input, rules: rules).section.string.utf8))
+        return try configText(config)
+    }
+
+    private func object(_ text: String) throws -> [String: Any] {
+        try XCTUnwrap(JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any])
+    }
+
+    private func ruleList(_ config: [String: Any], _ section: String) throws -> [[String: Any]] {
+        try XCTUnwrap((config[section] as? [String: Any])?["rules"] as? [[String: Any]])
+    }
+
+    private func canonical(_ value: Any) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: value, options: [.sortedKeys]), as: UTF8.self)
+    }
+
+    /// [item] with one field taken out, or one flag turned false: at its top level and in its own rules, two deep.
+    private func variants(_ item: [String: Any]) -> [(String, [String: Any])] {
+        var out: [(String, [String: Any])] = []
+        for key in item.keys.sorted() {
+            var without = item
+            without.removeValue(forKey: key)
+            out.append(("without \(key)", without))
+            if let flag = item[key] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID(), flag.boolValue {
+                var off = item
+                off[key] = false
+                out.append(("\(key) false", off))
+            }
+            if key == "rules", let children = item[key] as? [[String: Any]] {
+                for (i, child) in children.enumerated() {
+                    for (change, variant) in variants(child) {
+                        var list = children
+                        list[i] = variant
+                        var changed = item
+                        changed[key] = list
+                        out.append(("rules[\(i)] \(change)", changed))
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    private func configText(_ config: [String: Any]) throws -> String {
+        String(decoding: try JSONSerialization.data(withJSONObject: config), as: UTF8.self)
+    }
+
+    func testTailscaleOutputStaysPrivateForEntireProducerLifetime() throws {
+        let unaffected = try ConfigVet.check(Fixture.text("golden/openvpn.json"))
+        let directWithTailnet = try ConfigVet.check(Fixture.text("golden/direct-default.json"))
+        XCTAssertTrue(EngineOutput.protects(directWithTailnet))
+        var config = try golden("tailscale-exit")
+        var endpoints = try XCTUnwrap(config["endpoints"] as? [[String: Any]])
+        let index = try XCTUnwrap(endpoints.firstIndex { $0["type"] as? String == "tailscale" })
+        let first = EngineOutput()
+        let independent = EngineOutput()
+        let delayed = {
+            first.trace("old-observed-admin-canary")
+        }
+        XCTAssertEqual(try first.prepare(unaffected), unaffected)
+        XCTAssertTrue(first.rawTextAllowed)
+        let engine = try ProviderFixtures.engine()
+        var engineChecks = 0
+        for name in ["a", "direct", "synthetic-privacy-canary", "unbraid"] {
+            endpoints[index]["hostname"] = name
+            config["endpoints"] = endpoints
+            let bytes = try JSONSerialization.data(withJSONObject: config)
+            let stored = try ConfigVet.check(String(decoding: bytes, as: UTF8.self))
+            let run = try first.prepare(stored)
+            XCTAssertFalse(first.rawTextAllowed)
+            let actual = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(run.utf8)) as? [String: Any])
+            let log = try XCTUnwrap(actual["log"] as? [String: Any])
+            let disabled = try XCTUnwrap(log["disabled"] as? NSNumber)
+            XCTAssertEqual(CFGetTypeID(disabled), CFBooleanGetTypeID())
+            XCTAssertTrue(disabled.boolValue)
+            var expected = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(stored.utf8)) as? [String: Any])
+            expected["log"] = ["disabled": true]
+            XCTAssertTrue((actual as NSDictionary).isEqual(expected as NSDictionary), "Only the log sink should change")
+            XCTAssertThrowsError(try ConfigVet.check(run))
+            XCTAssertEqual(EngineOutput.failure("could not start \(name)", protect: !first.rawTextAllowed, category: .start),
+                           "The tunnel couldn't start. Try again.")
+            if let engine {
+                XCTAssertNil(ProviderFixtures.engineRefusal(run, engine))
+                engineChecks += 1
+            }
+
+            // A cold server cannot replay an older server's text, and a restored Tailscale config is private again.
+            let restarted = EngineOutput()
+            XCTAssertTrue(restarted.rawTextAllowed)
+            _ = try restarted.prepare(stored)
+            XCTAssertFalse(restarted.rawTextAllowed)
+        }
+        if engine != nil {
+            XCTAssertEqual(engineChecks, 4)
+            print("Checked \(engineChecks) private runtime configurations with the engine")
+        }
+        // Losing the initial reply, then removing Tailscale from that server, cannot reopen any old callback.
+        let resetRun = try first.prepare(unaffected)
+        XCTAssertNotEqual(resetRun, unaffected)
+        XCTAssertNil(delayed())
+        XCTAssertEqual(EngineOutput.failure("old-observed-admin-canary", protect: !first.rawTextAllowed, category: .reload),
+                       "The tunnel couldn't apply the change.")
+        XCTAssertEqual(try independent.prepare(unaffected), unaffected)
+        XCTAssertTrue(independent.rawTextAllowed)
+        XCTAssertEqual(independent.trace("ordinary local trace"), "ordinary local trace")
+        let unstarted = EngineOutput()
+        unstarted.restrict(for: directWithTailnet)
+        XCTAssertNil(unstarted.trace("failed-before-start-canary"))
+        XCTAssertEqual(EngineOutput.failure("test failure", protect: !independent.rawTextAllowed, category: .start), "test failure")
+
+        let uncertain = EngineOutput()
+        XCTAssertThrowsError(try uncertain.prepare("unreadable"))
+        XCTAssertFalse(uncertain.rawTextAllowed)
+    }
+
+    func testTailscaleOutputProtectionCoversEngineKeyCasingAndMalformedLists() {
+        for protected in [
+            #"{"ENDPOINTS":[{"TyPe":"TailScale"}]}"#,
+            #"{"OUTBOUNDS":[{"type":"TAILSCALE"}]}"#,
+            #"{"endpoints":null}"#,
+            #"{"endpoints":["wireguard"]}"#,
+            #"{"endpoints":[{"type":42}]}"#,
+            #"{"endpoints":[{"type":"wireguard","Type":"tailscale"}]}"#,
+            "unreadable",
+        ] {
+            XCTAssertTrue(EngineOutput.protects(protected), protected)
+        }
+        for independent in [
+            #"{"endpoints":[],"outbounds":[]}"#,
+            #"{"ENDPOINTS":[{"TyPe":"WireGuard"}]}"#,
+        ] {
+            XCTAssertFalse(EngineOutput.protects(independent), independent)
+        }
+    }
+
+    func testTailscaleNativeBoundaryPreservesGuidanceAndCacheClassification() throws {
+        let config = try ConfigVet.check(Fixture.text("golden/tailscale-exit.json"))
+        let producer = EngineOutput()
+        let appText = "Open unbraid and connect once to update the saved connection."
+        let address = "native-private-canary"
+        let native = NSError(domain: "synthetic.engine", code: 72, userInfo: [
+            NSLocalizedDescriptionKey: "initialize cache-file: \(FakePool.damagedCache): \(address)",
+        ])
+        var classified: Bool?
+        var ran = false
+        XCTAssertThrowsError(try producer.runConfiguration(config, .reload, cacheRefused: { classified = $0 }) { runtime in
+            ran = true
+            XCTAssertFalse(producer.rawTextAllowed)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(runtime.utf8)) as? [String: Any])
+            XCTAssertEqual((json["log"] as? [String: Bool])?["disabled"], true)
+            throw native
+        }) { error in
+            XCTAssertEqual(error.localizedDescription, "The tunnel couldn't apply the change.")
+            XCTAssertEqual((error as NSError).code, 72)
+            XCTAssertNil((error as NSError).userInfo[NSUnderlyingErrorKey])
+        }
+        XCTAssertTrue(ran)
+        XCTAssertEqual(classified, true)
+
+        // The same Swift error type is safe or private depending on which side of the native call threw it.
+        func attempt(preflight: () throws -> Void, start: () throws -> Void) throws {
+            try preflight()
+            try producer.native(.start, start)
+        }
+        XCTAssertThrowsError(try attempt(preflight: { throw Fail(appText) }, start: { XCTFail("Start must not run") })) {
+            XCTAssertEqual(Redact.clean($0.localizedDescription), appText)
+        }
+        XCTAssertThrowsError(try attempt(preflight: {}, start: { throw Fail(address) })) {
+            XCTAssertEqual(Redact.clean($0.localizedDescription), "The tunnel couldn't start. Try again.")
+        }
+        XCTAssertThrowsError(try EngineOutput().native(.start) { throw native }) {
+            XCTAssertEqual(($0 as NSError).domain, "synthetic.engine")
+            XCTAssertEqual(($0 as NSError).code, 72)
+        }
+    }
+
     func testDirectDefaultSplitGoldenRefusesOwnerlessConnectionsAndPassesVet() throws {
         let text = Fixture.text("golden/direct-default.json")
         XCTAssertNoThrow(try ConfigVet.check(text))
@@ -1466,6 +2469,75 @@ final class FallbackConfigTests: XCTestCase {
             { var d = $0["dns"] as? [String: Any] ?? [:]; d["rules"] = [["query_type": ["TXT"], "server": "local"]]; $0["dns"] = d },
         ]
         for (i, change) in fine.enumerated() { XCTAssertTrue(ConfigVet.isFallback(try with(change)), "fine \(i)") }
+    }
+
+    func testPauseWithLocalNamesPassesExtensionVet() throws {
+        let input = timedPauseSource()
+        let paused = Compiler.Input(setup: Compiler.pausedSetup(input.setup), links: [:], apps: input.apps,
+                                    selfPattern: input.selfPattern, tsSuffix: input.tsSuffix,
+                                    siteDomain: .given(input.websiteDomain), protectsTailnetDNS: true)
+        XCTAssertTrue(paused.needsPauseTunnel)
+        let checked = try ConfigVet.check(Compiler.compile(paused))
+        // PacketTunnelProvider rebuilds the guard even when the reload can keep the current fake address block.
+        XCTAssertEqual(try ConfigVet.fakeBlock(checked, 0), checked)
+        XCTAssertNoThrow(try ConfigVet.fakeBlock(checked, 1))
+        let walk = try EngineWalk(checked)
+        for type in ["A", "AAAA", "TXT", "HTTPS", "SVCB"] {
+            XCTAssertEqual(walk.lookup("printer.lan", type), "rcode:REFUSED", type)
+        }
+        XCTAssertEqual(walk.dial(RestoreTraffic.otherProgram, name: "printer.lan", answer: ["192.168.1.1"]), "reject")
+        XCTAssertEqual(walk.lookup("uncovered.example", "TXT"), "server:local")
+    }
+
+    func testLocalNamesProtectionPassesFallbackExtensionVet() throws {
+        let input = timedPauseSource()
+        let denied = try ConfigVet.check(Compiler.denyAll(input))
+        let stale = try ConfigVet.check(Compiler.staleFallback(input.setup, selfPattern: input.selfPattern, apps: input.apps))
+        let emergency = try ConfigVet.check(Compiler.fallback(prefs: input.setup.prefs, selfPattern: input.selfPattern))
+        XCTAssertTrue(ConfigVet.isFallback(stale, blocks: true), "stale fallback XPC vet")
+        XCTAssertTrue(ConfigVet.isFallback(emergency), "emergency fallback XPC vet")
+        for (label, checked) in [("deny-all", denied), ("stale fallback", stale), ("emergency fallback", emergency)] {
+            XCTAssertNoThrow(try ConfigVet.fakeBlock(checked, 1), label)
+        }
+    }
+
+    private func timedPauseSource() -> Compiler.Input {
+        var prefs = Prefs()
+        prefs.tailnetDns = true
+        prefs.dnsRules = [DnsRule(names: "lan", server: "192.168.1.1", via: .tailscale)]
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: [:], favorites: [], home: Home(tailscale: true), prefs: prefs)
+        return Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "^/unbraid$", tsSuffix: nil)
+    }
+
+    func testEmergencyFallbackRequiresMatchingEarlyDNSAndTunnelRefusals() throws {
+        var prefs = Prefs()
+        prefs.dnsRules = [DnsRule(names: "home.arpa", server: "192.0.2.53", via: .wireGuard),
+                          DnsRule(names: "lab.lan", server: "192.0.2.54", via: .tailscale)]
+        let json = try Compiler.fallback(prefs: prefs, selfPattern: "^/unbraid$")
+        XCTAssertTrue(ConfigVet.isFallback(try ConfigVet.check(json)))
+        XCTAssertFalse(json.contains("192.0.2.53"))
+        XCTAssertFalse(json.contains("192.0.2.54"))
+
+        let root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+        let changes: [(String, ([[String: Any]]) -> [[String: Any]])] = [
+            ("dns", { Array($0.dropFirst()) }),
+            ("dns", { Array($0.dropFirst()) + $0.prefix(1) }),
+            ("dns", { [["domain_suffix": ["elsewhere.lan"], "action": "predefined", "rcode": "REFUSED"]] + $0 }),
+            ("route", { rules in rules.filter { $0["domain_suffix"] == nil } }),
+            ("route", { rules in rules.filter { $0["network"] as? String != "tcp" } }),
+            ("route", { rules in rules.filter { $0["domain_suffix"] == nil } + rules.filter { $0["domain_suffix"] != nil } }),
+            ("route", { $0 + [["process_name": ["fixture"], "action": "reject"]] }),
+        ]
+        for (index, (section, mutate)) in changes.enumerated() {
+            var altered = root
+            var part = try XCTUnwrap(root[section] as? [String: Any])
+            part["rules"] = mutate(try XCTUnwrap(part["rules"] as? [[String: Any]]))
+            altered[section] = part
+            let candidate = String(decoding: try JSONSerialization.data(withJSONObject: altered), as: UTF8.self)
+            if let checked = try? ConfigVet.check(candidate) {
+                XCTAssertFalse(ConfigVet.isFallback(checked), "change \(index)")
+            }
+        }
     }
 
     func testTheSealedFallbackIsMarkedAndAnOlderCopyIsNot() throws {

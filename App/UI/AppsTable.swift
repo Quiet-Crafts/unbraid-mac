@@ -11,6 +11,7 @@ struct AppsTable: NSViewRepresentable {
     let week: [String: Int64]
     let peak: Int64
     let page: String
+    let viaMarks: Set<String>
     @Binding var selection: Set<String>
     @Binding var sort: AppsSort
     var sites = false
@@ -81,6 +82,7 @@ struct AppsTable: NSViewRepresentable {
         c.undo = context.environment.undoManager
         c.week = week
         c.peak = peak
+        c.viaMarks = viaMarks
         c.apply(rows, page: page)
     }
 
@@ -134,6 +136,7 @@ struct AppsTable: NSViewRepresentable {
         var undo: UndoManager?
         var week: [String: Int64] = [:]
         var peak: Int64 = 0
+        var viaMarks: Set<String> = []
         private var rows: [Row] = []
         private var page: String?
         /// The table is being brought in line with the view: what it reports back meanwhile isn't the user's doing.
@@ -179,7 +182,7 @@ struct AppsTable: NSViewRepresentable {
         private func fill(_ cell: NSView, with row: Row) {
             switch cell {
             case let c as AppCell: c.show(row, site: sites)
-            case let c as RouteCell: c.show(row, site: sites) { [weak self, weak c] in if let c { self?.openMenu(row, from: c) } }
+            case let c as RouteCell: c.show(row, site: sites, viaMarks: viaMarks) { [weak self, weak c] in if let c { self?.openMenu(row, from: c) } }
             case let c as WeekRowCell: c.show(row.id, bytes: week[row.id], peak: peak, site: sites)
             default: break
             }
@@ -541,24 +544,19 @@ private final class AppCell: DrawnCell {
         .withSymbolConfiguration(.init(pointSize: Measure.tableIcon * 0.5, weight: .regular).applying(.init(paletteColors: [.labelColor])))
     private var site = false
 
-    func show(_ row: Row, site: Bool = false) {
+    func show(_ row: Row, site: Bool = false, rules: [DnsRule] = []) {
         let model = AppModel.shared
         if site {
             // A website: a globe in the tile, its address, and its route said with it to VoiceOver.
             setAccessibilityElement(true)
             setAccessibilityRole(.staticText)
-            // A route or Direct for a name on the own network or tailnet (saved before such names were refused) is
-            // not applied: the name keeps its own resolver and its app's route. Said on the row, with why.
-            let s = model.setup
-            // A block of a .local name holds only for what passes unbraid: said the same way.
-            let unapplied = Sites.notApplied(row.id, in: s).map { "Not applied: " + $0 }, limited = Sites.limited(row.id, in: s)
-            let why = unapplied ?? limited, aside = unapplied != nil ? "Not applied" : limited != nil ? "Partly blocked" : nil
-            setAccessibilityLabel([row.name, row.routeName, aside].compactMap { $0 }.joined(separator: ", "))
-            let new = Shows(name: row.name, aside: aside, conflict: why)
+            let text = Sites.rowText(row.id, name: row.name, route: row.routeName, in: model.setup, rules: rules)
+            setAccessibilityLabel(text.accessibility)
+            let new = Shows(name: row.name, aside: text.aside, conflict: text.reason)
             guard new != shows || !self.site else { return }
             shows = new; self.site = true
             // The whole name on hover too: a long one is cut in the column.
-            toolTip = [row.name, why].compactMap { $0 }.joined(separator: "\n")
+            toolTip = text.tooltip
             needsDisplay = true
             return
         }
@@ -639,6 +637,7 @@ private final class RouteCell: DrawnCell {
         var label = ""
         var inherited = true
         var color = NSColor.clear
+        var via = false
         /// After the route's name, in the dim colour: " · Default", or " · Not applied" for a website rule that isn't.
         var note: String?
         /// Why a website rule isn't applied, for the tooltip: part of what is shown, so a new reason is drawn.
@@ -658,21 +657,23 @@ private final class RouteCell: DrawnCell {
     private static let chevron = chevron(Palette.nsDim)
     private static let selectedChevron = chevron(selectionInk)
 
-    func show(_ row: Row, site: Bool = false, press: @escaping () -> Void) {
+    func show(_ row: Row, site: Bool = false, viaMarks: Set<String>, press: @escaping () -> Void) {
         self.press = press
         let app = row.id
         let s = AppModel.shared.setup
         // A website always has a route of its own: it never follows a default.
         let current = site ? s.sites[app] ?? DIRECT : s.apps[app]
+        // An active proxy override uses Direct and keeps its dot next to the saved choice.
         let savedRoute = row.proxyName.map { _ in row.routeName }
         let id = savedRoute == nil ? current ?? s.defaultRoute : DIRECT
         // A website rule that isn't applied (`Sites.applied`) reads dimmed, as a route it doesn't take.
-        let unapplied = site && s.sites[app] != nil && !Sites.isApplied(app, in: s)
-        let reason = unapplied ? Sites.notApplied(app, in: s).map { "Not applied: " + $0 } : nil
+        let label = s.label(id)
+        let routeText = AppsTableRouteText(app: app, site: site, current: current, savedRoute: savedRoute, label: label, in: s)
+        let unapplied = routeText.unapplied
         let inherited = savedRoute == nil && (current == nil || unapplied)
         let note = unapplied ? " · Not applied" : inherited ? " · Default" : nil
-        let new = Shows(app: app, label: s.label(id), inherited: inherited, color: s.nsColor(id),
-                        note: note, reason: reason, savedRoute: savedRoute)
+        let new = Shows(app: app, label: label, inherited: inherited, color: s.nsColor(id),
+                        via: savedRoute == nil && viaMarks.contains(id), note: note, reason: routeText.reason, savedRoute: savedRoute)
         guard new != shows else { return }
         shows = new
         let font = CellFont.route
@@ -683,13 +684,11 @@ private final class RouteCell: DrawnCell {
         if let note = new.note { selected.append(attributed(note, font, selectionInk.withAlphaComponent(0.75))) }
         selectedText = selected
         wordsWidth = textWidth(words) + 1
-        toolTip = savedRoute.map { "Direct, \($0) (saved choice)" }
-            ?? (unapplied ? reason : site ? "This website's route, in every app" : current == nil ? "Follows the default route" : current == s.defaultRoute ? "Chosen: stays on this route if the default changes" : "Its own route")
+        toolTip = routeText.tooltip
         setAccessibilityElement(true)
         setAccessibilityRole(.popUpButton)
         setAccessibilityLabel("Route for \(site ? app : AppModel.shared.appName(app))")
-        setAccessibilityValue(savedRoute.map { "\(new.label), \($0) (saved choice)" }
-            ?? (unapplied ? "\(new.label), not applied" : current == nil ? "\(new.label), default" : new.label))
+        setAccessibilityValue(routeText.accessibilityValue)
         needsDisplay = true
     }
 
@@ -699,7 +698,9 @@ private final class RouteCell: DrawnCell {
     override func draw(_ dirtyRect: NSRect) {
         let chevron = onSelection ? Self.selectedChevron : Self.chevron
         let chevronWidth = chevron?.size.width ?? 8
-        let chrome: CGFloat = 8 + 6 + 6 + 6 + chevronWidth + 9
+        let secondBar = shows.via ? DoubleSlash.separation(height: 12, barWidth: 3) : 0
+        let markWidth = 6 + secondBar
+        let chrome: CGFloat = 8 + markWidth + 6 + 6 + chevronWidth + 9
         let textWidth = min(wordsWidth, bounds.width - chrome)
         let height: CGFloat = 24
         let chip = NSRect(x: 0.5, y: floor(bounds.midY - height / 2) + 0.5, width: floor(textWidth + chrome), height: height - 1)
@@ -720,14 +721,18 @@ private final class RouteCell: DrawnCell {
             dot.stroke()
         } else {
             // The route slash sits at the logo's angle.
-            var turn = AffineTransform(translationByX: slashCentre.x, byY: slashCentre.y)
-            turn.rotate(byDegrees: 18)
-            let slash = NSBezierPath(roundedRect: NSRect(x: -1.5, y: -6, width: 3, height: 12), xRadius: 1.5, yRadius: 1.5)
-            slash.transform(using: turn)
+            func drawSlash(at x: CGFloat) {
+                var turn = AffineTransform(translationByX: x, byY: slashCentre.y)
+                turn.rotate(byDegrees: 18)
+                let slash = NSBezierPath(roundedRect: NSRect(x: -1.5, y: -6, width: 3, height: 12), xRadius: 1.5, yRadius: 1.5)
+                slash.transform(using: turn)
+                slash.fill()
+            }
             mark.setFill()
-            slash.fill()
+            drawSlash(at: slashCentre.x)
+            if secondBar > 0 { drawSlash(at: slashCentre.x + secondBar) }
         }
-        line(onSelection ? selectedText : text, x: chip.minX + 8 + 6 + 6, y: chip.midY, width: textWidth, cut: .middle)
+        line(onSelection ? selectedText : text, x: chip.minX + 8 + markWidth + 6, y: chip.midY, width: textWidth, cut: .middle)
         if let chevron {
             chevron.draw(in: NSRect(x: chip.maxX - 9 - chevronWidth, y: chip.midY - chevron.size.height / 2, width: chevronWidth, height: chevron.size.height), from: .zero, operation: .sourceOver, fraction: 1, respectFlipped: true, hints: nil)
         }

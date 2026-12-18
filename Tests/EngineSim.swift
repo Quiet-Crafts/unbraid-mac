@@ -10,7 +10,7 @@ import XCTest
 /// What it does with the compiled config (the memory note of 2026-11-17, plus one step this machine demanded):
 /// - every VPN endpoint becomes a `direct` outbound with the same tag and a `connect_timeout`, so a route still leaves
 ///   by "its own" outbound and the log says which;
-/// - the tun becomes loopback inbounds, and every rule that names a tunnel as an inbound is dropped;
+/// - the tun and its rule matchers become loopback inbounds, and the tunnel ingress refusals are dropped;
 /// - the engine cannot name the process behind a connection here (it logs `failed to search process: process not found`
 ///   for loopback traffic), so each app key gets its own loopback inbound pair — TCP for its connections, UDP for its own
 ///   lookups — and every `process_path_regex` rule is rewritten, in its own place, to the engine's `inbound` matcher;
@@ -34,6 +34,8 @@ final class EngineSim {
         var from = ""
         /// Its destination as the engine wrote it, or the name a lookup asked for.
         var to = ""
+        /// The name the engine recovered from a fake address on this connection.
+        var domain = ""
         /// The tag of the outbound that took it, empty when none did.
         var outbound = ""
         /// The rule that refused it, empty when none did.
@@ -138,9 +140,8 @@ final class EngineSim {
             return c
         }
 
-        /// The rules with each app matcher replaced by the stand-in inbound that stands for that app, in place, and the
-        /// tunnel inbounds' own rules dropped. A local-network destination matcher is stood in as loopback. Nothing else
-        /// changes, and a pattern no app owns stops the transform.
+        /// App and tun matchers use their loopback inbounds, and the tunnel inbounds' own rules are dropped.
+        /// A local-network destination matcher is stood in as loopback. A pattern no app owns stops the transform.
         private func rules(_ list: [[String: Any]], tunnels: Set<String>) throws -> [[String: Any]] {
             var out: [[String: Any]] = []
             for rule in list {
@@ -153,6 +154,12 @@ final class EngineSim {
                     for pattern in strings(rule["process_path_regex"]) { tags += try stand(for: pattern) }
                     r["inbound"] = Array(Set(tags)).sorted()
                     r.removeValue(forKey: "process_path_regex")
+                } else {
+                    let inbounds = strings(rule["inbound"])
+                    if inbounds.contains("tun") {
+                        let standIns = channels.keys.sorted().flatMap(Self.stands)
+                        r["inbound"] = inbounds.flatMap { $0 == "tun" ? standIns : [$0] }
+                    }
                 }
                 if rule["type"] as? String == "logical" {
                     r["rules"] = try rules((rule["rules"] as? [[String: Any]]) ?? [], tunnels: tunnels)
@@ -188,7 +195,8 @@ final class EngineSim {
 
     /// A run of the engine on any config built from `input` — `denyAll`, `staleFallback`, a pause's — whose app keys are
     /// the input's.
-    static func start(config: String, input: Compiler.Input, cidrStandIns: [String: [String]] = [:]) throws -> EngineSim {
+    static func start(config: String, input: Compiler.Input, cidrStandIns: [String: [String]] = [:],
+                      responderOverrides: [String: Responder] = [:]) throws -> EngineSim {
         guard let engine = try ProviderFixtures.engine() else { throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh") }
         let object = try json(config)
         let names = channelNames(input), tags = try resolverTags(config)
@@ -201,7 +209,7 @@ final class EngineSim {
             for name in names { bindings.channels[name] = Channel(tcp: ports.removeFirst(), dns: ports.removeFirst()) }
             var responders: [Responder] = []
             for tag in tags {
-                let responder = try Responder(tag: tag)
+                let responder = try responderOverrides[tag] ?? Responder(tag: tag)
                 bindings.responders[tag] = try responder.listening()
                 responders.append(responder)
             }
@@ -316,9 +324,23 @@ final class EngineSim {
     @discardableResult
     func lookup(_ name: String, _ type: String = "A", as key: String = EngineSim.unowned) throws -> (went: Went, answer: String) {
         let mark = logText().count
-        let (_, out) = EngineSim.command("/usr/bin/dig", ["+short", "+time=2", "+tries=1", "@127.0.0.1",
-                                                          "-p", "\(try channel(key).dns)", name, type])
+        let out = try dig(name, type, as: key, output: ["+short"])
         return (try sent(mark, lookup: true), out.trimmingCharacters(in: .whitespacesAndNewlines).replacingOccurrences(of: "\"", with: ""))
+    }
+
+    /// Read the actual reply code so a timeout or an empty successful answer cannot count as a refusal.
+    func lookupStatus(_ name: String, _ type: String = "A", as key: String = EngineSim.unowned) throws -> String {
+        let out = try dig(name, type, as: key, output: ["+noall", "+comments"])
+        guard let status = out.firstMatch(of: /status: ([A-Z0-9]+),/)?.1 else {
+            throw Fail("no DNS response code for \(name):\n\(out)")
+        }
+        return String(status)
+    }
+
+    private func dig(_ name: String, _ type: String, as key: String, output: [String]) throws -> String {
+        let (_, result) = EngineSim.command("/usr/bin/dig", output + ["+nosearch", "+time=2", "+tries=1",
+                                                                      "@127.0.0.1", "-p", "\(try channel(key).dns)", name, type])
+        return result
     }
 
     /// The stand-in address the engine answered for `name`, as an app's lookup would get it (the fake pool's).
@@ -335,14 +357,23 @@ final class EngineSim {
 
     /// What the engine logged for the traffic sent since `mark`, waiting for the connection's own lines to arrive.
     private func sent(_ mark: Int, lookup: Bool) throws -> Went {
-        for _ in 0..<100 {
-            // A lookup can be refused before the DNS module sees it (a blocked app's query is a packet to port 53): then
-            // the engine's record is the refusal, and it is the answer.
-            let found = groups(after: mark).filter { lookup ? $0.looked || !$0.refusedBy.isEmpty : !$0.outbound.isEmpty || !$0.refusedBy.isEmpty }
-            if let last = found.last { return last }
-            Thread.sleep(forTimeInterval: 0.04)
-        }
+        if let record = Self.waitForTraffic(lookup: lookup, records: { groups(after: mark) }) { return record }
         throw Fail("the engine logged no \(lookup ? "lookup" : "connection") for the traffic it was sent:\n\(EngineSim.tail(logText()))")
+    }
+
+    static func waitForTraffic(lookup: Bool, now: () -> ContinuousClock.Instant = { ContinuousClock.now },
+                               pause: () -> Void = { Thread.sleep(forTimeInterval: 0.04) },
+                               records: () -> [Went]) -> Went? {
+        // Under suite load the route decision can arrive after curl or dig exits. Give its log line time to appear.
+        let deadline = now() + .seconds(12)
+        while true {
+            // A lookup refused before DNS sees it has only a routing refusal in the log.
+            if let record = records().last(where: { !$0.refusedBy.isEmpty || (lookup ? $0.looked : !$0.outbound.isEmpty) }) {
+                return record
+            }
+            guard now() < deadline else { return nil }
+            pause()
+        }
     }
 
     // MARK: - Reading the engine's log
@@ -364,6 +395,8 @@ final class EngineSim {
             if by[key] == nil { order.append(key) }
             if let m = text.firstMatch(of: /inbound\/[\w-]+\[([^\]]+)\]: inbound (?:packet )?connection to (.*)$/) {
                 went.from = names[String(m.1)] ?? String(m.1); went.to = String(m.2)
+            } else if let m = text.firstMatch(of: /router: found fakeip domain: (\S+)$/) {
+                went.domain = String(m.1)
             } else if let m = text.firstMatch(of: /outbound\/[\w-]+\[([^\]]+)\]: outbound (?:packet )?connection/) {
                 went.outbound = String(m.1)
             } else if let m = text.firstMatch(of: /router: match\[\d+\] (.*) => reject/) {
@@ -522,20 +555,25 @@ final class EngineSim {
     final class Responder: @unchecked Sendable {
         let tag: String
         private let listener: NWListener
+        private let counter = Counter()
+        var received: Int { counter.value }
         private(set) var port = 0
 
-        init(tag: String) throws {
+        init(tag: String, answerAddress: String = "127.0.0.1") throws {
             self.tag = tag
             let parameters = NWParameters.udp
             parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
             listener = try NWListener(using: parameters)
             let txt = "resolver-\(tag)"
-            listener.newConnectionHandler = { connection in
+            listener.newConnectionHandler = { [counter] connection in
                 connection.start(queue: .global())
                 func pump() {
                     connection.receiveMessage { data, _, _, _ in
-                        if let data, let reply = Responder.reply(to: Array(data), address: "127.0.0.1", txt: txt) {
-                            connection.send(content: Data(reply), completion: .contentProcessed { _ in })
+                        if let data {
+                            counter.bump()
+                            if let reply = Responder.reply(to: Array(data), address: answerAddress, txt: txt) {
+                                connection.send(content: Data(reply), completion: .contentProcessed { _ in })
+                            }
                         }
                         pump()
                     }

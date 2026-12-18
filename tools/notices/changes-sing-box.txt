@@ -1,7 +1,7 @@
 === Changes to sing-box, its OpenVPN and TUN modules, and gVisor
-unbraid's engine is sing-box v1.14.4 (github.com/sagernet/sing-box) with its OpenVPN module
-github.com/sagernet/sing-openvpn v0.1.1-0.20261020061838-432d37b47c92 and its TUN module github.com/sagernet/sing-tun
-v0.9.7-0.20261023115432-040db71fcd33, all under the GNU GPL v3.0 or later, and its network stack
+unbraid's engine is sing-box v1.14.7 (github.com/sagernet/sing-box) with its OpenVPN module
+github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-494cce526aab and its TUN module github.com/sagernet/sing-tun
+v0.9.7-0.20261130044644-dcdf1d3ba7de, all under the GNU GPL v3.0 or later, and its network stack
 github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 under the Apache License 2.0, changed by the unbraid authors
 with the patches in the tools folder of unbraid's source (published with each release):
 - sing-box-no-config-snapshot.patch, 2026-10-20: the engine never writes its configuration to disk.
@@ -10,41 +10,62 @@ with the patches in the tools folder of unbraid's source (published with each re
 - sing-box-sealed-tailscale-state.patch, 2026-10-21: Tailscale's node state goes to the app to be sealed, never to a
   plain file.
 - sing-box-no-taildrop-receiver.patch, 2026-10-21: Tailscale never takes files from other devices.
-- sing-box-darwin-local-dns-ipv4-first.patch, 2026-10-22: the engine asks the network's IPv4 DNS servers before its
-  IPv6 ones, so a lookup isn't spent waiting on an IPv6 server that doesn't answer.
 - sing-openvpn-bounded-exit-notify.patch, 2026-10-21, last changed 2026-11-10: OpenVPN's exit notifications are
   bounded, and filters of pushed options also match an option written in capitals or quotes.
 - sing-box-darwin-udp-owner.patch, 2026-10-27: UDP ownership fallback excludes sockets connected to another destination.
 - sing-box-openvpn-dns-fallback.patch, 2026-10-27: an OpenVPN tunnel whose server pushes no DNS server (or only a
   search domain) can be given a resolver inside the tunnel.
 - sing-box-stun-dns.patch, 2026-10-27: connection checks can look up STUN servers through the tunnel being checked.
-- sing-box-z-lifecycle.patch, 2026-10-27, last changed 2026-11-10: a connection test or a Tailscale sign-out that
-  overlaps a reload or a stop returns an error instead of stopping the engine, and configuration checks release the
-  WireGuard and OpenVPN devices they built.
-- sing-box-z-deps-security.patch, 2026-10-27, last changed 2026-11-10: gRPC, Go networking and cryptography, and
+- sing-box-teardown.patch, 2026-12-05: an engine reload or stop cancels in-flight calls and waits for their leases
+  before closing the instance. Configuration checks and failed construction release WireGuard and OpenVPN devices.
+- sing-box-z-lifecycle.patch, 2026-10-27, last changed 2026-12-15: keeps the Mac Tailscale logout guard and includes the OpenVPN server in
+  constructor cleanup.
+- sing-box-z-deps-security.patch, 2026-10-27, last changed 2026-12-14: gRPC, Go networking and cryptography, and
   compression (brotli, klauspost/compress) dependencies receive security fixes.
-- sing-box-fakeip-no-reuse.patch, 2026-11-17, last changed 2026-11-18: a stand-in (fake) address is never handed to a
+- sing-box-zz-security-refresh.patch, 2026-12-14: SFTP, Go networking and their required modules are updated.
+- sing-box-proton-srp.patch, 2026-12-16: adds the Proton sign-in proof function and clears its password input.
+- sing-box-zzz-proton-srp-deps.patch, 2026-12-16: adds Proton's go-srp v0.0.7 and pins CIRCL v1.6.3.
+- sing-box-fakeip-no-reuse.patch, 2026-11-17, last changed 2026-12-05: a stand-in (fake) address is never handed to a
   second name while its range is unchanged; a used-up range answers new names with a failure, and the engine tells
   the app how many addresses are left.
-- sing-box-address-rule-dials-its-addresses.patch, 2026-11-18: a connection that a local-network or home rule takes
-  by address dials only the addresses that rule covers, never the public ones of the same name's answer.
-- sing-box-junk.patch, 2026-11-20: a WireGuard endpoint can send up to 16 random packets of 30 to 100 bytes before
-  each handshake, from the same socket (the option junk); with it on, the engine's own sending socket is used.
+- sing-box-address-rule-dials-its-addresses.patch, 2026-11-18, last changed 2026-12-07: a connection that a
+  local-network or home rule takes by address dials only the addresses that rule covers, never the public ones of
+  the same name's answer.
+- sing-box-junk.patch, 2026-11-20, last changed 2026-12-05: a WireGuard endpoint can send up to 16 random packets
+  of 30 to 100 bytes before each handshake, from the same socket (the option junk); with it on, the engine's own
+  sending socket is used.
 - sing-tun-zz-tcp-restart-ports.patch, 2026-11-26: when a TCP connection through a tunnel can't keep its own source
   port, the replacement is searched from a random start each time the tunnel's port table is set up (as when the
   engine starts), so a restarted engine doesn't pick the ports the far side may still hold for its old connections.
-- gvisor-local-ingress-decision.patch, gvisor-tcp-forwarder-handler.patch, sing-tun-deferred-flow.patch and
-  sing-box-tun-deferred-resolve.patch, 2026-11-27: a new connection whose route must first look up its name waits
-  for that lookup on its own, without holding up the others (its packets are kept, within limits, and lookups and
-  answers are dropped when the network changes or the engine stops). DNS answers and their cache follow the network
-  generation they were asked in.
+- gvisor-local-ingress-decision.patch and gvisor-tcp-forwarder-handler.patch, 2026-11-27, work with
+  sing-tun-deferred-flow.patch and sing-box-tun-deferred-resolve.patch, 2026-11-27, both last changed 2026-12-05.
+  A new connection whose route must first look up its name waits for that lookup on its own, without holding up the
+  others. Packets are kept within limits, and lookups and answers are dropped when the network changes or the
+  engine stops. DNS answers and their cache follow the network generation they were asked in.
 - sing-box-tun-owner-path.patch, 2026-11-27: a connection decided after such a wait is still taken only by the
   program it was decided for; another program on the same connection gets a decision of its own.
 - sing-tun-gvisor-start-lock.patch, 2026-11-27: a network change while the engine's network stack is starting waits
   for the start to finish.
 - sing-box-zz-mac-dns-wait-test.patch, 2026-11-27: tests only (a waiting lookup holds up no other connection).
-- sing-tun-z-reassembled-echo.patch, 2026-11-27: a ping too large for one packet, put back together by the engine,
-  takes the route its destination selects, like an ordinary one; replies come back from the address the app pinged,
-  a refusal of an earlier ping of the same exchange still stands, and replies arriving after a network change are
-  not taken for new ones.
-- sing-box-zz-mac-ping-fixtures.patch and sing-box-zz-ping-target-test.patch, 2026-11-27: tests only.
+- sing-tun-z-reassembled-echo.patch, 2026-11-27, last changed 2026-12-05: a ping too large for one packet, put back
+  together by the engine, takes the route its destination selects, like an ordinary one. Replies come back from the
+  address the app pinged, a refusal of an earlier ping of the same exchange still stands, and replies arriving after
+  a network change are not taken for new ones.
+- sing-box-udp-socket-outbound.patch and sing-tun-udp-socket-outbound.patch, 2026-12-05: UDP from one app socket
+  follows the route chosen for each destination. A shared UDP session is kept per selected outbound, and a flow
+  whose route no longer matches the shared socket is refused instead of sent the old way.
+- sing-box-tailscale-dns-config.patch, 2026-12-05: the engine can report the DNS settings the tailnet administrator
+  set (MagicDNS and its suffix, routes with their resolvers, search domains), read while it holds the Tailscale
+  instance; anything short of a healthy, running connection is reported as unavailable.
+- sing-box-tailscale-dns-fail-closed.patch, 2026-12-14: a tailnet DNS resolver outside the network the tailnet routes is refused
+  instead of used.
+- sing-box-zz-mac-dns-config-lease-test.patch, 2026-12-16: tests only (with the service closed or the Tailscale
+  endpoint gone, the DNS settings are reported as unavailable without holding up stop or reload).
+- sing-box-zz-ping-target-test.patch, 2026-11-27: tests only.
+- sing-box-zz-verified-tailscale-ping.patch, 2026-12-16: a verified device ping checks the running service
+  and the selected Tailscale peer before dispatching each probe. It stops after five replies, ten seconds,
+  or when that service stops.
+- sing-box-darwin-own-dns.patch, 2026-12-16: on macOS the engine's own name lookups go from its own sockets to the
+  network's resolvers, IPv4 ones first, as in sing-box v1.14.4, instead of through mDNSResponder; only mDNS names
+  (.local) still go there. The resolvers are read with the dnsinfo reader of sing-tun
+  v0.9.7-0.20261023115432-040db71fcd33 (GNU GPL v3.0 or later), carried in the engine without its change watcher.

@@ -628,6 +628,131 @@ final class LimitsTests: XCTestCase {
         XCTAssertNil(Limits.shareAnchor(setup, running: nil, servers: ["a": server], provider: "proton-free"))
     }
 
+    /// Android b69b3dd4: the offer never tries to put a provider's routes and the route they go through on one server.
+    /// The entry runs as its own route, so it can be the one running as saved: either side answers with no offer.
+    func testASameProviderViaOnEitherSideSuppressesTheShare() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "exit", loc: Location(provider: "proton-free")), Route(id: "entry", loc: Location(provider: "proton-free"))]
+        setup.defaultRoute = "exit"; setup.routes[0].via = "entry"
+        XCTAssertEqual(setup.activeRoutes.map(\.id), ["exit", "entry"])
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["exit": server], provider: "proton-free"))
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["entry": server], provider: "proton-free"))
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["exit": server, "entry": server], provider: "proton-free"))
+    }
+
+    /// A one-tunnel Via (IVPN's own multi-hop) runs no tunnel at its entry, so the entry isn't active: the exit's `via`
+    /// names it, and the pair still keeps the offer away.
+    func testANativeOneTunnelEntrySuppressesTheShare() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "exit", loc: Location(provider: "ivpn")), Route(id: "entry", loc: Location(provider: "ivpn"))]
+        setup.defaultRoute = "exit"; setup.routes[0].via = "entry"; setup.routes[0].viaNative = true
+        XCTAssertEqual(setup.activeRoutes.map(\.id), ["exit"])
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["exit": server], provider: "ivpn"))
+    }
+
+    /// The confirmation judges the offer with this: the anchor still runs as saved on that server, and the setup as it
+    /// is then has no Via pair, so an offer from before the Via was set can't apply (AppModel.checkLimit's share `valid`).
+    func testAStaleShareOfferIsRefusedOnceTheSetupGainsAVia() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "a", loc: Location(provider: "proton-free")), Route(id: "b", loc: Location(provider: "proton-free"))]
+        setup.defaultRoute = "a"
+        XCTAssertEqual(Limits.shareAnchor(setup, running: setup, servers: ["a": server], provider: "proton-free")?.0.id, "a")
+        var later = setup; later.routes[1].via = "a"; later.apps["app"] = "b"
+        XCTAssertNil(Limits.shareAnchor(later, running: later, servers: ["a": server], provider: "proton-free"))
+    }
+
+    /// The share button and the queued change judge the offer with this (`Limits.stillShareable`): the anchor still runs
+    /// as saved on that server, with no Via pair on that provider as the setup is now.
+    func testTheShareRecheckRefusesAnOfferTheSetupHasOutgrown() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        let other = Server(name: "two", host: "host2", ip: "5.6.7.8", publicKey: "key2", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "a", loc: Location(provider: "proton-free")), Route(id: "b", loc: Location(provider: "proton-free"))]
+        setup.defaultRoute = "a"
+        let anchor = setup.routes[0]
+        XCTAssertTrue(Limits.stillShareable(setup, running: setup, servers: ["a": server], provider: "proton-free", anchor: anchor, server: server))
+        var later = setup; later.routes[1].via = "a"; later.apps["app"] = "b"
+        XCTAssertFalse(Limits.stillShareable(later, running: later, servers: ["a": server], provider: "proton-free", anchor: anchor, server: server))
+        var moved = setup; moved.routes[0].loc.country = "Elsewhere"
+        XCTAssertFalse(Limits.stillShareable(moved, running: setup, servers: ["a": server], provider: "proton-free", anchor: anchor, server: server))
+        XCTAssertFalse(Limits.stillShareable(setup, running: nil, servers: ["a": server], provider: "proton-free", anchor: anchor, server: server))
+        XCTAssertFalse(Limits.stillShareable(setup, running: setup, servers: ["a": other], provider: "proton-free", anchor: anchor, server: server))
+        XCTAssertFalse(Limits.stillShareable(setup, running: setup, servers: [:], provider: "proton-free", anchor: anchor, server: server))
+    }
+
+    /// A Via between two providers: the exit is another provider's route, and only the entry is the shared provider's, so
+    /// the entry alone would be the anchor. The entry runs a tunnel of its own, so the pair keeps the offer away for
+    /// either side: no offer puts a route and the route that goes through it on one server.
+    func testACrossProviderViasEntryAloneSuppressesTheShare() {
+        let one = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        let two = Server(name: "two", host: "host2", ip: "5.6.7.8", publicKey: "key2", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "exit", loc: Location(provider: "nord")), Route(id: "entry", loc: Location(provider: "proton-free"))]
+        setup.defaultRoute = "exit"; setup.routes[0].via = "entry"
+        XCTAssertEqual(setup.activeRoutes.map(\.id), ["exit", "entry"])
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["entry": one], provider: "proton-free"))
+        XCTAssertNil(Limits.shareAnchor(setup, running: setup, servers: ["exit": two], provider: "nord"))
+    }
+
+    /// The saved setup still has the Via the pending change takes away, so the offer judged on the saved setup alone would
+    /// be refused. Judged on the change, as the offer was, it applies: the share button doesn't silently cancel it.
+    func testAnOfferSurvivesAChangeThatTakesTheSavedViaAway() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var saved = Setup()
+        saved.routes = [Route(id: "exit", loc: Location(provider: "nord")), Route(id: "entry", loc: Location(provider: "proton-free"))]
+        saved.defaultRoute = "exit"; saved.routes[0].via = "entry"
+        let anchor = saved.routes[1]
+        var removing = saved; removing.routes[0].via = nil
+        XCTAssertNil(Limits.shareAnchor(saved, running: saved, servers: ["entry": server], provider: "proton-free"))
+        XCTAssertEqual(Limits.shareAnchor(saved, running: saved, servers: ["entry": server], provider: "proton-free", proposed: removing)?.0.id, "entry")
+        XCTAssertFalse(Limits.stillShareable(saved, running: saved, servers: ["entry": server], provider: "proton-free", anchor: anchor, server: server))
+        XCTAssertTrue(Limits.stillShareable(saved, running: saved, servers: ["entry": server], provider: "proton-free",
+                                            anchor: anchor, server: server, proposed: removing))
+    }
+
+    /// The saved setup has no Via, so the offer judged on it alone would apply, but the pending change activates a route
+    /// that goes through a route of the same provider: judging the change keeps the offer away.
+    func testAnOfferIsRefusedWhenTheChangeBringsAViaIn() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var saved = Setup()
+        saved.routes = [Route(id: "a", loc: Location(provider: "proton-free")), Route(id: "b", loc: Location(provider: "proton-free"))]
+        saved.defaultRoute = "a"
+        let anchor = saved.routes[0]
+        var pairing = saved; pairing.apps["app"] = "b"; pairing.routes[1].via = "a"
+        XCTAssertEqual(Limits.shareAnchor(saved, running: saved, servers: ["a": server], provider: "proton-free")?.0.id, "a")
+        XCTAssertTrue(Limits.stillShareable(saved, running: saved, servers: ["a": server], provider: "proton-free", anchor: anchor, server: server))
+        XCTAssertNil(Limits.shareAnchor(saved, running: saved, servers: ["a": server], provider: "proton-free", proposed: pairing))
+        XCTAssertFalse(Limits.stillShareable(saved, running: saved, servers: ["a": server], provider: "proton-free",
+                                             anchor: anchor, server: server, proposed: pairing))
+    }
+
+    /// Another provider's Via is not this provider's business: a provider on neither side keeps its offer.
+    func testAnUnrelatedViaKeepsTheShareOffer() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "a", loc: Location(provider: "proton-free")),
+                        Route(id: "n1", loc: Location(provider: "nord")),
+                        Route(id: "n2", loc: Location(provider: "nord"))]
+        setup.defaultRoute = "a"; setup.apps["app"] = "n1"; setup.routes[1].via = "n2"
+        XCTAssertEqual(setup.activeRoutes.map(\.id), ["a", "n1", "n2"])
+        XCTAssertEqual(Limits.shareAnchor(setup, running: setup, servers: ["a": server], provider: "proton-free")?.0.id, "a")
+    }
+
+    /// Only an active Via counts: the offer pins the routes that carry traffic, and a Via nothing uses carries none.
+    func testAnInactiveViaDoesNotSuppressTheOffer() {
+        let server = Server(name: "one", host: "host", ip: "1.2.3.4", publicKey: "key", load: -1)
+        var setup = Setup()
+        setup.routes = [Route(id: "a", loc: Location(provider: "proton-free")),
+                        Route(id: "b", loc: Location(provider: "proton-free")),
+                        Route(id: "c", loc: Location(provider: "proton-free"))]
+        setup.defaultRoute = "a"; setup.routes[2].via = "b"
+        XCTAssertEqual(setup.activeRoutes.map(\.id), ["a"])
+        XCTAssertEqual(Limits.shareAnchor(setup, running: setup, servers: ["a": server], provider: "proton-free")?.0.id, "a")
+    }
+
     func testTemporarySelectionAndOwnership() {
         var setup = Setup()
         setup.routes = [Route(id: "a", loc: Location(provider: "proton-free")), Route(id: "b", loc: Location(provider: "proton-free")), Route(id: "c", loc: Location(provider: "nord"))]

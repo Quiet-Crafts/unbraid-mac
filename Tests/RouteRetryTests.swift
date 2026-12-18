@@ -2,6 +2,286 @@ import XCTest
 @testable import UnbraidTests
 
 final class RouteRetryTests: XCTestCase {
+    private typealias Recovery = MullvadRecovery
+    private typealias Hop = Recovery.Ingress
+
+    private struct RecoveryFixture {
+        let start = ContinuousClock.now
+        let lifetime = Recovery.Lifetime(connection: UUID(), network: UUID(), account: UUID(), device: UUID())
+        let profile = UUID()
+        let setup = UUID()
+        let revision = UUID()
+        let tunnel = "fixture-normalized-wireguard"
+        let relay = Recovery.Relay(host: "fixture.example", ip: "192.0.1.40", publicKey: "fixture-public-key")
+        let hops = (1...6).map { Hop(ip: "192.0.1.40", port: $0) }
+
+        func scope(lifetime: Recovery.Lifetime? = nil, profile: UUID? = nil) -> Recovery.Scope {
+            .init(lifetime: lifetime ?? self.lifetime, profile: profile ?? self.profile, setup: setup)
+        }
+
+        func members(secondary: [Hop]? = nil, other: String? = nil, eligible: Bool = true) -> [Recovery.Member] {
+            [.init(id: "pin", tunnel: tunnel, current: hops[0], pinned: true, eligible: true, candidates: hops),
+             .init(id: "shared", tunnel: other ?? tunnel, current: hops[0], pinned: false, eligible: eligible,
+                   candidates: secondary ?? [hops[0], hops[2], hops[3], hops[4], hops[5]])]
+        }
+
+        func group(_ scope: Recovery.Scope? = nil, members: [Recovery.Member]? = nil) -> Recovery.Group {
+            .init(scope: scope ?? self.scope(), revision: revision, members: members ?? self.members())
+        }
+
+        func replacing(_ group: Recovery.Group, with hop: Hop, revision: UUID) -> Recovery.Group {
+            .init(scope: group.scope, revision: revision, members: group.members.map {
+                .init(id: $0.id, tunnel: $0.tunnel, current: hop, pinned: $0.pinned, eligible: $0.eligible,
+                      candidates: $0.candidates)
+            })
+        }
+
+        func at(_ seconds: Int64) -> Recovery.Instant { start.advanced(by: .seconds(seconds)) }
+
+        func health(_ group: Recovery.Group, from: Int64, to: Int64, hop: Hop? = nil, revision: UUID? = nil,
+                    answers: [String: Bool] = ["pin": false, "shared": false]) -> Recovery.Health {
+            .init(scope: group.scope, revision: revision ?? self.revision, hop: hop ?? hops[0],
+                  began: at(from), ended: at(to), answered: answers)
+        }
+    }
+
+    func testMullvadRecoveryUsesOneBudgetAcrossGroupAndProfileEdits() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let group = f.group()
+        policy.updateCommitted(group)
+        let first = try XCTUnwrap(policy.propose(failed: f.health(group, from: 0, to: 1), now: f.at(1),
+                                                maxAge: .seconds(1), id: UUID(), history: history))
+        XCTAssertEqual(first.to, f.hops[2], "The first alternate is not offered by the shared member")
+        XCTAssertEqual(first.routes, ["pin", "shared"])
+        XCTAssertTrue(policy.didInstall(first, revision: UUID(), at: f.at(1)))
+        policy.updateCommitted(group)
+        XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(2), maxAge: .zero, history: &history), .spent)
+        XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(2), maxAge: .zero, history: &history), .ignored)
+
+        let interrupted = try XCTUnwrap(policy.propose(failed: f.health(group, from: 2, to: 3), now: f.at(3),
+                                                      maxAge: .zero, id: UUID(), history: history))
+        XCTAssertEqual(interrupted.to, f.hops[3])
+        XCTAssertEqual(policy.finish(interrupted, outcome: .interrupted, now: f.at(3), maxAge: .zero, history: &history),
+                       .deferred)
+        let changed = f.group(f.scope(profile: UUID()))
+        policy.updateCommitted(changed)
+        XCTAssertNil(policy.propose(failed: f.health(group, from: 3, to: 4), now: f.at(4), maxAge: .zero, id: UUID(), history: history))
+        let second = try XCTUnwrap(policy.propose(failed: f.health(changed, from: 3, to: 4), now: f.at(4),
+                                                 maxAge: .zero, id: UUID(), history: history))
+        XCTAssertEqual(second.to, f.hops[3])
+        XCTAssertTrue(policy.didInstall(second, revision: UUID(), at: f.at(4)))
+        XCTAssertEqual(policy.finish(second, outcome: .failed, now: f.at(5), maxAge: .zero, history: &history), .spent)
+
+        let one = f.group(members: [try XCTUnwrap(f.members().first)])
+        policy.updateCommitted(one)
+        let third = try XCTUnwrap(policy.propose(
+            failed: f.health(one, from: 5, to: 6, answers: ["pin": false]), now: f.at(6), maxAge: .zero, id: UUID(), history: history
+        ))
+        XCTAssertEqual(third.to, f.hops[1])
+        XCTAssertTrue(policy.didInstall(third, revision: UUID(), at: f.at(6)))
+        XCTAssertEqual(policy.finish(third, outcome: .failed, now: f.at(7), maxAge: .zero, history: &history), .spent)
+        policy.updateCommitted(group)
+        XCTAssertNil(policy.propose(failed: f.health(group, from: 7, to: 8), now: f.at(8), maxAge: .zero, id: UUID(), history: history))
+    }
+
+    func testMullvadRecoveryDefersInterruptedTrialsAndIgnoresRepeatedReports() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let group = f.group()
+        policy.updateCommitted(group)
+        let old = f.health(group, from: 0, to: 1)
+        let first = try XCTUnwrap(policy.propose(failed: old, now: f.at(1), maxAge: .seconds(2), id: UUID(), history: history))
+        XCTAssertNil(policy.propose(failed: old, now: f.at(1), maxAge: .seconds(2), id: UUID(), history: history))
+        XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(2), maxAge: .zero, history: &history), .ignored)
+        XCTAssertEqual(policy.finish(first, outcome: .interrupted, now: f.at(2), maxAge: .zero, history: &history), .deferred)
+        let overlapping = f.health(group, from: 1, to: 3)
+        XCTAssertNil(policy.propose(failed: overlapping, now: f.at(3), maxAge: .zero, id: UUID(), history: history))
+        XCTAssertNil(policy.propose(failed: old, now: f.at(2), maxAge: .seconds(2), id: UUID(), history: history))
+        let second = try XCTUnwrap(policy.propose(failed: f.health(group, from: 2, to: 3), now: f.at(3),
+                                                 maxAge: .zero, id: UUID(), history: history))
+        XCTAssertEqual(second.to, first.to)
+        XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(4), maxAge: .zero, history: &history), .ignored)
+        XCTAssertTrue(policy.didInstall(second, revision: UUID(), at: f.at(3)))
+        XCTAssertEqual(policy.finish(second, outcome: .failed, now: f.at(4), maxAge: .zero, history: &history), .spent)
+    }
+
+    func testMullvadRecoveryRequiresFreshHealthForTheInstalledGroup() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let group = f.group()
+        policy.updateCommitted(group)
+        let trial = try XCTUnwrap(policy.propose(failed: f.health(group, from: 0, to: 1), now: f.at(1),
+                                                maxAge: .zero, id: UUID(), history: history))
+        let revision = UUID()
+        let positive = f.health(group, from: 3, to: 4, hop: trial.to, revision: revision, answers: ["pin": true, "shared": true])
+        XCTAssertEqual(policy.finish(trial, outcome: .checked(positive), now: f.at(4), maxAge: .zero, history: &history), .ignored)
+        XCTAssertFalse(policy.didInstall(trial, revision: group.revision, at: f.at(2)))
+        XCTAssertTrue(policy.didInstall(trial, revision: revision, at: f.at(2)))
+        policy.updateCommitted(group)
+        XCTAssertFalse(policy.didInstall(trial, revision: UUID(), at: f.at(3)))
+        let otherProfile = f.group(f.scope(profile: UUID()))
+        let rejected: [Recovery.Health] = [
+            f.health(group, from: 1, to: 4, hop: trial.to, revision: revision, answers: positive.answered),
+            f.health(group, from: 2, to: 4, hop: trial.to, revision: revision, answers: positive.answered),
+            f.health(otherProfile, from: 3, to: 4, hop: trial.to, revision: revision, answers: positive.answered),
+            f.health(group, from: 3, to: 4, hop: trial.to, answers: positive.answered),
+            f.health(group, from: 3, to: 4, hop: trial.to, revision: revision, answers: ["pin": true]),
+            f.health(group, from: 3, to: 4, hop: trial.to, revision: revision, answers: ["pin": true, "shared": false]),
+            f.health(group, from: 3, to: 4, revision: revision, answers: positive.answered),
+        ]
+        for report in rejected {
+            XCTAssertEqual(policy.finish(trial, outcome: .checked(report), now: f.at(4), maxAge: .zero, history: &history), .ignored)
+        }
+        XCTAssertEqual(policy.finish(trial, outcome: .checked(positive), now: f.at(5), maxAge: .zero, history: &history), .ignored)
+        XCTAssertEqual(policy.finish(trial, outcome: .checked(positive), now: f.at(5), maxAge: .seconds(1), history: &history), .confirmed)
+        XCTAssertEqual(policy.finish(trial, outcome: .checked(positive), now: f.at(5), maxAge: .seconds(1), history: &history), .ignored)
+        policy.updateCommitted(group)
+        let stale = f.health(group, from: 5, to: 6)
+        XCTAssertNil(policy.propose(failed: stale, now: f.at(6), maxAge: .zero, id: UUID(), history: history))
+        policy.updateCommitted(otherProfile)
+        let staleAcrossProfile = f.health(otherProfile, from: 5, to: 6)
+        XCTAssertNil(policy.propose(failed: staleAcrossProfile, now: f.at(6), maxAge: .zero, id: UUID(), history: history))
+
+        let current = f.replacing(group, with: trial.to, revision: revision)
+        policy.updateCommitted(current)
+        let newFailure = f.health(current, from: 5, to: 6, hop: trial.to, revision: revision)
+        XCTAssertNotNil(policy.propose(failed: newFailure, now: f.at(6), maxAge: .zero, id: UUID(), history: history))
+    }
+
+    func testMullvadRecoveryNeverReusesAnUnconfirmedInstalledRevision() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let committed = f.group()
+        policy.updateCommitted(committed)
+        let trial = try XCTUnwrap(policy.propose(failed: f.health(committed, from: 0, to: 1), now: f.at(1),
+                                                maxAge: .zero, id: UUID(), history: history))
+        let revision = UUID()
+        XCTAssertTrue(policy.didInstall(trial, revision: revision, at: f.at(2)))
+        let provisional = f.replacing(committed, with: trial.to, revision: revision)
+        for end in [Int64(3), 4] {
+            policy.updateCommitted(provisional)
+            XCTAssertNil(policy.propose(
+                failed: f.health(provisional, from: end - 1, to: end, hop: trial.to, revision: revision),
+                now: f.at(end), maxAge: .zero, id: UUID(), history: history
+            ))
+        }
+        XCTAssertEqual(policy.finish(trial, outcome: .failed, now: f.at(4), maxAge: .zero, history: &history), .ignored)
+        policy.updateCommitted(committed)
+        let resumed = try XCTUnwrap(policy.propose(failed: f.health(committed, from: 4, to: 5), now: f.at(5),
+                                                  maxAge: .zero, id: UUID(), history: history))
+        XCTAssertEqual(resumed.to, trial.to, "Superseding an unconfirmed trial spends nothing")
+    }
+
+    func testMullvadRecoveryConfirmationResetsBudgetForNewCommittedEpisode() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let group = f.group()
+        policy.updateCommitted(group)
+        for end in [Int64(1), 3] {
+            let failed = try XCTUnwrap(policy.propose(failed: f.health(group, from: end - 1, to: end), now: f.at(end),
+                                                     maxAge: .zero, id: UUID(), history: history))
+            XCTAssertTrue(policy.didInstall(failed, revision: UUID(), at: f.at(end)))
+            XCTAssertEqual(policy.finish(failed, outcome: .failed, now: f.at(end + 1), maxAge: .zero, history: &history),
+                           .spent)
+        }
+        let good = try XCTUnwrap(policy.propose(failed: f.health(group, from: 4, to: 5), now: f.at(5),
+                                               maxAge: .zero, id: UUID(), history: history))
+        let revision = UUID()
+        XCTAssertTrue(policy.didInstall(good, revision: revision, at: f.at(5)))
+        let committed = f.replacing(group, with: good.to, revision: revision)
+        let passed = f.health(committed, from: 6, to: 7, hop: good.to, revision: revision,
+                              answers: ["pin": true, "shared": true])
+        XCTAssertEqual(policy.finish(good, outcome: .checked(passed), now: f.at(7), maxAge: .zero, history: &history),
+                       .confirmed)
+        policy.updateCommitted(committed)
+        for end in [Int64(9), 11] {
+            let move = try XCTUnwrap(policy.propose(
+                failed: f.health(committed, from: end - 1, to: end, hop: good.to, revision: revision),
+                now: f.at(end), maxAge: .zero, id: UUID(), history: history
+            ))
+            XCTAssertEqual(move.to, end == 9 ? f.hops[0] : f.hops[5])
+            XCTAssertTrue(policy.didInstall(move, revision: UUID(), at: f.at(end)))
+            XCTAssertEqual(policy.finish(move, outcome: .failed, now: f.at(end + 1), maxAge: .zero, history: &history),
+                           .spent)
+        }
+    }
+
+    func testMullvadRecoveryRejectsInconsistentGroupsAndRestartsOnlyWithFreshEvidence() throws {
+        let f = RecoveryFixture()
+        var policy = Recovery(tunnel: f.tunnel, relay: f.relay)
+        var history = Recovery.FailureHistory()
+        let members = f.members()
+        let invalidPorts = [0, 65536].map { Hop(ip: f.hops[0].ip, port: $0) }
+        let privateAddress = Hop(ip: "10.0.0.1", port: 53)
+        let excessive = (1...9).map { Hop(ip: f.hops[0].ip, port: $0) }
+        let emptyId = Recovery.Member(id: "", tunnel: f.tunnel, current: f.hops[0], pinned: false, eligible: true,
+                                      candidates: [])
+        let invalid: [Recovery.Group] = [f.group(members: f.members(other: "not-shared")),
+                       f.group(members: f.members(secondary: [], eligible: false)), f.group(members: members + members),
+                       f.group(members: [members[0], emptyId]), f.group(members: f.members(secondary: [f.hops[0]])),
+                       f.group(members: f.members(secondary: excessive)),
+                       f.group(members: f.members(secondary: f.hops + [f.hops[0]]))]
+            + (invalidPorts + [privateAddress]).map { f.group(members: f.members(secondary: f.hops + [$0])) }
+        for group in invalid {
+            policy.updateCommitted(group)
+            let answers = Dictionary(uniqueKeysWithValues: group.ids.map { ($0, false) })
+            let failure = f.health(group, from: 0, to: 1, answers: answers)
+            XCTAssertNil(policy.propose(failed: failure, now: f.at(1), maxAge: .zero, id: UUID(), history: history))
+        }
+
+        let group = f.group()
+        policy.updateCommitted(group)
+        let old = f.health(group, from: 0, to: 1)
+        let first = try XCTUnwrap(policy.propose(failed: old, now: f.at(1), maxAge: .zero, id: UUID(), history: history))
+        XCTAssertTrue(policy.didInstall(first, revision: UUID(), at: f.at(1)))
+        XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(1), maxAge: .zero, history: &history), .spent)
+        policy.updateCommitted(nil)
+        policy.updateCommitted(group)
+        XCTAssertNil(policy.propose(failed: old, now: f.at(1), maxAge: .zero, id: UUID(), history: history))
+
+        for reconnects in [false, true] {
+            let knownLifetime = Recovery.Lifetime(connection: reconnects ? UUID() : f.lifetime.connection,
+                                                  network: reconnects ? f.lifetime.network : UUID(),
+                                                  account: f.lifetime.account, device: f.lifetime.device)
+            let current = f.group(f.scope(lifetime: knownLifetime))
+            policy.updateCommitted(current)
+            XCTAssertNil(policy.propose(failed: old, now: f.at(1), maxAge: .zero, id: UUID(), history: history))
+            let fresh = try XCTUnwrap(policy.propose(failed: f.health(current, from: 2, to: 3), now: f.at(3),
+                                                    maxAge: .zero, id: UUID(), history: history))
+            XCTAssertEqual(fresh.to, reconnects ? f.hops[3] : first.to)
+            XCTAssertEqual(policy.finish(first, outcome: .failed, now: f.at(3), maxAge: .zero, history: &history), .ignored)
+        }
+    }
+
+
+    func testMullvadRecoveryFailureHistoryIsTimedBoundedAndExact() {
+        let f = RecoveryFixture()
+        var history = Recovery.FailureHistory()
+        func key(_ port: Int, network: UUID? = nil, device: UUID? = nil, relay: Recovery.Relay? = nil)
+            -> Recovery.FailureHistory.Key {
+            .init(network: network ?? f.lifetime.network, account: f.lifetime.account, device: device ?? f.lifetime.device,
+                  relay: relay ?? f.relay, hop: .init(ip: f.hops[0].ip, port: port))
+        }
+        history.noteFailure(key(1), now: f.at(2))
+        XCTAssertFalse(history.contains(key(1), now: f.at(1)), "Clock rollback supplies no positive history")
+        XCTAssertTrue(history.contains(key(1), now: f.at(601)))
+        XCTAssertFalse(history.contains(key(1), now: f.at(602)))
+        XCTAssertFalse(history.contains(key(1, network: UUID()), now: f.at(2)))
+        XCTAssertFalse(history.contains(key(1, device: UUID()), now: f.at(2)))
+        let diffKey = Recovery.Relay(host: f.relay.host, ip: f.relay.ip, publicKey: "new-fixture-key")
+        XCTAssertFalse(history.contains(key(1, relay: diffKey), now: f.at(2)))
+        for port in 2...65 { history.noteFailure(key(port), now: f.at(2)) }
+        XCTAssertFalse(history.contains(key(1), now: f.at(2)))
+        XCTAssertTrue(history.contains(key(2), now: f.at(2)))
+        XCTAssertTrue(history.contains(key(65), now: f.at(2)))
+    }
+
     func testSlowLookupAndFailedApplyAdvancePastDueRoute() {
         var retry = RouteRetry<String>()
         let start = Date(timeIntervalSince1970: 1000)

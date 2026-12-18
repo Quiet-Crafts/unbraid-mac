@@ -3,6 +3,60 @@ import XCTest
 final class DiagnosticsTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
+
+    func testTailscaleRejectionUsesOneSafeCategory() throws {
+        for name in ["a", "direct", "synthetic-privacy-canary", "unbraid"] {
+            let config = #"{"endpoints":[{"type":"tailscale","hostname":"\#(name)"}]}"#
+            let reason = "The engine refused \(name) and observed-admin-canary"
+            Diagnostics.noteRejection(reason, config: config, at: t0)
+            XCTAssertEqual(Diagnostics.lastRejection?.text, "The connection engine rejected this setup.")
+        }
+        let noTailnet = #"{"endpoints":[{"type":"wireguard"}]}"#
+        Diagnostics.noteRejection("The WireGuard endpoint was refused", config: noTailnet, at: t0)
+        XCTAssertEqual(Diagnostics.lastRejection?.text, "The WireGuard endpoint was refused")
+    }
+
+    func testDeviceDirectoryIsSeparateFromReports() throws {
+        let peer = EngineWire.DevicePeer(id: "private-node", host: "private-laptop", dns: "private-laptop.example.com",
+                                         os: "macOS", ips: ["192.0.2.1"], online: true, lastSeen: 42,
+                                         exitOption: false, exit: false, sharee: false)
+        let sample = EngineWire.DeviceSnapshot(state: "Running", me: nil, groups: [
+            .init(login: "private-owner", display: "", peers: [peer])], network: "private-tailnet")
+        let devices = try XCTUnwrap(sample.devices)
+        XCTAssertEqual(devices.owners.first?.devices.first?.name, peer.host)
+        let status = EngineWire.Tailscale(authURL: nil, backendState: "Running", suffix: "", nodes: sample.nodes)
+        let report = DiagnosticsReport(
+            app: "1", system: "macOS", extensionState: "ready", extensionAnswers: true, phase: "on",
+            killSwitch: true, killSwitchApplied: true, onDemand: false, onDemandApplied: false, onDemandUnavailable: false,
+            providers: [], imported: 0, home: "Tailscale", runningDiffers: nil, failure: nil, stop: nil, rejection: nil)
+        let text = try String(decoding: JSONEncoder().encode(status), as: UTF8.self) + report.text(now: t0) { _ in peer.host }
+        for word in [peer.id, peer.host, "private-owner", "private-tailnet", peer.ips[0]] {
+            XCTAssertFalse(text.contains(word))
+        }
+    }
+
+    func testTailnetDNSPayloadStaysOutOfDiagnostics() throws {
+        let payload = #"{"available":true,"controlURL":"https://control.example.com","tailnet":"private-network","selfUser":"userid:42","routes":[{"domain":"private.example","resolvers":[{"addr":"192.0.2.53"}]}]}"#
+        var status = EngineWire.Tailscale(authURL: nil, backendState: "Running", suffix: "", nodes: [])
+        status.dnsConfig = payload
+        let wire = try JSONEncoder().encode(status)
+        let decoded = try JSONDecoder().decode(EngineWire.Tailscale.self, from: wire)
+        let dnsConfig = try XCTUnwrap(decoded.dnsConfig)
+        XCTAssertEqual(dnsConfig, payload)
+        Diagnostics.noteRejection("dnsConfig: \(dnsConfig)", config: #"{"endpoints":[{"type":"tailscale"}]}"#, at: t0)
+
+        let report = DiagnosticsReport(
+            app: "1", system: "macOS", extensionState: "ready", extensionAnswers: true, phase: "on",
+            killSwitch: true, killSwitchApplied: true, onDemand: false, onDemandApplied: false, onDemandUnavailable: false,
+            providers: [], imported: 0, home: "Tailscale", runningDiffers: nil, failure: nil, stop: nil,
+            rejection: try XCTUnwrap(Diagnostics.lastRejection))
+        let text = report.text(now: t0) { _ in nil }
+        XCTAssertTrue(text.contains("Engine refused a setup (just now): The connection engine rejected this setup."))
+        for privateValue in ["dnsConfig", "control.example.com", "private-network", "userid:42", "private.example", "192.0.2.53"] {
+            XCTAssertFalse(text.contains(privateValue))
+        }
+    }
+
     func testNextDNSProfileIsRedactedFromEngineErrors() {
         let config = #"{"dns":{"servers":[{"type":"https","server":"45.90.28.0","path":"/AliceProfile"}]}}"#
         let values = Diagnostics.values(of: config)
@@ -155,6 +209,31 @@ final class DiagnosticsTests: XCTestCase {
         var lan = Setup()
         lan.sites = ["printer.lan": "nl"]
         XCTAssertEqual(Diagnostics.Sites(lan).text, "0 on routes, 0 Direct, 0 Blocked, 1 not applied")
+    }
+
+    /// Local DNS rules are counted, never named: no ending, short or long, and no server address is in the report. A
+    /// setup without them adds no line, so today's report reads as before.
+    func testReportsCountLocalRulesWithoutTheirValues() {
+        var s = Setup()
+        s.prefs.dnsRules = [DnsRule(names: "lan", server: "192.168.178.53", via: .wireGuard),
+                            DnsRule(names: "nas.home.example", server: "10.77.0.53", via: .tailscale),
+                            DnsRule(names: "ab", server: "172.16.5.5", via: .tailscale)]
+        var report = DiagnosticsReport(
+            app: "1.0 (7)", system: "macOS 26.1", extensionState: "ready", extensionAnswers: true, phase: "on",
+            killSwitch: true, killSwitchApplied: true, onDemand: false, onDemandApplied: false, onDemandUnavailable: false,
+            providers: [], imported: 0, home: nil, runningDiffers: nil, failure: nil, stop: nil, rejection: nil, sites: Diagnostics.Sites(s),
+            localRules: Diagnostics.localRules(s))
+        let text = report.text(now: t0) { _ in nil }
+        XCTAssertTrue(text.contains("Local DNS rules: 3"), text)
+        let words = Set(text.lowercased().split { !$0.isLetter && !$0.isNumber }.map(String.init))
+        for rule in s.prefs.dnsRules {
+            XCTAssertFalse(text.contains(rule.server), rule.server)
+            for label in rule.names.split(separator: ".") { XCTAssertFalse(words.contains(String(label)), String(label)) }
+        }
+        for octet in ["192", "168", "178", "53", "77", "172", "16"] { XCTAssertFalse(words.contains(octet), octet) }
+        report.localRules = Diagnostics.localRules(Setup())
+        XCTAssertEqual(report.localRules, 0)
+        XCTAssertFalse(report.text(now: t0) { _ in nil }.contains("Local DNS rules"))
     }
 
     /// The setup that was checked, as the compiler writes it: the user's own values among the engine's words.

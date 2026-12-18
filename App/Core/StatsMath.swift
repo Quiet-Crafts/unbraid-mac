@@ -64,6 +64,7 @@ nonisolated struct ExitInfo: Hashable, Sendable, Identifiable {
     var name: String
     var via: String
     var tone: Tone
+    var viaMark = false
 }
 
 nonisolated struct ExitBytes: Hashable, Sendable { var exit: String; var bytes: Traffic }
@@ -78,6 +79,69 @@ nonisolated struct Live: Hashable, Sendable {
     /// Download through Direct, for its page's graph. Kept apart from `down`, so the totals and the per-exit charts
     /// stay about the exits.
     var direct: [Float] = []
+    /// Direct right now (bits/s), for the menu bar's figures, which count all traffic unbraid sees.
+    var directDownNow: Int64 = 0
+    var directUpNow: Int64 = 0
+    /// Captured before waiting in the statistics mailbox. A replay or reset isn't a live zero.
+    var sampledAt: ContinuousClock.Instant?
+
+    struct Session: Hashable, Sendable {
+        let connected: Date
+        let id = UUID()
+    }
+    private(set) var session: Session?
+    private(set) var generation: Int?
+
+    mutating func stamp(_ session: Session?, generation: Int, received: ContinuousClock.Instant?) {
+        self.session = session
+        self.generation = generation
+        sampledAt = received
+    }
+
+    func belongs(to current: Session?, connected: Date, generation: Int) -> Bool {
+        session?.connected == connected && session == current && self.generation == generation
+    }
+}
+
+nonisolated struct MenuRates: Equatable, Sendable {
+    static let expiry: Duration = .seconds(3)
+    let down: String
+    let up: String
+
+    static func active(phase: Snapshot.Phase, recording: Bool, enabled: Bool) -> Bool {
+        enabled && recording && phase == .on
+    }
+
+    init?(_ live: Live, since: ContinuousClock.Instant, now: ContinuousClock.Instant) {
+        guard let sample = live.sampledAt, sample >= since, sample <= now,
+              sample.duration(to: now) < Self.expiry else { return nil }
+        guard live.downNow >= 0, live.upNow >= 0 else { return nil }
+        // All traffic unbraid sees, Direct included (as a system meter shows it): what the exits carry plus Direct.
+        down = Self.text(live.downNow + live.directDownNow)
+        up = Self.text(live.upNow + live.directUpNow)
+    }
+
+    // Leave room for standard status controls on smaller screens and beside the camera housing.
+    static func fits(available: CGFloat) -> Bool { available >= 360 }
+
+    var accessible: String { "Download \(Self.spoken(down)), upload \(Self.spoken(up))" }
+
+    static func spoken(_ value: String) -> String {
+        if value == "<1 kb/s" { return "less than 1 kilobit per second" }
+        if value == "999+ Gb/s" { return "over 999 gigabits per second" }
+        return value.replacingOccurrences(of: "kb/s", with: "kilobits per second")
+            .replacingOccurrences(of: "Mb/s", with: "megabits per second")
+            .replacingOccurrences(of: "Gb/s", with: "gigabits per second")
+    }
+
+    /// The same decimal bits per second as the open panel, with a bounded width for the menu bar.
+    static func text(_ bits: Int64) -> String {
+        if bits >= 1_000_000_000_000 { return "999+ Gb/s" }
+        if bits >= 999_500_000 { return Units.mbps(Double(bits) / 1000) + " Gb/s" }
+        if bits > 0 && bits < 1_000 { return "<1 kb/s" }
+        let (amount, unit) = Units.rateParts(Double(max(0, bits)))
+        return amount + (unit == "Mbps" ? " Mb/s" : " kb/s")
+    }
 }
 
 nonisolated enum Period: Int, CaseIterable, Sendable {
@@ -407,7 +471,8 @@ nonisolated enum StatsMath {
     /// WireGuard; once removed, the last one stands; a Tailscale exit node used by a route is not how home is reached)
     /// or a listed Tailscale node. Never the running setup's copy, which may still carry a name the user changed.
     static func capturedLabel(_ id: String, setup: Setup, tsNames: [String: String]) -> StoredExit? {
-        if let r = matchingRoute(id, setup: setup) { return StoredExit(id: id, code: r.code, name: r.name, hue: r.hue, via: via(r)) }
+        // As every menu names it: two routes with one name (a custom name, a country) are told apart.
+        if let r = matchingRoute(id, setup: setup) { return StoredExit(id: id, code: r.code, name: setup.label(r.id), hue: r.hue, via: via(r)) }
         if id == home {
             let via = [setup.home.tailscale ? "Tailscale" : nil, setup.home.wg != nil ? "WireGuard" : nil].compactMap { $0 }.joined(separator: " & ")
             return via.isEmpty ? nil : StoredExit(id: id, code: "HM", name: "Home network", hue: 3, via: via)
@@ -431,9 +496,11 @@ nonisolated enum StatsMath {
 
     /// The tunnel tag says which tunnel; when routes share it, the app's (or website's) own route among them says which
     /// route.
-    static func exitOf(tag: String?, app: String, setup: Setup, tags: [String: String]) -> String {
+    static func exitOf(tag: String?, app: String, setup: Setup, tags: [String: String],
+                       ruled: Bool = false, tested: String? = nil) -> String {
+        if let tested, !ruled { return tested }
         guard let tag, tag != "direct" else { return DIRECT }
-        if tag == "home-wg" { return home }
+        if tag == "home-wg" || (ruled && tag == Compiler.tsTag) { return home }
         let candidates = tags.filter { $0.value == tag }.keys.sorted()
         if candidates.isEmpty { return tag == Compiler.tsTag ? home : tag.hasPrefix("r-") ? String(tag.dropFirst(2)) : tag }
         // The running setup's assignment, not one still being edited.
@@ -457,7 +524,36 @@ nonisolated enum StatsMath {
     /// The key a connection's traffic is counted under: the app's own (its speed tests and checks), else the website rule
     /// it matched, whichever app opened it, else the program that opened it (`program`, given its path).
     static func key(of e: Ledger.Ev, own: String, program: (String) -> String) -> String {
-        e.own ? own : siteKey(e.site) ?? program(e.path)
+        if e.own { return own }
+        if !e.ruled, let site = siteKey(e.site) { return site }
+        return program(e.path)
+    }
+
+    /// The running setup's DNS policy projected to just the data the extension needs for Stats.
+    static func countedRules(_ setup: Setup, hasDefaultTunnel: Bool = false) -> EngineWire.StatsRules {
+        let home = setup.home
+        let suffix = Compiler.trustedStoredSuffix(home)
+        let tailnet = home.tailscale && setup.prefs.tailnetDns && ConfigVet.tailnetDNSEnabled
+            ? home.tsDns.flatMap { TsDns.sameServer(configured: home.tsControlUrl, reported: $0.controlURL) ? $0 : nil }
+            : nil
+        let effective = DnsRules.effective(manual: setup.prefs.dnsRules, tailnet: tailnet, acceptedSuffix: suffix,
+                                           hasDefaultTunnel: hasDefaultTunnel)
+        guard !effective.isEmpty else { return .init() }
+        let entries = effective.map { rule -> EngineWire.StatsRules.Entry in
+            let kind: EngineWire.DnsRuleMatch.Kind? = switch rule.action {
+            case .manual(let saved):
+                LocalNamesText.reaches(saved.server, via: saved.via, setup: setup) ? .manual : nil
+            case .tailnetResolver, .tailnet:
+                .tailnet
+            case .defaultTunnel(let server):
+                ConfigVet.previewOutsideResolver(server) ? .tailnet : nil
+            case .refuse:
+                nil
+            }
+            return .init(ending: rule.names, kind: kind, excluding: rule.excluding)
+        }
+        let domains = home.tailscale ? Compiler.tailnetDomains(home, suffix: suffix) : []
+        return .init(tailnetDomains: domains, entries: entries)
     }
 
     /// The websites whose traffic the extension counts apart for `setup` (what the engine runs): those that carry
@@ -532,7 +628,8 @@ nonisolated enum StatsMath {
     }
 
     /// Everything a period shows, from `source`. `now` fixes "today" and the current hour (StatsScreen.kt `load`).
-    static func view(_ p: Period, now: Date, tz: TimeZone = .current, locale: Locale = .current, homeFolder: String = NSHomeDirectory(), setup: Setup, source: StatsSource) -> StatsView {
+    static func view(_ p: Period, now: Date, tz: TimeZone = .current, locale: Locale = .current, homeFolder: String = NSHomeDirectory(), setup: Setup,
+                     running: Setup? = nil, source: StatsSource) -> StatsView {
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let today = dayOf(nowMs, tz: tz)
         let (from, to) = p.range(today: today)
@@ -540,14 +637,30 @@ nonisolated enum StatsMath {
         var exits: [String: ExitInfo] = [:]
         // Each route's id is worked out once (it reads a whole OpenVPN config), not once per stored exit.
         let byId = Dictionary(setup.routes.map { (idOf($0, setup: setup), $0) }, uniquingKeysWith: { first, _ in first })
-        for id in Set(stored.keys).union(byId.keys).union([DIRECT]) {
-            if let r = byId[id] { exits[id] = ExitInfo(id: id, code: r.code, name: r.name, via: via(r), tone: .route(r.hue)) }
+        // The stored provider text is not a Via fact. Match an exact running carrier by its existing statistics ID.
+        let runningVia: [String: Route]
+        if let running, running.routes != setup.routes {
+            runningVia = Dictionary(running.routes.lazy.filter(\.viaMark).map { (idOf($0, setup: running), $0) },
+                                    uniquingKeysWith: { first, _ in first })
+        } else { runningVia = [:] }
+        for id in Set(stored.keys).union(byId.keys).union(runningVia.keys).union([DIRECT]) {
+            if let r = byId[id] {
+                exits[id] = ExitInfo(id: id, code: r.code, name: r.name, via: via(r), tone: .route(r.hue), viaMark: r.viaMark)
+            }
             else if id == DIRECT { exits[id] = ExitInfo(id: id, code: "··", name: "Direct", via: "outside the VPN", tone: .direct) }
             // The home network as reached now, even before its next traffic rewrites the stored label.
             else if id == home, let h = capturedLabel(id, setup: setup, tsNames: [:]) {
                 exits[id] = ExitInfo(id: id, code: h.code, name: h.name, via: h.via, tone: .route(h.hue))
             }
-            else if let s = stored[id] { exits[id] = ExitInfo(id: id, code: s.code, name: s.name + (legacy(id) ? " (older data)" : ""), via: legacy(id) ? "Unknown (older data)" : s.via, tone: s.hue < 0 ? .neutral : .route(s.hue)) }
+            else if let s = stored[id] {
+                let older = legacy(id)
+                exits[id] = ExitInfo(id: id, code: s.code, name: s.name + (older ? " (older data)" : ""),
+                                     via: older ? "Unknown (older data)" : s.via, tone: s.hue < 0 ? .neutral : .route(s.hue),
+                                     viaMark: runningVia[id] != nil)
+            }
+            else if let r = runningVia[id] {
+                exits[id] = ExitInfo(id: id, code: r.code, name: r.name, via: via(r), tone: .route(r.hue), viaMark: true)
+            }
             else { exits[id] = ExitInfo(id: id, code: "?", name: id, via: "", tone: .faint) }
         }
         let days = source.perDay(from, to)
@@ -662,6 +775,8 @@ nonisolated struct Ledger {
         var own: Bool
         /// The website rule's address the extension matched it to (`EngineWire.Connection.site`).
         var site: String? = nil
+        /// Whether a placed local DNS rule matched. Its ending is unnecessary for the sums.
+        var ruled = false
     }
     struct Conn { var app: String; var exit: String; var server: String?; var up: Int64 = 0; var down: Int64 = 0 }
     /// What an event adds to the sums.
@@ -754,13 +869,14 @@ nonisolated struct LiveWindow {
     private var closing: [String: Int64] = [:]
     private var closingUp: Int64 = 0
     private var direct: Int64 = 0
+    private var directUp: Int64 = 0
 
     mutating func update(exit: String, up: Int64, down: Int64) {
-        if exit == DIRECT { direct += down; return }
+        if exit == DIRECT { direct += down; directUp += up; return }
         window[exit, default: 0] += down; upBy[exit, default: 0] += up; self.up += up
     }
     mutating func close(exit: String, up: Int64, down: Int64) {
-        if exit == DIRECT { direct += down; return }
+        if exit == DIRECT { direct += down; directUp += up; return }
         closing[exit, default: 0] += down; closingUp += up
     }
 
@@ -780,7 +896,7 @@ nonisolated struct LiveWindow {
         let direct = Array((prev.direct.isEmpty ? [Float](repeating: 0, count: 60) : prev.direct).dropFirst(n))
             + [Float](repeating: Float(self.direct * 8 / s), count: n)
         let live = Live(down: down, downNow: Int64(down.values.reduce(0.0) { $0 + Double($1.last ?? 0) }), upNow: (up + closingUp) * 8 / s,
-                        direct: direct)
+                        direct: direct, directDownNow: self.direct * 8 / s, directUpNow: directUp * 8 / s)
         self = LiveWindow()
         return live
     }

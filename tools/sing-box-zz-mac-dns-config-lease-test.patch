@@ -1,0 +1,81 @@
+diff --git a/daemon/zz_mac_dns_config_lease_test.go b/daemon/zz_mac_dns_config_lease_test.go
+new file mode 100644
+index 0000000..c67356f
+--- /dev/null
++++ b/daemon/zz_mac_dns_config_lease_test.go
+@@ -0,0 +1,75 @@
++// unbraid (Mac only, tests): the tailnet DNS config call answers {"available":false} without blocking
++// when the service is closed or the endpoint lease is missing, on stop and on reload. Uses the Mac daemon test
++// hooks instanceUseBusy and instanceLeased from sing-box-teardown.patch (council C6-2).
++package daemon
++
++import (
++	"testing"
++	"time"
++)
++
++func TestMacDNSUnavailableWhenClosed(t *testing.T) {
++	s, _ := startTestService(t)
++	if err := s.CloseService(); err != nil {
++		t.Fatal(err)
++	}
++	s.Close()
++	done := make(chan bool, 1)
++	go func() {
++		v, err := s.TailscaleDNSConfig("missing")
++		done <- err == nil && v == "{\"available\":false}"
++	}()
++	select {
++	case ok := <-done:
++		if !ok {
++			t.Fatal("expected unavailable")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("closed call blocked")
++	}
++}
++func TestMacDNSMissingEndpointLease(t *testing.T) {
++	for _, reload := range []bool{false, true} {
++		name := "stop"
++		if reload {
++			name = "reload"
++		}
++		t.Run(name, func(t *testing.T) {
++			s, cfg := startTestService(t)
++			busy := make(chan struct{})
++			done := make(chan error, 1)
++			hook(t, &instanceUseBusy, func() { close(busy) })
++			leased := false
++			hook(t, &instanceLeased, func() {
++				leased = true
++				go func() {
++					if reload {
++						done <- s.StartOrReloadService(s.ctx, cfg, nil)
++					} else {
++						done <- s.CloseService()
++					}
++				}()
++				select {
++				case <-busy:
++				case <-done:
++					t.Error("closed before reader released")
++					done <- nil
++				case <-time.After(2 * time.Second):
++					t.Error("did not wait on reader")
++				}
++			})
++			v, err := s.TailscaleDNSConfig("missing")
++			if err != nil || v != "{\"available\":false}" || !leased {
++				t.Fatal("missing endpoint response/lease mismatch")
++			}
++			select {
++			case e := <-done:
++				if e != nil {
++					t.Fatal(e)
++				}
++			case <-time.After(3 * time.Second):
++				t.Fatal("reader not released")
++			}
++		})
++	}
++}

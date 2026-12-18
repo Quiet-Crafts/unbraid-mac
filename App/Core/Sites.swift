@@ -1,5 +1,8 @@
 import CryptoKit
 import Foundation
+#if canImport(ICU)
+import ICU
+#endif
 
 /// Websites with a route of their own (`Setup.sites`): how an address is written, and how many a profile holds.
 nonisolated enum Sites {
@@ -40,7 +43,7 @@ nonisolated enum Sites {
 
     /// Names on the own network or in a Tailscale network: their devices, private-network names, this Mac, the
     /// internet's own infrastructure and Tailscale's names, so a website rule never applies to one, whatever is running.
-    enum Own {
+    enum Own: Equatable, Sendable {
         case device, privateName, thisMac, address, infrastructure, tailscale
 
         /// What the name is, in a sentence the refusal and the row both use.
@@ -99,6 +102,50 @@ nonisolated enum Sites {
     static func notApplied(_ name: String, in setup: Setup) -> String? {
         guard let route = setup.sites[name], route != BLOCK, let kind = ownNetwork(name, tailnet: tailnet(of: setup)) else { return nil }
         return "Not applied: " + kind.sentence(name)
+    }
+
+    enum InactiveReason: Equatable, Sendable {
+        case dnsRule(ending: String)
+        case ownNetwork(Own)
+    }
+
+    /// One reason for a saved website rule. The supplied rules define the DNS scope for this comparison.
+    static func inactiveReason(_ name: String, in setup: Setup, rules: [DnsRule]) -> InactiveReason? {
+        guard let route = setup.sites[name], route != BLOCK else { return nil }
+        let tailnet = tailnet(of: setup)
+        if setup.home.tailscale, Compiler.tailnetDomains(setup.home, suffix: tailnet).contains(where: { under(name, $0) }) {
+            return .ownNetwork(.tailscale)
+        }
+        if let rule = DnsRules.covering(name, rules: rules) { return .dnsRule(ending: rule.names) }
+        return ownNetwork(name, tailnet: tailnet).map(InactiveReason.ownNetwork)
+    }
+
+    struct RowText {
+        let reason: String?
+        let aside: String?
+        let tooltip: String
+        let accessibility: String
+    }
+
+    /// The website name cell keeps its short status on screen and gives the reason on hover and to VoiceOver. `rules`
+    /// are this Mac's local DNS rules when the caller has them: the table supplies none today, so what it says now stays
+    /// exactly as it is.
+    static func rowText(_ id: String, name: String, route: String, in setup: Setup, rules: [DnsRule] = []) -> RowText {
+        // a name one of this Mac's local rules matches is said as a match, in the Apps table route
+        // cell's own words (`LocalNamesWording`), and never as a rule or a server that answered: nothing here has seen a
+        // lookup answered, so the rule's ending is not named either.
+        let dnsReason: String? = if !rules.isEmpty, case .dnsRule = inactiveReason(id, in: setup, rules: rules) {
+            LocalNamesWording.ruleMatches
+        } else {
+            nil
+        }
+        let inactive = dnsReason ?? notApplied(id, in: setup)
+        let limit = limited(id, in: setup)
+        let aside = inactive != nil ? "Not applied" : limit != nil ? "Partly blocked" : nil
+        let reason = inactive ?? limit
+        return RowText(reason: reason, aside: aside,
+                       tooltip: [name, reason].compactMap { $0 }.joined(separator: "\n"),
+                       accessibility: [name, route, dnsReason ?? aside].compactMap { $0 }.joined(separator: ", "))
     }
 
     /// What `setup`'s block of `name` can't stop, or nil: `.local` names are answered by the devices themselves and
@@ -362,4 +409,126 @@ nonisolated enum Punycode {
         }
         return String(String.UnicodeScalarView(out))
     }
+}
+
+// MARK: - Manual local DNS rules
+
+/// A manually configured DNS suffix and its single resolver and tunnel.
+nonisolated struct DnsRule: Codable, Hashable, Sendable {
+    enum Via: String, Codable, Hashable, Sendable {
+        case tailscale = "ts"
+        case wireGuard = "wg"
+    }
+
+    let names: String
+    let server: String
+    let via: Via
+}
+
+/// Validates the spelling of a manual DNS rule without choosing a route or contacting its resolver.
+nonisolated enum DnsRules {
+    static let max = 32
+    private static let stops: Set<Unicode.Scalar> = [".", "\u{3002}", "\u{FF0E}", "\u{FF61}"]
+    private static let publicEndings: Set<String> = [
+        "com", "net", "org", "info", "biz", "edu", "gov", "mil", "int", "app", "dev", "xyz", "online", "site", "shop",
+        "store", "cloud", "tech", "blog", "me", "io", "ai",
+    ]
+
+    enum Reserved: Equatable, Sendable { case root, localhost, tailnet, reverse }
+
+    /// The rule with the longest matching saved ending. Its tunnel's eligibility is decided separately.
+    static func covering(_ host: String, rules: [DnsRule]) -> DnsRule? {
+        guard let ending = SiteMatch.match(host, rules.map(\.names)) else { return nil }
+        return rules.first { $0.names == ending }
+    }
+
+    /// The spelling stored as a suffix, including single labels such as lan.
+    static func canonical(_ raw: String) -> String? {
+        var bare = trimmed(raw)
+        if let stop = bare.unicodeScalars.last, stops.contains(stop) { bare.unicodeScalars.removeLast() }
+        let separated = String(bare.unicodeScalars.map { stops.contains($0) ? "." : Character($0) })
+        if separated.utf8.allSatisfy({ $0 < 128 }) {
+            let ascii = separated.lowercased()
+            return validASCIIName(ascii) ? ascii : nil
+        }
+        #if canImport(ICU)
+        guard let ascii = internationalName(separated), validASCIIName(ascii) else { return nil }
+        return ascii
+        #else
+        return nil
+        #endif
+    }
+
+    /// Exclusions for names as canonical writes them. Keep these separate from a broad public suffix warning.
+    static func refusal(_ names: String) -> Reserved? {
+        if names.isEmpty || names == "." { return .root }
+        if Sites.under(names, "localhost") { return .localhost }
+        if Sites.under(names, "ts.net") { return .tailnet }
+        if Sites.under(names, "arpa"), !Sites.under(names, "home.arpa") { return .reverse }
+        return nil
+    }
+
+    static func publicEnding(_ names: String) -> Bool {
+        publicEndings.contains(names) || (names.utf8.count == 2 && names.utf8.allSatisfy { (97...122).contains($0) })
+    }
+
+    /// One IPv4 address, with no port, subnet, or alternate spelling.
+    static func server(_ raw: String) -> String? {
+        let address = trimmed(raw)
+        let fields = address.split(separator: ".", omittingEmptySubsequences: false)
+        guard fields.count == 4, fields.allSatisfy({ octet in
+            (1...3).contains(octet.utf8.count) && octet.utf8.allSatisfy { (48...57).contains($0) }
+                && UInt8(octet).map { String($0) == octet } == true
+        }), let first = fields.first.flatMap({ UInt8($0) }),
+              first != 0, first != 127, !(224...239).contains(first),
+              address != "100.100.100.100", address != "255.255.255.255" else { return nil }
+        return address
+    }
+
+    /// Saved rules must already be canonical, bounded and unique. Nothing is repaired or dropped here.
+    static func validStored(_ rules: [DnsRule]) -> Bool {
+        rules.count <= max && Set(rules.map(\.names)).count == rules.count && rules.allSatisfy {
+            validASCIIName($0.names) && refusal($0.names) == nil && server($0.server) == $0.server
+        }
+    }
+
+    private static func validASCIIName(_ name: String) -> Bool {
+        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
+        return name.utf8.count <= 253 && !labels.isEmpty && labels.allSatisfy(validLabel)
+    }
+
+    private static func validLabel(_ label: Substring) -> Bool {
+        func alnum(_ byte: UInt8) -> Bool { (97...122).contains(byte) || (48...57).contains(byte) }
+        let bytes = label.utf8
+        guard (1...63).contains(bytes.count), let first = bytes.first, let last = bytes.last else { return false }
+        return alnum(first) && alnum(last) && bytes.allSatisfy { alnum($0) || $0 == 45 }
+    }
+
+    private static func trimmed(_ raw: String) -> String {
+        // Kotlin trim includes Java's separator controls, and does not trim NEL or zero-width space.
+        var whitespace = CharacterSet.whitespacesAndNewlines
+        whitespace.remove(charactersIn: "\u{0085}\u{200B}")
+        whitespace.insert(charactersIn: "\u{001C}\u{001D}\u{001E}\u{001F}")
+        return raw.trimmingCharacters(in: whitespace)
+    }
+
+    #if canImport(ICU)
+    private static func internationalName(_ name: String) -> String? {
+        // Check the typed scalars before platform case mapping can turn a newly assigned letter into an older one.
+        var age = [UInt8](repeating: 0, count: 4)
+        for scalar in name.unicodeScalars where !scalar.isASCII {
+            u_charAge(UChar32(scalar.value), &age)
+            guard age[0] > 0, age[0] < 15 || (age[0] == 15 && age[1] == 0) else { return nil }
+        }
+        // Java IDN uses IDNA2003. The newer algorithm can direct the same typed suffix to a different DNS name.
+        let input = Array(name.lowercased().utf16)
+        guard let length = Int32(exactly: input.count) else { return nil }
+        var result = [UInt16](repeating: 0, count: 254)
+        var status = U_ZERO_ERROR
+        let capacity = Int32(result.count)
+        let written = uidna_IDNToASCII(input, length, &result, capacity, 0, nil, &status)
+        guard status.rawValue <= U_ZERO_ERROR.rawValue, (1...253).contains(written) else { return nil }
+        return String(decoding: result.prefix(Int(written)), as: UTF16.self)
+    }
+    #endif
 }

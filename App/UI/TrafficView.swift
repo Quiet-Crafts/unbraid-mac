@@ -62,6 +62,7 @@ struct TrafficView: View {
     private func content(_ v: StatsView) -> some View {
         let exits = v.byExit.filter { $0.exit != DIRECT && $0.bytes.total > 0 }
         let total = max(1, exits.reduce(0) { $0 + $1.bytes.total })
+        let markWidth = Slash.columnWidth(for: exits) { v.exits[$0.exit]?.viaMark == true }
         return ScrollView {
             VStack(alignment: .leading, spacing: Layout.gap) {
                 summary(v, all: v.byExit.filter { $0.bytes.total > 0 }, exits: exits, total: total)
@@ -71,7 +72,8 @@ struct TrafficView: View {
                     Card {
                         Text("Routes · Direct traffic not shown").overline()
                         ForEach(exits, id: \.exit) { e in
-                            ExitRow(v: v, exit: e.exit, bytes: e.bytes.total, share: Double(e.bytes.total) / Double(total), biggest: exits.first?.bytes.total ?? 1, selected: only == e.exit) {
+                            ExitRow(v: v, exit: e.exit, bytes: e.bytes.total, share: Double(e.bytes.total) / Double(total), biggest: exits.first?.bytes.total ?? 1,
+                                    selected: only == e.exit, markWidth: markWidth) {
                                 filter(e.exit)
                             } info: { detail = e.exit }
                             if e.exit != exits.last?.exit { Hairline() }
@@ -113,7 +115,7 @@ struct TrafficView: View {
                 if let b = busiest {
                     summaryCell {
                         HStack(alignment: .firstTextBaseline, spacing: 6) {
-                            Slash(color: v.exits[b.exit]?.color ?? Ink.dim, height: 18)
+                            Slash(color: v.exits[b.exit]?.color ?? Ink.dim, height: 18, via: v.exits[b.exit]?.viaMark == true)
                             Text(v.exits[b.exit]?.name ?? "Removed route")
                         }.font(.system(size: 20, weight: .semibold)).lineLimit(1)
                     }
@@ -143,6 +145,7 @@ struct TrafficView: View {
         let ids = Set(model.vpn.tags.keys.map { StatsMath.idOf($0, setup: model.setup) }).union(v.tests.keys).union(v.byExit.map(\.exit)).filter { $0 != DIRECT }.sorted {
             speed($0) != speed($1) ? speed($0) > speed($1) : (v.exits[$0]?.name ?? $0) < (v.exits[$1]?.name ?? $1)
         }
+        let markWidth = Slash.columnWidth(for: ids) { v.exits[$0]?.viaMark == true }
         return Card {
             Text("Route speeds").overline()
             if ids.allSatisfy({ speed($0) == 0 }) {
@@ -150,7 +153,7 @@ struct TrafficView: View {
             }
             ForEach(ids, id: \.self) { id in
                 HStack(spacing: 12) {
-                    RouteDot(color: v.exits[id]?.color ?? .gray)
+                    RouteDot(color: v.exits[id]?.color ?? .gray, via: v.exits[id]?.viaMark == true, columnWidth: markWidth)
                     Button(v.exits[id]?.name ?? model.setup.route(id)?.name ?? id) { detail = id }.buttonStyle(.plain)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 8) {
@@ -223,6 +226,7 @@ struct TrafficView: View {
                 } label: { Text(only.flatMap { v.exits[$0]?.name } ?? "All Routes") }
                 .accessibilityLabel("Filter apps by route")
             }
+            let markWidth = Slash.columnWidth(for: shown) { v.exits[$0.exit]?.viaMark == true }
             Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 0) {
                 GridRow {
                     sortButton(.app, sites ? "App or Website" : nil).frame(maxWidth: .infinity, alignment: .leading)
@@ -247,7 +251,7 @@ struct TrafficView: View {
                         .frame(maxWidth: .infinity, minHeight: Measure.tableRow, alignment: .leading).layoutPriority(-1)
                         Button { filter(a.exit) } label: {
                             HStack(spacing: 8) {
-                                RouteDot(color: v.exits[a.exit]?.color ?? Ink.dim)
+                                RouteDot(color: v.exits[a.exit]?.color ?? Ink.dim, via: v.exits[a.exit]?.viaMark == true, columnWidth: markWidth)
                                 Text(v.exits[a.exit]?.name ?? "Removed route").lineLimit(1)
                             }.fixedSize(horizontal: true, vertical: false).frame(minWidth: 128, maxWidth: .infinity, alignment: .leading)
                         }.buttonStyle(.plain).help("Show only this route")
@@ -287,6 +291,7 @@ private struct ExitRow: View {
     let share: Double
     let biggest: Int64
     let selected: Bool
+    let markWidth: CGFloat?
     let tap: () -> Void
     let info: () -> Void
     private func laneLabel(_ name: String?, _ top: [AppBytes], _ rest: Int, _ restBytes: Int64) -> String {
@@ -311,12 +316,12 @@ private struct ExitRow: View {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack(spacing: 6) {
-                            RouteDot(color: ex?.color ?? Ink.dim)
+                            RouteDot(color: ex?.color ?? Ink.dim, via: ex?.viaMark == true, columnWidth: markWidth)
                             Text(ex?.name ?? "Removed route").font(.system(size: 13, weight: .semibold))
                             // The filter in use shows by a mark, not by a shade alone.
                             if selected { Image(systemName: "checkmark").font(.system(size: 11, weight: .bold)).foregroundStyle(Ink.accentText) }
                         }
-                        Text("\(ex?.via ?? "") · \(senders(v.apps.filter { $0.exit == exit })) sent data").font(.system(size: 12)).foregroundStyle(Ink.dim)
+                        Text([ex?.via, "\(senders(v.apps.filter { $0.exit == exit })) sent data"].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · ")).font(.system(size: 12)).foregroundStyle(Ink.dim)
                         LaneBar(top: lane.top, rest: lane.rest, bytes: bytes, biggest: biggest, color: ex?.color ?? Ink.dim)
                     }
                     Spacer(minLength: 0)
@@ -407,7 +412,7 @@ private struct ExitDetail: View {
         let ex = v.exits[exit]
         let top = servers.first?.name
         let test = v.tests[exit]
-        SheetFrame(title: ex?.name ?? "Route", subtitle: "\(ex?.via ?? "") · \(period.label)", width: SheetWidth.form) {
+        SheetFrame(title: ex?.name ?? "Route", subtitle: [ex?.via, period.label].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · "), width: SheetWidth.form) {
             VStack(alignment: .leading, spacing: 16) {
                 Card {
                     Text("Speed test download").overline()
@@ -505,7 +510,9 @@ private struct RouteSplit: View {
             // One line when the routes fit, else one per line: names are never cut to "Uni…".
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 16) { legend(parts) }
-                VStack(alignment: .leading, spacing: 4) { legend(parts) }
+                VStack(alignment: .leading, spacing: 4) {
+                    legend(parts, markWidth: Slash.columnWidth(for: parts) { v.exits[$0.exit]?.viaMark == true })
+                }
             }
             .font(.system(size: 12)).lineLimit(1)
         }
@@ -513,10 +520,10 @@ private struct RouteSplit: View {
         .accessibilityLabel("Traffic by route: " + parts.map { "\(v.exits[$0.exit]?.name ?? "Removed route") \((Double($0.bytes.total) / Double(total)).formatted(.percent.precision(.fractionLength(0))))" }.joined(separator: ", "))
     }
 
-    private func legend(_ parts: [ExitBytes]) -> some View {
+    private func legend(_ parts: [ExitBytes], markWidth: CGFloat? = nil) -> some View {
         ForEach(parts, id: \.exit) { e in
             HStack(spacing: 6) {
-                RouteDot(color: v.exits[e.exit]?.color ?? Ink.dim)
+                RouteDot(color: v.exits[e.exit]?.color ?? Ink.dim, via: v.exits[e.exit]?.viaMark == true, columnWidth: markWidth)
                 Text(v.exits[e.exit]?.name ?? "Removed route").fixedSize()
                 Text((Double(e.bytes.total) / Double(total)).formatted(.percent.precision(.fractionLength(0))))
                     .font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)

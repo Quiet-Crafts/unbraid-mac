@@ -5,6 +5,22 @@ final class ProviderFixesTests: XCTestCase {
     private typealias F = ProviderFixtures
     private let account = KeyAccount(privateKey: F.priv, address: ["10.2.0.2/32"], dns: ["10.2.0.1"], port: 51820, mtu: 1420)
 
+    func testURLSessionCanFindTheRedirectAndTrustHandlers() throws {
+        // URLSession discovers optional delegate methods through Objective-C, even when Swift can call them directly.
+        let redirect = #selector(URLSessionTaskDelegate.urlSession(_:task:willPerformHTTPRedirection:newRequest:completionHandler:))
+        let challenge = #selector(URLSessionTaskDelegate.urlSession(_:task:didReceive:completionHandler:))
+        let named = Http.Name(host: "provider.example")
+        let pinned = Http.Pin(ca: try Pia.caCertificate(), host: "provider.example")
+        for session in [Http.session, rawSession, UpdateCheck.session] {
+            let delegate = try XCTUnwrap(session.delegate as? Http.NoRedirect)
+            XCTAssertTrue(delegate.responds(to: redirect))
+        }
+        for delegate in [named, pinned] as [Http.NoRedirect] {
+            XCTAssertTrue(delegate.responds(to: redirect))
+            XCTAssertTrue(delegate.responds(to: challenge))
+        }
+    }
+
     func testProviderRedirectsAreRefusedWithAndWithoutPinning() async throws {
         let url = try XCTUnwrap(URL(string: "https://provider.example"))
         let destination = try XCTUnwrap(URL(string: "https://other.example"))

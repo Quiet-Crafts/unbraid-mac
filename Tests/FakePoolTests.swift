@@ -47,16 +47,26 @@ final class FakePoolTests: XCTestCase {
         }
     }
 
-    /// The extension knows a refused cache file by the engine's words: they are the engine patch's, in both places it
-    /// refuses one, at the step that opens the file.
+    /// Both a corrupt open and a failed database check use the engine's shared refusal before it can reset the file.
     func testTheEngineSaysWhenItRefusesItsCacheFile() throws {
         let patch = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
             .appending(path: "tools/sing-box-fakeip-no-reuse.patch")
         let text = try String(contentsOf: patch, encoding: .utf8)
-        let refusals = text.split(separator: "\n").filter { $0.hasPrefix("+") && $0.contains("return E.Cause(err, \"") }
-            .filter { $0.contains("cache file") }
-        XCTAssertEqual(refusals.count, 2)
-        XCTAssertTrue(refusals.allSatisfy { $0.contains("E.Cause(err, \"\(FakePool.damagedCache): ") })
+        let lines = text.split(separator: "\n")
+        let headers = lines.indices.filter {
+            lines[$0].hasPrefix("@@ ") && lines[$0].hasSuffix("func (c *CacheFile) start() error {")
+        }
+        let start = headers.flatMap { index in
+            lines.dropFirst(index + 1).prefix { !$0.hasPrefix("@@ ") && !$0.hasPrefix("diff --git ") }
+        }.filter { $0.hasPrefix("+") || $0.hasPrefix(" ") }.map { String($0.dropFirst()).trimmingCharacters(in: .whitespaces) }
+        let refusal = "return E.Cause(err, \"\(FakePool.damagedCache): it holds fake-IP names\")"
+        let remove = "rmErr := filemanager.Remove(c.ctx, c.path)"
+        XCTAssertEqual(start.filter { $0.hasPrefix("return E.Cause(err, \"") && $0.contains("cache file") }, [refusal])
+        XCTAssertEqual(start.filter { $0.contains("filemanager.Remove(") }, [remove])
+        XCTAssertTrue(start.indices.contains { i in
+            start[i...].starts(with: ["if c.storeFakeIP {", refusal, "}",
+                                      "c.logger.Error(\"database corrupted: \", err, \": resetting\")", remove])
+        })
         // As the engine's command line and as libbox word it.
         XCTAssertTrue(FakePool.refusedCache("start service: initialize cache-file: damaged cache file kept: it holds fake-IP names: invalid database"))
         XCTAssertTrue(FakePool.refusedCache("start or reload service: initialize cache-file: damaged cache file kept: it holds fake-IP names: checksum error"))

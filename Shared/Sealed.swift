@@ -4,6 +4,26 @@ import Foundation
 import Security
 import Synchronization
 
+#if UNBRAID_TESTS
+
+/// A hostless test can terminate its worker at a storage boundary, without unwinding the writer.
+nonisolated enum PublicationTestBoundary {
+    enum Point: Int, Sendable {
+        case beforeWrite, afterWrite, beforeFileSync, afterFileSync, beforeRename, afterRename
+        case beforeDirectorySync, afterDirectorySync, beforeSlotRename, afterSlotRename
+        case beforeConfirmSync, afterConfirmSync, beforeReply, afterReply
+        case beforeTruncate, afterTruncate
+    }
+
+    static let observer = Mutex<(@Sendable (Point) -> Void)?>(nil)
+
+    static func hit(_ point: Point) {
+        let callback = observer.withLock { $0 }
+        callback?(point)
+    }
+}
+#endif
+
 /// Files sealed with AES-GCM under a 256-bit key that lives in the keychain (the user's for the app, the System
 /// keychain for the root extension). Nothing secret is ever written in the clear: provider accounts, WireGuard keys,
 /// Tailscale's node keys, the engine config.
@@ -12,16 +32,23 @@ nonisolated struct Sealed: Sendable {
     private let account: String
     /// Tests only: where the key comes from instead of the keychain (nil = a keychain that can't be read right now).
     private let fixed: (@Sendable () -> SymmetricKey?)?
+    private let testSync: (@Sendable () -> Bool)?
+    private let testBeforeRename: (@Sendable (String) -> Void)?
 
     init(dir: URL, account: String = "storage") {
         self.dir = dir
         self.account = account
         fixed = nil
+        testSync = nil
+        testBeforeRename = nil
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
     }
 
     /// A store sealed with `key()` instead of the keychain's key, for tests; nil behaves like a keychain that won't answer.
-    init(dir: URL, key: @escaping @Sendable () -> SymmetricKey?) {
+    init(dir: URL, sync: (@Sendable () -> Bool)? = nil,
+         beforeRename: (@Sendable (String) -> Void)? = nil, key: @escaping @Sendable () -> SymmetricKey?) {
+        testSync = sync
+        testBeforeRename = beforeRename
         self.dir = dir
         account = ""
         fixed = key
@@ -60,35 +87,109 @@ nonisolated struct Sealed: Sendable {
     /// Like `read`, but only a file that isn't there is nil: one that can't be opened now (no key, damaged, sealed under
     /// another key) throws, so it is never mistaken for no state at all.
     func open(_ name: String) throws -> Data? {
+        try openSnapshot(name)?.plaintext
+    }
+
+    struct Snapshot: Sendable {
+        let plaintext: Data
+        let ciphertext: Data
+    }
+
+    /// Returns both views of the same read. A second encryption of equal plaintext is a different snapshot.
+    func openSnapshot(_ name: String) throws -> Snapshot? {
         let blob: Data
         do { blob = try Data(contentsOf: dir.appending(path: name)) } catch let e as CocoaError where e.code == .fileReadNoSuchFile { return nil }
         guard let key else { throw Fail("The keychain key can't be read") }
         guard let data = try? AES.GCM.open(AES.GCM.SealedBox(combined: blob), using: key) else { throw Fail("\(name) can't be opened") }
-        return data
+        return Snapshot(plaintext: data, ciphertext: blob)
+    }
+
+    func contains(_ snapshot: Snapshot, named name: String) -> Bool {
+        (try? Data(contentsOf: dir.appending(path: name))) == snapshot.ciphertext
     }
 
     /// Atomic replace with the file and directory synced before success is reported. Nil deletes.
     @discardableResult
     func write(_ name: String, _ data: Data?) -> Bool {
+        guard let data else {
+            return (try? FileManager.default.removeItem(at: dir.appending(path: name))) != nil
+        }
+        return write(name, data, committing: { rename in rename() })
+    }
+
+    /// A cooperating serial writer can recheck its predecessor and scope after preparing the replacement.
+    /// A refusal here discards only the temporary file. This is not a cross-process file compare-and-swap.
+    func replace(_ name: String, with data: Data, while current: () -> Bool) -> Bool {
+        write(name, data, committing: { rename in current() && rename() })
+    }
+
+    /// Lets the caller hold its lock across both the final decision and the rename.
+    func replace(_ name: String, with data: Data, committing commit: (_ rename: () -> Bool) -> Bool) -> Bool {
+        write(name, data, committing: commit)
+    }
+
+    private func write(_ name: String, _ data: Data, committing commit: (_ rename: () -> Bool) -> Bool) -> Bool {
         let url = dir.appending(path: name)
-        guard let data else { return (try? FileManager.default.removeItem(at: url)) != nil }
         guard let key, let box = try? AES.GCM.seal(data, using: key).combined else { return false }
         let temporary = dir.appending(path: ".\(name).\(UUID().uuidString).tmp")
         defer { try? FileManager.default.removeItem(at: temporary) }
         do {
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.beforeWrite)
+            #endif
             try box.write(to: temporary, options: .withoutOverwriting)
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.afterWrite)
+            #endif
             // F_FULLFSYNC: on macOS fsync alone leaves the data in the drive's cache.
             let handle = try FileHandle(forWritingTo: temporary)
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.beforeFileSync)
+            #endif
             guard fcntl(handle.fileDescriptor, F_FULLFSYNC) == 0 || fsync(handle.fileDescriptor) == 0 else { try? handle.close(); return false }
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.afterFileSync)
+            #endif
             try handle.close()
-            guard Darwin.rename(temporary.path, url.path) == 0 else { return false }
+            testBeforeRename?(name)
+            guard commit({
+                #if UNBRAID_TESTS
+                PublicationTestBoundary.hit(.beforeRename)
+                #endif
+                let renamed = Darwin.rename(temporary.path, url.path) == 0
+                #if UNBRAID_TESTS
+                if renamed { PublicationTestBoundary.hit(.afterRename) }
+                #endif
+                return renamed
+            }) else { return false }
             // The rename is the commit: the new data is in place, so a directory that can't be synced is logged, not a
             // failure (reporting one would have a pending deletion take the file that now holds new data).
-            let fd = Darwin.open(dir.path, O_RDONLY)
-            if fd < 0 || (fcntl(fd, F_FULLFSYNC) != 0 && fsync(fd) != 0) { Log.error("sealed: directory not synced", facts: name) }
-            if fd >= 0 { Darwin.close(fd) }
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.beforeDirectorySync)
+            #endif
+            if !syncDirectoryImpl() { Log.error("sealed: directory not synced", facts: name) }
+            #if UNBRAID_TESTS
+            PublicationTestBoundary.hit(.afterDirectorySync)
+            #endif
             return true
         } catch { return false }
+    }
+
+    /// Operations that retire the last recovery record must confirm directory durability.
+    func syncDirectory() -> Bool {
+        #if UNBRAID_TESTS
+        PublicationTestBoundary.hit(.beforeConfirmSync)
+        defer { PublicationTestBoundary.hit(.afterConfirmSync) }
+        #endif
+        return syncDirectoryImpl()
+    }
+
+    private func syncDirectoryImpl() -> Bool {
+        if let testSync { return testSync() }
+        let fd = Darwin.open(dir.path, O_RDONLY)
+        guard fd >= 0 else { return false }
+        defer { Darwin.close(fd) }
+        return fcntl(fd, F_FULLFSYNC) == 0 || fsync(fd) == 0
     }
 
     /// Remove only temporary files left by a sealed write that did not finish: older than [age], so a write still under

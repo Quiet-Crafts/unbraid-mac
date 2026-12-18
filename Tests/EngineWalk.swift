@@ -43,8 +43,22 @@ struct EngineWalk {
         return true
     }
 
+    struct DNSAnswer {
+        let rcode: String
+        let addresses: [String]
+
+        fileprivate var hasAddress: Bool {
+            rcode == "NOERROR" && addresses.contains { EngineWalk.bytes($0) != nil }
+        }
+    }
+
+    private struct DNSMatch {
+        let answer: DNSAnswer?
+        let inbound: String
+    }
+
     /// Whether `r` matches.
-    private func matches(_ r: [String: Any], process: String?, name: String?, ip: String?, qtype: String?) -> Bool {
+    private func matches(_ r: [String: Any], process: String?, name: String?, ip: String?, qtype: String?, network: String = "tcp", port: Int = 443, dns: DNSMatch? = nil) -> Bool {
         var hit = true
         if r["domain"] != nil || r["domain_suffix"] != nil {
             let exact = Self.strings(r["domain"]).contains { $0 == name }
@@ -58,14 +72,25 @@ struct EngineWalk {
             case "action", "outbound", "server", "no_drop", "rewrite_ttl", "rcode", "invert", "mode", "domain", "domain_suffix": continue
             case "type": XCTAssertEqual(v as? String, "logical")
             case "rules":
-                let subs = ((v as? [[String: Any]]) ?? []).map { matches($0, process: process, name: name, ip: ip, qtype: qtype) }
+                let subs = ((v as? [[String: Any]]) ?? []).map { matches($0, process: process, name: name, ip: ip, qtype: qtype, network: network, port: port, dns: dns) }
                 hit = hit && (r["mode"] as? String == "or" ? subs.contains(true) : subs.allSatisfy { $0 })
-            case "inbound": hit = hit && Self.strings(v).contains("tun")
+            case "inbound": hit = hit && Self.strings(v).contains(dns?.inbound ?? "tun")
             case "auth_user", "protocol": hit = false
             case "query_type": hit = hit && qtype.map { Self.strings(v).contains($0) } == true
             case "ip_version": hit = hit && (ip.flatMap(Self.bytes).map { $0.count == ((v as? Int) == 6 ? 16 : 4) } ?? ((v as? Int) == 4))
-            case "network": hit = hit && Self.strings(v).contains("tcp")
-            case "port": hit = hit && ((v as? [Int])?.contains(443) ?? ((v as? Int) == 443))
+            case "network": hit = hit && Self.strings(v).contains(network)
+            case "disable_cache", "disable_optimistic_cache":
+                let manualResolve = k == "disable_optimistic_cache" && r["action"] as? String == "resolve"
+                guard (dns != nil || manualResolve), v as? Bool == true else { XCTFail("unsupported DNS field \(k)"); return false }
+            case "match_response", "ip_accept_any":
+                guard let dns, v as? Bool == true else { XCTFail("unsupported DNS field \(k)"); return false }
+                let hasEvidence = k == "match_response" ? dns.answer != nil : dns.answer?.hasAddress == true
+                hit = hit && hasEvidence
+            case "strategy":
+                guard dns == nil, r["action"] as? String == "resolve", v as? String == "ipv4_only" else {
+                    XCTFail("unsupported resolve strategy"); return false
+                }
+            case "port": hit = hit && network != "icmp" && ((v as? [Int])?.contains(port) ?? ((v as? Int) == port))
             case "ip_cidr": hit = hit && ip.map { ip in Self.strings(v).contains { Self.inCidr(ip, $0) } } == true
             case "process_path_regex":
                 hit = hit && process.map { p in
@@ -79,17 +104,52 @@ struct EngineWalk {
 
     /// Who answers a `qtype` lookup of `name`: "server:<tag>" or "rcode:<code>".
     func lookup(_ name: String, _ qtype: String) -> String {
-        for r in dns where matches(r, process: nil, name: name, ip: nil, qtype: qtype) {
-            if r["action"] as? String == "predefined" { return "rcode:\(r["rcode"] as? String ?? "")" }
-            return "server:\(r["server"] as? String ?? "")"
+        lookup(name, qtype) { _, _, _ in nil }
+    }
+
+    /// Evaluation has evidence only when the fixture supplies this query's answer.
+    func lookup(_ name: String, _ qtype: String, process: String? = nil, inbound: String = "tun",
+                answering: (String, String, String) -> DNSAnswer?) -> String {
+        var answer: DNSAnswer?
+        var result: String?
+        for rule in dns {
+            let action = rule["action"] as? String ?? "route"
+            // Keep checking rule fields even once a terminal rule decides the result.
+            let hit = matches(rule, process: process, name: name, ip: nil, qtype: qtype, dns: DNSMatch(answer: answer, inbound: inbound))
+            switch action {
+            case "evaluate", "respond", "route", "reject", "predefined": break
+            default: XCTFail("unknown DNS action \(action)"); continue
+            }
+            guard result == nil, hit else { continue }
+            switch action {
+            case "evaluate":
+                let server = rule["server"] as? String ?? ""
+                guard servers.contains(server) else { XCTFail("unknown evaluation server \(server)"); continue }
+                answer = answering(server, name, qtype)
+            case "respond":
+                guard let answer else { XCTFail("respond without a matching evaluated answer"); continue }
+                result = "rcode:\(answer.rcode)"
+            case "reject":
+                result = "rcode:REFUSED"
+            case "predefined":
+                result = "rcode:\(rule["rcode"] as? String ?? "")"
+            default:
+                result = "server:\(rule["server"] as? String ?? "")"
+            }
         }
-        return "server:\(dnsFinal)"
+        return result ?? "server:\(dnsFinal)"
+    }
+
+    /// The first rule matching a literal packet without a sniffed protocol.
+    func firstLiteralRouteAction(_ process: String?, ip: String, network: String, port: Int) -> String? {
+        route.first { matches($0, process: process, name: nil, ip: ip, qtype: nil, network: network, port: port) }
+            .map { $0["action"] as? String ?? "route" }
     }
 
     /// Where a connection goes: "exit:<tag> via <resolver>" or "reject".
-    func connect(_ process: String?, name: String?, ip: String) -> String {
+    func connect(_ process: String?, name: String?, ip: String, network: String = "tcp", port: Int = 443) -> String {
         var ip = ip, resolver = "-"
-        for r in route where matches(r, process: process, name: name, ip: ip, qtype: nil) {
+        for r in route where matches(r, process: process, name: name, ip: ip, qtype: nil, network: network, port: port) {
             if let o = r["outbound"] as? String { return "exit:\(o) via \(resolver)" }
             switch r["action"] as? String {
             case "reject": return "reject"
@@ -104,9 +164,12 @@ struct EngineWalk {
     /// Where a connection to `name` (a fake address) goes once a resolve answers it with `answer`, and the addresses it
     /// then dials: "exit:<tag> <address,…>" or "reject". An address rule matches when any address is covered; one that
     /// picks an outbound by its own `ip_cidr` alone dials only the addresses it covers (the engine's address-rule patch).
-    func dial(_ process: String?, name: String, answer: [String]) -> String {
+    func dial(_ process: String?, name: String, answer: [String], network: String = "tcp",
+              onResolve: (String?) -> Void = { _ in }) -> String {
         var addresses = [Self.fake], resolved = false
-        for r in route where addresses.contains(where: { matches(r, process: process, name: name, ip: $0, qtype: nil) }) {
+        for r in route {
+            let candidates: [String?] = addresses.isEmpty ? [nil] : addresses.map(Optional.some)
+            guard candidates.contains(where: { matches(r, process: process, name: name, ip: $0, qtype: nil, network: network) }) else { continue }
             if let o = r["outbound"] as? String {
                 let cidrs = Self.strings(r["ip_cidr"])
                 if resolved, !cidrs.isEmpty, r["invert"] == nil, r["type"] == nil, r["domain"] == nil, r["domain_suffix"] == nil, addresses.count > 1 {
@@ -117,7 +180,10 @@ struct EngineWalk {
             }
             switch r["action"] as? String {
             case "reject": return "reject"
-            case "resolve": addresses = answer; resolved = true
+            case "resolve":
+                onResolve(r["server"] as? String)
+                addresses = answer
+                resolved = true
             case "sniff", "route-options", "hijack-dns": continue
             default: XCTFail("unknown action \(String(describing: r["action"]))"); return "?"
             }

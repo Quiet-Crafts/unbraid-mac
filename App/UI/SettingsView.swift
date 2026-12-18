@@ -49,7 +49,10 @@ struct SettingsView: View {
     @State private var providerPath: [String] = []
     var body: some View {
         NavigationSplitView {
-            List(selection: $pane) {
+            List(selection: Binding(get: { pane }, set: { chosen in
+                if let chosen, chosen != pane { Presentation.shared.clearSlowKeySettings() }
+                pane = chosen
+            })) {
                 Section { row(.general) }
                 Section { row(.providers); row(.home); row(.tailscale) }
                 Section { row(.protection); row(.statistics) }
@@ -71,7 +74,10 @@ struct SettingsView: View {
                     }
                 }.navigationTitle(selected.title)
                 .navigationDestination(for: String.self) { id in
-                    if let provider = Providers.get(id) { ProviderDetail(provider: provider, path: $providerPath) }
+                    // The entry row is gated. Keep the page open if the last saved rule is deleted there.
+                    if let from = LocalNamesEntryText.pane(route: id) {
+                        LocalNamesRoute(pane: from, path: $providerPath) { pane = .home }
+                    } else if let provider = Providers.get(id) { ProviderDetail(provider: provider, path: $providerPath) }
                 }
             }
         }
@@ -84,8 +90,16 @@ struct SettingsView: View {
         .frame(width: 860, height: 600)
         .backupSheets()
         .onChange(of: Presentation.shared.settingsTab, initial: true) { _, target in
-            if let target { if let value = Pane(rawValue: target) { pane = value }; Presentation.shared.settingsTab = nil }
+            if let target {
+                Presentation.shared.clearSlowKeySettings()
+                if let value = Pane(rawValue: target) { pane = value }
+                Presentation.shared.settingsTab = nil
+            }
         }
+        .onChange(of: Presentation.shared.slowKeySettings, initial: true) { _, opening in
+            if let opening, Presentation.shared.takeSlowKeySettings(opening), pane != .tailscale { pane = .tailscale }
+        }
+        .onDisappear { Presentation.shared.clearSlowKeySettings() }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: DebugHooks.settingsNote)) {
             if let value = $0.object as? Int, let target = Pane(rawValue: value) { pane = target }
@@ -269,12 +283,13 @@ private struct BackupSection: View {
     private let model = AppModel.shared
     var body: some View {
         let held = model.store.setupStandIn
+        let caption = model.store.setupReadBlock == .unsupportedDNSRules ? BackupTexts.unsupportedStandIn : BackupTexts.standIn
         Section {
             Button { BackupFlow.shared.startSave() } label: {
-                SettingsRow(title: "Back Up Settings…", caption: held ? BackupTexts.standIn : nil, symbol: "externaldrive") { EmptyView() }
+                SettingsRow(title: "Back Up Settings…", caption: held ? caption : nil, symbol: "externaldrive") { EmptyView() }
             }.buttonStyle(.plain).disabled(held)
             Button { BackupFlow.shared.chooseFile() } label: {
-                SettingsRow(title: "Restore Settings…", caption: held ? BackupTexts.standIn : nil, symbol: "clock.arrow.circlepath") { EmptyView() }
+                SettingsRow(title: "Restore Settings…", caption: held ? caption : nil, symbol: "clock.arrow.circlepath") { EmptyView() }
             }.buttonStyle(.plain).disabled(held)
         } header: { Text("Backup") } footer: { Text(BackupTexts.footer) }
     }
@@ -555,6 +570,7 @@ private struct LocalAccess: View {
                 Button("Edit…") { editing = true }.contentButton()
             }
             HomeWireGuardRow()
+            LocalNamesEntryRow(pane: .home, gate: LocalNamesGate.production)
         } header: { Text("From anywhere") } footer: {
             Text(model.tunnelUp ? model.appliesLater + " A WireGuard tunnel can connect to your router (e.g. a FRITZ!Box)."
                  : "A WireGuard tunnel can connect to your router (e.g. a FRITZ!Box).")
@@ -616,11 +632,51 @@ private struct SubnetsEditor: View {
 }
 
 /// One signed-in provider: what uses it, its options, and sign-out last.
+
+private struct ProtonDirectorySettings: View {
+    let status: ProtonSetup.Status
+    let signIn: () -> Void
+    let disconnect: () -> Void
+    @State private var confirmDisconnect = false
+
+    var body: some View {
+        switch status {
+        case .idle, .ended:
+            Button(action: signIn) {
+                SettingsRow(title: "Sign In for Proton's Server List",
+                            caption: status == .ended ? "Your Proton session ended" : "WireGuard key imported",
+                            symbol: "person.badge.key") { EmptyView() }
+            }.buttonStyle(.plain)
+        case .loading, .ready, .unavailable, .disconnecting:
+            SettingsRow(title: "Proton's server list", caption: caption, symbol: "server.rack") {
+                Button("Disconnect Server List") { confirmDisconnect = true }
+                    .contentButton().disabled(status == .disconnecting)
+            }
+            .confirmationDialog("Disconnect Proton's server list?", isPresented: $confirmDisconnect) {
+                Button("Disconnect Server List", role: .destructive, action: disconnect)
+            } message: {
+                Text("Your apps stay assigned to their routes. Sign in again to use Proton's server list.")
+            }
+        }
+    }
+
+    private var caption: String {
+        switch status {
+        case .loading: "Loading locations…"
+        case .unavailable: "Couldn't get Proton's server list. Retry in the location picker."
+        case .disconnecting: "Disconnecting…"
+        default: "Refreshes automatically, including after a restart"
+        }
+    }
+}
+
 private struct ProviderDetail: View {
     let provider: any Provider
     private let model = AppModel.shared
     @Binding var path: [String]
     @State private var confirming = false
+    @State private var protonFlow: ProtonSignInFlow?
+    @State private var protonCatalogueTurnOff: (choice: AppModel.ProtonCataloguePreference, message: String)?
     @State private var plan: String?
     @State private var device: String?
     @State private var facts: String?
@@ -648,6 +704,9 @@ private struct ProviderDetail: View {
         let s = model.setup
         let id = provider.id
         let routes = s.routes.filter { !$0.imported && $0.loc.provider == id }
+        let renewal = NewKeyMenu.enabled && !revoked
+            ? NewKeyMenu(provider: id, name: provider.name, account: model.accounts[id], store: model.store)
+            : nil
         let live = model.vpn.state.phase == .on ? model.vpn.state.servers : [:]
         VStack(alignment: .leading, spacing: 0) {
         Button { if !path.isEmpty { path.removeLast() } } label: {
@@ -685,11 +744,7 @@ private struct ProviderDetail: View {
                         }
                     }
                 }
-                if provider.listSource != nil {
-                    Section("Server list") {
-                        SettingsRow(title: "Server list", caption: "From gluetun's public list" + (model.catalogDates[id].map { ", published \(ProviderStatus.publishedOn($0))" } ?? ""), symbol: "server.rack") { EmptyView() }
-                    }
-                }
+                if provider.listSource != nil { serverList(id) }
                 if let device {
                     Section("This Mac") {
                         SettingsRow(title: "This Mac", caption: device, symbol: "desktopcomputer") {
@@ -732,11 +787,13 @@ private struct ProviderDetail: View {
                             optionRow(option, s).disabled(filterOff)
                                 .help(filterOff ? "Off while unbraid's filter is on for VPN routes" : option.help)
                         }
+                        if let renewal { renewal }
                         if let facts { SettingsRow(title: "Set in your config", caption: facts.isEmpty ? "Not known" : facts, symbol: "doc.text") { EmptyView() } }
                         if let help = provider.configHelp, let url = URL(string: help.1) { SwiftUI.Link(help.0, destination: url).contentButton() }
                     } label: {
                         let changed = (provider.commonOptions + options).filter { $0.advanced && $0.key != "limit" && (s.opt(id, $0.key) ?? $0.defaultValue) != $0.defaultValue }
-                        SettingsRow(title: "Advanced settings", caption: changed.isEmpty ? nil : changed.map { "\($0.label): \(optionValue($0, s))" }.joined(separator: " · "), symbol: "gearshape") { EmptyView() }
+                        let captions = changed.map { "\($0.label): \(optionValue($0, s))" } + [renewal?.text?.summary].compactMap { $0 }
+                        SettingsRow(title: "Advanced settings", caption: captions.isEmpty ? nil : captions.joined(separator: " · "), symbol: "gearshape") { EmptyView() }
                             .accessibilityElement(children: .combine)
                     }
                 } header: { Text("Advanced settings") }
@@ -801,11 +858,54 @@ private struct ProviderDetail: View {
                     .disabled(!limitText.isEmpty && !(Int(limitText).map { (1...999).contains($0) } ?? false))
             }
         }
+        .protonSignInSheet($protonFlow)
+        .alert(ProtonThirdPartyListText.turnOffTitle, isPresented: Binding(
+            get: { protonCatalogueTurnOff != nil },
+            set: { if !$0 { protonCatalogueTurnOff = nil } }
+        ), presenting: protonCatalogueTurnOff) { pending in
+            Button(ProtonThirdPartyListText.turnOffButton, role: .destructive) {
+                Task { await model.setProtonCatalogue(pending.choice, on: false) }
+            }
+            Button(ProtonThirdPartyListText.cancelButton, role: .cancel) {}
+        } message: { pending in
+            Text(pending.message)
+        }
         .confirmationDialog("Sign out of \(provider.name)?", isPresented: $confirming, titleVisibility: .visible) {
             Button("Sign Out", role: .destructive) { model.signOut(id); path.removeAll() }
         } message: { Text("Its routes and app choices stay on this Mac for when you sign in to \(provider.name) again.") }
         // Signed out elsewhere (sign out of everything): nothing left to show.
         .onChange(of: model.accounts[id] == nil, initial: true) { _, gone in if gone { path.removeAll() } }
+    }
+
+    @ViewBuilder private func serverList(_ id: String) -> some View {
+        let published = model.catalogDates[id].map(ProviderStatus.publishedOn)
+        if let row = ProtonThirdPartyListText.readOnlyRow(protonAvailable: model.protonSetup(id) != nil,
+                                                         published: published) {
+            Section(ProtonThirdPartyListText.sectionTitle) {
+                SettingsRow(title: row.title, caption: row.caption, symbol: "server.rack") { EmptyView() }
+            }
+        } else if let proton = model.protonSetup(id) {
+            let signIn = ProtonDirectorySettings(status: proton.status, signIn: {
+                guard let flow = model.protonSignIn(id) else { return }
+                protonFlow = flow
+            }, disconnect: {
+                Task { await model.disconnectProtonDirectory(id) }
+            })
+            if let choice = model.protonCataloguePreference(id) {
+                ProtonThirdPartyListSection(useThirdParty: Binding(get: { choice.isOn }, set: { on in
+                    guard on != choice.isOn else { return }
+                    if let message = ProtonThirdPartyListText.confirmationMessage(turningOn: on, impact: choice.optOut) {
+                        protonCatalogueTurnOff = (choice, message)
+                    } else {
+                        Task { await model.setProtonCatalogue(choice, on: on) }
+                    }
+                })) {
+                    signIn
+                }
+            } else {
+                Section(ProtonThirdPartyListText.sectionTitle) { signIn }
+            }
+        }
     }
 
     /// Under Mullvad's Disguise: the tunnel runs over one Shadowsocks entry, so the port and junk packets don't apply.
@@ -861,10 +961,16 @@ private struct ProviderDetail: View {
 private struct TailscaleTab: View {
     private struct AuthKeyTarget: Identifiable {
         let id = UUID()
-        let server: String?
+        let context: TsLogin.KeyEditorContext
+    }
+
+    private enum BrowserProgress: Equatable {
+        case idle, ended(UUID), ready(UUID, String)
     }
 
     private let model = AppModel.shared
+    private let browserSetup = TailscaleBrowserSetup(enabled: TailscaleBrowserSetup.production)
+    @State private var browserConfirmation: TailscaleBrowserRequest?
     @State private var server = false
     @State private var authKey: AuthKeyTarget?
     @State private var leaving = false
@@ -894,7 +1000,10 @@ private struct TailscaleTab: View {
             }
             Section {
                 SettingsRow(title: "Server", caption: TsLogin.serverLabel(s.home), symbol: "server.rack") {
-                    Button("Change…") { server = true }.contentButton().accessibilityLabel("Change Tailscale server")
+                    Button("Change…") {
+                        model.cancelTailscaleBrowserSetup()
+                        server = true
+                    }.contentButton().accessibilityLabel("Change Tailscale server")
                 }
             } footer: {
                 Text("Using your own server? Set it here first. Both ways to sign in work with Tailscale and with your own server.")
@@ -902,16 +1011,41 @@ private struct TailscaleTab: View {
             if browser != nil || method != nil {
                 Section {
                     if let browser {
-                        browserRow(browser, s: s, v: v, backend: backend, link: link)
+                        if let offer = model.vpn.tsSlowKeyOffer {
+                            TailscaleWaitChoices(offer: offer, inSettings: true)
+                        }
+                        switch browserSetup.presentation(browser, hasSavedKey: s.home.tsAuthKey != nil, waiting: model.browserAttempt != nil) {
+                        case .legacy:
+                            browserRow(browser, s: s, v: v, backend: backend, link: link)
+                        case .offer(let keepKey):
+                            SettingsRow(title: "Sign in with your browser", symbol: "person") {
+                                VStack(alignment: .trailing, spacing: 8) {
+                                    VStack(alignment: .trailing, spacing: 4) {
+                                        Button(TailscaleBrowserSetup.buttonTitle) {
+                                            model.startTailscaleBrowserSetup(browserSetup)
+                                        }
+                                        .contentButton()
+                                        .disabled(!model.canStartTailscaleBrowserSetup(browserSetup))
+                                        Text(TailscaleBrowserSetup.warning).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                    if let keepKey { startWithSavedKey(keepKey) }
+                                }
+                            }
+                        case .waiting:
+                            SettingsRow(title: "Sign in with your browser", caption: TailscaleBrowserSetup.waitingText,
+                                        symbol: "person") { EmptyView() }
+                        }
                         if s.home.tsEnrolled == nil || backend == .signInNeeded {
-                            Button { authKey = AuthKeyTarget(server: model.setup.home.tsControlUrl) } label: {
+                            Button {
+                                if let context = model.tailscaleKeyEditorContext { authKey = AuthKeyTarget(context: context) }
+                            } label: {
                                 SettingsRow(title: "Use an auth key…",
                                             caption: v.phase == .paused ? "Resume unbraid before saving a key."
                                                 : v.phase == .off && s.home.tsAuthKey != nil ? "Key saved for the next connection." : nil,
                                             symbol: "key") {
                                     Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
                                 }
-                            }.buttonStyle(.plain).disabled(v.phase == .paused)
+                            }.buttonStyle(.plain).disabled(model.tailscaleKeyEditorContext == nil)
                         }
                     }
                     if let method {
@@ -938,6 +1072,11 @@ private struct TailscaleTab: View {
                     if s.tailscale, model.store.tsSuffixOffered != nil {
                         Text("Once used, every app’s lookups of names under it go to your tailnet while you reach it. Use it only if the domain is your tailnet’s.")
                     }
+                }
+            }
+            if LocalNamesGate.production.isOffered(on: .tailscale, homeThroughTailscale: s.home.tailscale) {
+                Section {
+                    LocalNamesEntryRow(pane: .tailscale, gate: LocalNamesGate.production)
                 }
             }
             if s.tailscale && (backend == .connected || !nodes.isEmpty) {
@@ -967,10 +1106,39 @@ private struct TailscaleTab: View {
             Button("Remove", role: .destructive) { model.store.removeTsSuffix(domain) }
         } message: { _ in Text("Names of your tailnet’s devices under this domain may stop working until you use it again.") }
         .sheet(isPresented: $server) { ControlServerSheet() }
-        .sheet(item: $authKey) { TailscaleAuthKeySheet(server: $0.server) }
+        .sheet(item: $authKey) { TailscaleAuthKeySheet(openedFor: $0.context) }
         .confirmationDialog("Sign out of Tailscale?", isPresented: $leaving, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) { Task { await model.signOutTailscale() } }
+            Button("Sign Out", role: .destructive) { model.signOutTailscale() }
         } message: { Text("Tailscale exit routes are removed. Their apps follow the default route.") }
+        .confirmTailscaleBrowser($browserConfirmation, model: model)
+        .onChange(of: browserProgress(v: v, link: link)) { _, progress in
+            switch progress {
+            case .idle: break
+            case .ended(let id): model.settleTailscaleBrowserSetup(id)
+            case .ready(let id, let raw):
+                guard let url = model.claimTailscaleBrowserSetup(id, link: raw) else { return }
+                browserConfirmation = TailscaleBrowserRequest.openOrAsk(url, model: model, attempt: id)
+            }
+        }
+        .onChange(of: v.phase) { _, phase in
+            if phase == .off || phase == .paused { model.cancelTailscaleBrowserSetup() }
+        }
+        .onChange(of: model.browserAttempt?.id) { _, id in
+            if let request = browserConfirmation, request.attempt != id { browserConfirmation = nil }
+        }
+        .onDisappear {
+            model.cancelTailscaleBrowserSetup()
+            browserConfirmation = nil
+        }
+    }
+
+    private func browserProgress(v: VpnState, link: TsLogin.Result?) -> BrowserProgress {
+        guard let attempt = model.browserAttempt else { return .idle }
+        guard model.browserSetupIsCurrent(attempt.id, claimed: attempt.claimed) else { return .ended(attempt.id) }
+        guard !attempt.claimed else { return .idle }
+        guard let raw = v.tsLoginUrl, let link, link.verdict != .refuse, attempt.isFresh(raw),
+              TailscaleBrowserRequest.canOpen(model), model.vpn.browserOpenContext(for: raw) != nil else { return .idle }
+        return .ready(attempt.id, raw)
     }
 
     private func tailnetStatus(_ s: Setup, v: VpnState, backend: TailscaleStatus?) -> String {
@@ -992,14 +1160,18 @@ private struct TailscaleTab: View {
         return "Off · From every app when turned on"
     }
 
+    private func startWithSavedKey(_ action: TsLogin.BrowserAction) -> some View {
+        let title = action == .turnOn ? "Turn On unbraid" : action == .resume ? "Resume unbraid" : "Turn On Tailnet Access"
+        return Button(title) { model.startTailscaleSignIn(.keepSavedKey) }.contentButton()
+    }
+
     @ViewBuilder private func browserRow(_ action: TsLogin.BrowserAction, s: Setup, v: VpnState, backend: TailscaleStatus?, link: TsLogin.Result?) -> some View {
         switch action {
         case .turnOn, .resume, .enable:
-            let title = action == .turnOn ? "Turn On unbraid" : action == .resume ? "Resume unbraid" : "Turn On Tailnet Access"
             SettingsRow(title: "Sign in with your browser",
                         caption: s.tailscale ? "The sign-in page will be offered here." : "This turns on Reach your tailnet.",
                         symbol: "person") {
-                Button(title) { model.startTailscaleSignIn() }.contentButton()
+                startWithSavedKey(action)
             }
         case .open:
             if let url = v.tsLoginUrl {
@@ -1020,11 +1192,77 @@ private struct TailscaleTab: View {
     }
 }
 
+// MARK: - Local names
+
+private func localNamesDNS(_ setup: Setup, model: AppModel) -> (report: TsDns?, effective: [DnsRules.EffectiveRule], hasDefaultTunnel: Bool) {
+    let report = (setup.home.tsDns ?? model.vpn.tailnetDNSEmptyRead).flatMap {
+        TsDns.sameServer(configured: setup.home.tsControlUrl, reported: $0.controlURL) ? $0 : nil
+    }
+    let activeReport = setup.home.tailscale && setup.prefs.tailnetDns ? report : nil
+    let hasDefaultTunnel = activeReport != nil && model.vpn.hasDefaultLocalNamesTunnel(for: setup.defaultRoute)
+    let effective = DnsRules.effective(manual: setup.prefs.dnsRules, tailnet: activeReport,
+                                      acceptedSuffix: Compiler.tsSuffix(model.store.tsSuffix),
+                                      hasDefaultTunnel: hasDefaultTunnel)
+    return (report, effective, hasDefaultTunnel)
+}
+
+/// the "Local names" row, at the end of Home access › From anywhere and on the Tailscale pane.
+private struct LocalNamesEntryRow: View {
+    private let model = AppModel.shared
+    let pane: LocalNamesEntryText.Pane
+    let gate: LocalNamesGate
+
+    var body: some View {
+        let s = model.setup
+        let v = model.vpn.state
+        let status = v.phase == .on && s.tailscale ? TailscaleStatus(v.tsState) : nil
+        if gate.isOffered(on: pane, homeThroughTailscale: s.home.tailscale, homeThroughWireGuard: s.home.wg != nil,
+                          hasSavedRules: !s.prefs.dnsRules.isEmpty) {
+            let dns = localNamesDNS(s, model: model)
+            let entry = LocalNamesEntryText(pane: pane, rules: s.prefs.dnsRules, setup: s, phase: v.phase,
+                                            tailscaleStatus: status, effective: dns.effective, useTailnetRules: s.prefs.tailnetDns)
+            NavigationLink(value: entry.route) {
+                SettingsRow(title: entry.title, caption: gate.showsManualRules ? entry.caption : nil,
+                            symbol: "list.dash") { EmptyView() }
+            }
+            .accessibilityLabel(gate.showsManualRules ? entry.accessibilityLabel : entry.title)
+        }
+    }
+}
+
+/// The switch uses the saved preference and the rows use the saved report with the current DNS policy.
+private struct LocalNamesRoute: View {
+    private let model = AppModel.shared
+    let pane: LocalNamesEntryText.Pane
+    @Binding var path: [String]
+    let showHome: () -> Void
+
+    var body: some View {
+        let s = model.setup
+        let v = model.vpn.state
+        let status = v.phase == .on && s.home.tailscale ? TailscaleStatus(v.tsState) : nil
+        let dns = localNamesDNS(s, model: model)
+        let signInWanted = v.phase == .paused ? model.tsSignInNeededAtPause :
+            status == .awaitingApproval || TsLogin.signInRequired(status, hasLoginURL: v.tsLoginUrl != nil)
+        LocalNamesPage(setup: s, phase: v.phase, tailscaleStatus: status, report: dns.report, effective: dns.effective,
+                       hasDefaultTunnel: dns.hasDefaultTunnel, signInWanted: signInWanted,
+                       rules: Binding(get: { model.setup.prefs.dnsRules },
+                                      set: { rules in model.setPrefs { $0.dnsRules = rules } }),
+                       useTailnetRules: Binding(get: { model.setup.prefs.tailnetDns },
+                                                set: { enabled in model.setPrefs { $0.tailnetDns = enabled } }),
+                       backTitle: pane.title,
+                       onBack: { if !path.isEmpty { path.removeLast() } },
+                       onHome: { path.removeAll(); showHome() })
+        .navigationBarBackButtonHidden(true)
+    }
+}
+
 /// A self-hosted Headscale: HTTPS only. Blank uses Tailscale.
 private struct ControlServerSheet: View {
     private let model = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var url = ""
+    @State private var openedFor: TsLogin.KeyEditorContext?
 
     private var trimmed: String { url.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// Saved as the engine gets it ("HTTPS://Example.com" becomes "https://example.com"): the compiler checks the same way.
@@ -1035,6 +1273,16 @@ private struct ControlServerSheet: View {
     private var refused: Bool { model.setup.refusesTailscaleServerChange(to: TsLogin.controlUrl(trimmed)) }
     private var paused: Bool { model.vpn.state.phase == .paused }
 
+    private var pendingKeyLossWarning: String? {
+        let vpn = model.vpn
+        return TsLogin.pendingKeyLossWarning(url, setup: model.setup,
+                                             currentSheet: openedFor != nil && model.tailscaleKeyEditorContext == openedFor,
+                                             setupSaved: model.store.widgetSetupReady && !model.store.unsaved,
+                                             phase: vpn.state.phase, routesTailscale: vpn.routing?.tailscale,
+                                             runningHome: vpn.running?.home, latest: TailscaleStatus(vpn.tsStatus?.state),
+                                             shown: TailscaleStatus(vpn.state.tsState))
+    }
+
     var body: some View {
         FormSheet(title: "Server", width: 460) {
             Section {
@@ -1042,6 +1290,9 @@ private struct ControlServerSheet: View {
                 if !valid { ErrorLine(text: "Use a full https:// address") }
                 else if refused { ErrorLine(text: Setup.refusedServerChange) }
                 else if paused { Text("Resume unbraid before changing the server.").foregroundStyle(.secondary) }
+                else if let pendingKeyLossWarning {
+                    Text(pendingKeyLossWarning)
+                }
             } footer: {
                 Text("Leave this blank to use Tailscale. Changing the server gives this Mac a new identity and signs it out of the current tailnet when unbraid is on.")
             }
@@ -1055,16 +1306,22 @@ private struct ControlServerSheet: View {
             .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid || refused || paused)
         }
         .background(CaptureExclusion())
-        .onAppear { url = model.setup.home.tsControlUrl ?? "" }
+        .onAppear {
+            url = model.setup.home.tsControlUrl ?? ""
+            openedFor = model.tailscaleKeyEditorContext
+        }
     }
 }
 
 private struct TailscaleAuthKeySheet: View {
-    let server: String?
+    let openedFor: TsLogin.KeyEditorContext
     private let model = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var key = ""
     @State private var error: String?
+    @State private var submitted = false
+
+    private var server: String? { openedFor.server }
 
     var body: some View {
         let s = model.setup
@@ -1081,6 +1338,9 @@ private struct TailscaleAuthKeySheet: View {
                 else if paused { Text("Resume unbraid before saving a key.").foregroundStyle(.secondary) }
             } footer: {
                 VStack(alignment: .leading, spacing: 6) {
+                    if model.vpn.state.phase == .on || model.vpn.state.phase == .connecting {
+                        Text("Saving a different key disconnects the VPN and tries to sign this Mac out of Tailscale.")
+                    }
                     if queued { Text("The key will be used the next time unbraid connects.") }
                     if !s.tailscale { Text("Saving a key turns on Reach your tailnet.") }
                     Text(Compiler.officialTs(home) ? "Get a key in the Tailscale admin console under Settings, Keys."
@@ -1095,11 +1355,17 @@ private struct TailscaleAuthKeySheet: View {
                     error = refusal
                     return
                 }
+                guard !submitted else { return }
+                guard model.tailscaleKeyEditorContext == openedFor else {
+                    error = "Sign-in changed. Close this sheet and open it again."
+                    return
+                }
+                submitted = true
                 let pasted = key
-                Task { await model.setTailscaleServer(server, authKey: pasted) }
+                Task { await model.setTailscaleServer(server, authKey: pasted, openedFor: openedFor) }
                 dismiss()
             }.keyboardShortcut(.defaultAction).contentButton(prominent: true)
-                .disabled(invalidServer || paused || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(submitted || invalidServer || paused || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
         .background(CaptureExclusion())
         .onDisappear { key = "" }
@@ -1169,6 +1435,16 @@ private struct ProtectionTab: View {
             } header: { Text("Kill switch") }
 
             Section {
+                let choice = s.prefs.directPing ? "When Direct is the default, even apps on a VPN can ping from your real address."
+                    : "Turn this on to let apps on a VPN ping from your real address when Direct is the default."
+                let note = choice + " Names may be looked up outside the VPN. Ping stays blocked while an app is on Block."
+                SettingsRow(title: "Ping over your normal connection", caption: note, symbol: "waveform.path.ecg", captionLines: nil) {
+                    Toggle("Ping over your normal connection", isOn: model.pref(\.directPing)).labelsHidden()
+                        .toggleStyle(.switch).controlSize(.small).accessibilityHint(note)
+                }
+            }
+
+            Section {
                 SettingsRow(title: "unbraid's filter", symbol: "line.3.horizontal.decrease.circle") {
                 Picker("unbraid's filter", selection: Binding(get: { filter.id ?? "" }, set: { id in
                     model.setPrefs { p in
@@ -1190,7 +1466,10 @@ private struct ProtectionTab: View {
                 if filter.id == "nextdns" || filter.id == "own" {
                     SettingsRow(title: filter.id == "nextdns" ? "NextDNS profile ID" : "Your own server", symbol: "server.rack") { EmptyView() } below: {
                         HStack {
-                        TextField(filter.id == "nextdns" ? "NextDNS profile ID" : "Your own server", text: $dns).labelsHidden().onSubmit(save)
+                        TextField(filter.id == "nextdns" ? "NextDNS profile ID" : "Your own server", text: Binding(get: { dns }, set: {
+                            dns = $0
+                            Presentation.shared.settingsProtectionDraft = $0 != saved
+                        })).labelsHidden().onSubmit(save)
                         Button("Save", action: save).contentButton().disabled(dns == saved || !validDns)
                         }
                     }
@@ -1223,8 +1502,10 @@ private struct ProtectionTab: View {
                 }
             }
         }
-        .onAppear { dns = saved }
-        .onChange(of: filter.id) { dns = model.setup.prefs.effectiveFilter.value }
+        .onAppear { dns = saved; Presentation.shared.settingsProtectionDraft = false }
+        .onChange(of: filter.id) { dns = model.setup.prefs.effectiveFilter.value; Presentation.shared.settingsProtectionDraft = false }
+        .onChange(of: saved) { Presentation.shared.settingsProtectionDraft = dns != saved }
+        .onDisappear { Presentation.shared.settingsProtectionDraft = false }
     }
 
     private var validDns: Bool {
@@ -1266,6 +1547,7 @@ private struct LoginItemToggle: View {
 // MARK: - Statistics
 
 private struct StatisticsTab: View {
+    @AppStorage("menuBarRates") private var menuRates = false
     private let model = AppModel.shared
     @State private var consent = false
     @State private var deleting = false
@@ -1280,6 +1562,14 @@ private struct StatisticsTab: View {
             Section {
                 SubToggle("Record usage statistics", "Only on this Mac, never uploaded. Turning it off keeps what's saved.", symbol: "chart.bar",
                           isOn: Binding(get: { on }, set: { if $0 { consent = true } else { model.setStats(false) } }))
+                let explanation = on
+                    ? "Shows download and upload speeds in bits per second for all traffic unbraid sees, Direct included."
+                    : menuRates ? "Speeds will appear again when you turn usage statistics back on."
+                    : "Turn on usage statistics to show download and upload speeds."
+                SettingsRow(title: "Show speeds in the menu bar", caption: explanation, symbol: "arrow.up.arrow.down", captionLines: nil) {
+                    Toggle("Show speeds in the menu bar", isOn: Binding(get: { on && menuRates }, set: { menuRates = $0 }))
+                        .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!on).accessibilityHint(explanation)
+                }
                 SettingsRow(title: "Saved history", caption: "Hourly for 9 days, daily for about 13 months", symbol: "clock") {
                     Text(amount).monospacedDigit().foregroundStyle(.secondary)
                 }
@@ -1323,7 +1613,7 @@ private struct AboutTab: View {
     @State private var licences = false
 
     private let credits = [
-        ("sing-box 1.14.4", "GPL-3.0-or-later · nekohasekai (SagerNet). The VPN engine, with unbraid's patches, including its OpenVPN module"),
+        ("sing-box 1.14.7", "GPL-3.0-or-later · nekohasekai (SagerNet). The VPN engine, with unbraid's patches, including its OpenVPN module"),
         ("Tailscale", "BSD-3-Clause · Tailscale Inc. and contributors"),
         ("wireguard-go", "MIT · WireGuard LLC"),
         ("gVisor", "Apache-2.0 · The gVisor Authors"),

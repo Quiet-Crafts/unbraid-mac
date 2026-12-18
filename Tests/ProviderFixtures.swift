@@ -129,9 +129,9 @@ enum ProviderFixtures {
     private static let pinnedEngine: Result<URL?, Fail> = {
         let env = ProcessInfo.processInfo.environment["UNBRAID_SING_BOX"].flatMap { $0.isEmpty ? nil : $0 }
         let bin = env.map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Development/unbraid-mac-deps/sing-box-cli-mac")
+            ?? FileManager.default.homeDirectoryForCurrentUser.appending(path: "Development/unbraid/mac-deps/sing-box-cli-mac")
         if env == nil && !FileManager.default.fileExists(atPath: bin.path) { return .success(nil) }
-        let refused = Fail("\(bin.path) is not unbraid's sing-box 1.14.4 build with this checkout's engine patches: rebuild it with tools/build-cli.sh")
+        let refused = Fail("\(bin.path) is not unbraid's sing-box 1.14.7 build with this checkout's engine patches: rebuild it with tools/build-cli.sh")
         guard FileManager.default.isExecutableFile(atPath: bin.path), let expected = expectedVersion(),
               let (status, out) = run(bin, ["version"]), status == 0,
               out.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) == expected + [""],

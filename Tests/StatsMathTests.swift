@@ -2,6 +2,62 @@ import XCTest
 import SQLite3
 
 final class StatsMathTests: XCTestCase {
+    func testStatsAttributionPicksTheLongestDNSRuleAheadOfAWebsite() {
+        let sites = ["lab.example", "nas.lab.example", "outside.example"]
+        let endings = ["example", "lab.example"]
+        XCTAssertEqual(SiteMatch.attribution("NAS.LAB.EXAMPLE.", sites: sites, ruleEndings: endings),
+                       .dnsRule(ending: "lab.example"))
+        XCTAssertEqual(SiteMatch.attribution("lab.example", sites: [], ruleEndings: endings.reversed()),
+                       .dnsRule(ending: "lab.example"))
+        XCTAssertEqual(SiteMatch.attribution("outside.example", sites: sites, ruleEndings: endings),
+                       .dnsRule(ending: "example"))
+        XCTAssertEqual(SiteMatch.attribution("nas.lab.example", sites: sites, ruleEndings: []),
+                       .website("nas.lab.example"))
+        XCTAssertNil(SiteMatch.attribution("notexample", sites: sites, ruleEndings: endings))
+        XCTAssertNil(SiteMatch.attribution("", sites: sites, ruleEndings: endings))
+    }
+
+    func testStatsAttributionFallsBackToWebsiteWhenDNSRulesDoNotMatch() {
+        XCTAssertEqual(SiteMatch.attribution("www.example.org", sites: ["example.org"], ruleEndings: ["other.example"]),
+                       .website("example.org"))
+    }
+
+    func testHistoricalViaMarksRequireAnExactCurrentOrRunningCarrier() {
+        let entry = Route(id: "entry", loc: .init(countryCode: "NL"))
+        let exit = Route(id: "exit", loc: .init(countryCode: "SE"), via: entry.id)
+        let running = Setup(routes: [entry, exit], defaultRoute: exit.id)
+        var edited = running
+        edited.routes[0].loc.countryCode = "DE"
+
+        let oldCarrier = StatsMath.idOf(exit, setup: running)
+        let newCarrier = StatsMath.idOf(exit, setup: edited)
+        XCTAssertNotEqual(oldCarrier, newCarrier)
+        let label = StoredExit(id: oldCarrier, code: "SE", name: "Previously saved", hue: 2, via: "Via provider label")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let day = StatsMath.dayOf(Int64(now.timeIntervalSince1970 * 1000), tz: utc)
+        let original = Traffic(up: 17, down: 23)
+        let source = StatsSource(exits: { [oldCarrier: label] }, perDay: { _, _ in [day: [oldCarrier: original]] },
+                                 perHour: { _ in [:] }, apps: { _, _ in [] }, peaks: { _, _ in [] }, tests: { [] }, spans: { _, _ in [] })
+        let applied = StatsMath.view(.week, now: now, tz: utc, setup: edited, running: running, source: source)
+        let changed = StatsMath.view(.week, now: now, tz: utc, setup: edited, running: edited, source: source)
+        let removed = StatsMath.view(.week, now: now, tz: utc, setup: Setup(), source: source)
+        var recreated = edited
+        recreated.routes[1].via = nil
+        recreated.routes[1].viaNative = true
+        let separate = StatsMath.view(.week, now: now, tz: utc, setup: recreated, source: source)
+        XCTAssertEqual(applied.exits[oldCarrier]?.viaMark, true)
+        XCTAssertEqual(applied.exits[newCarrier]?.viaMark, true)
+        for v in [changed, removed, separate] {
+            XCTAssertEqual(v.exits[oldCarrier]?.viaMark, false)
+            XCTAssertEqual(v.exits[oldCarrier]?.name, label.name)
+            XCTAssertEqual(v.exits[oldCarrier]?.via, label.via)
+            XCTAssertEqual(v.byExit, applied.byExit)
+        }
+        XCTAssertEqual(applied.byExit, [ExitBytes(exit: oldCarrier, bytes: original)])
+        XCTAssertEqual(separate.exits[StatsMath.idOf(recreated.routes[1], setup: recreated)]?.viaMark, false)
+    }
+
+
     func testBestDownloadIgnoresGroupedResults() {
         let single = TestResult(at: 1, exit: "nl", via: "", server: "server", ip: "", down: 10, up: 0, idle: 0)
         let total = TestResult(at: 2, exit: "all", via: "", server: "", ip: "", down: 100, up: 0, idle: 0, grp: 2, n: 2)
@@ -416,6 +472,70 @@ final class StatsMathTests: XCTestCase {
     }
 
     // MARK: The live window
+
+    func testMenuRatesRequirePermissionAndFreshReadings() throws {
+        let start = ContinuousClock.now
+        let tick = start.advanced(by: .seconds(1))
+        let reading = Live(downNow: 8_000_000, upNow: 1_000_000, sampledAt: tick)
+        func rates(_ phase: Snapshot.Phase, consent: Bool = true, enabled: Bool = true,
+                   since: ContinuousClock.Instant? = nil, now: ContinuousClock.Instant? = nil) -> MenuRates? {
+            guard MenuRates.active(phase: phase, recording: consent, enabled: enabled) else { return nil }
+            return MenuRates(reading, since: since ?? start, now: now ?? tick)
+        }
+        XCTAssertNil(rates(.off))
+        XCTAssertNil(rates(.paused))
+        XCTAssertNil(rates(.connecting))
+        XCTAssertNil(rates(.on, consent: false))
+        XCTAssertNil(rates(.on, enabled: false))
+        XCTAssertNil(rates(.on, since: tick.advanced(by: .seconds(1))))
+        XCTAssertNil(rates(.on, now: start))
+        XCTAssertNil(rates(.on, now: tick.advanced(by: MenuRates.expiry)))
+        XCTAssertNil(MenuRates(Live(), since: start, now: tick))
+        XCTAssertNil(MenuRates(Live(downNow: -1, sampledAt: tick), since: start, now: tick))
+        let current = try XCTUnwrap(rates(.on))
+        XCTAssertEqual(current.down, "8.0 Mb/s")
+        XCTAssertEqual(current.up, "1.0 Mb/s")
+        XCTAssertEqual(current.accessible, "Download 8.0 megabits per second, upload 1.0 megabits per second")
+        XCTAssertEqual(MenuRates.spoken("<1 kb/s"), "less than 1 kilobit per second")
+        XCTAssertFalse(MenuRates.fits(available: 70))
+        XCTAssertTrue(MenuRates.fits(available: 600))
+    }
+
+    /// The menu bar shows all traffic unbraid sees, Direct included (issue #3, "like Stats"); the Traffic view's totals
+    /// and per-exit charts stay about the exits.
+    func testMenuRatesCountAllTrafficDirectIncluded() throws {
+        let start = ContinuousClock.now
+        var known = LiveWindow()
+        known.update(exit: "nl", up: 125_000, down: 0)
+        let one = known.sample(prev: Live(), seconds: 1)
+        XCTAssertEqual(MenuRates.text(one.upNow), "1.0 Mb/s")
+        var window = LiveWindow()
+        window.update(exit: "nl", up: 125_000, down: 1_000_000)
+        window.update(exit: StatsMath.home, up: 250_000, down: 375_000)
+        window.close(exit: "nl", up: 125_000, down: 125_000)
+        window.update(exit: DIRECT, up: 9_000_000, down: 8_000_000)
+        window.close(exit: DIRECT, up: 125_000, down: 125_000)
+        var active = window.sample(prev: Live(), seconds: 1)
+        active.sampledAt = .now
+        let rates = try XCTUnwrap(MenuRates(active, since: start, now: .now))
+        XCTAssertEqual(active.downNow, 12_000_000, "the exits' own total leaves Direct out")
+        XCTAssertEqual(active.upNow, 4_000_000)
+        XCTAssertEqual(rates.down, MenuRates.text(12_000_000 + 65_000_000))
+        XCTAssertEqual(rates.up, MenuRates.text(4_000_000 + 73_000_000))
+        var idle = window.sample(prev: active, seconds: 2)
+        idle.sampledAt = .now
+        let quiet = try XCTUnwrap(MenuRates(idle, since: start, now: .now))
+        XCTAssertEqual(quiet.down, "0 kb/s")
+        XCTAssertEqual(quiet.up, "0 kb/s")
+    }
+
+    func testMenuRateUnitsStayCompact() {
+        for (rate, expected): (Int64, String) in [
+            (0, "0 kb/s"), (1, "<1 kb/s"), (999, "<1 kb/s"), (1_000, "1 kb/s"), (240_000, "240 kb/s"), (999_500, "1.0 Mb/s"),
+            (99_950_000, "100 Mb/s"), (999_500_000, "1.0 Gb/s"), (12_000_000_000, "12.0 Gb/s"),
+            (Int64.max, "999+ Gb/s")
+        ] { XCTAssertEqual(MenuRates.text(rate), expected) }
+    }
 
     func testALiveSampleIsOneSecondOfDownloadAndUpload() {
         var w = LiveWindow()

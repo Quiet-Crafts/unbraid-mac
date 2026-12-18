@@ -41,6 +41,14 @@ while unbraid is already preparing to go back to an older setup. WireGuard still
 the network can recognise it as VPN traffic. If you turn Disguise off again, a route blocked by the recovery
 check may stay blocked until the next setup change.
 
+### A stuck engine call during a reload
+
+When the engine reloads or stops, it cancels calls still in progress (connection checks, Tailscale sign-out, exit
+node changes) and waits up to two seconds for them before closing the old engine. If a call ignored the cancel and
+kept running past that, the new engine would start while the old one is still closing, and for that short time the
+old rules could still handle some traffic. Every call unbraid makes passes the cancel on to its network waits, so no
+such case is known.
+
 ### Starting with an out-of-date setup
 
 When macOS starts the VPN with unbraid closed and the extension knows the saved setup is out of date, it can
@@ -61,6 +69,20 @@ app itself can connect.
 The system DNS resolver keeps Direct access. If macOS makes a DNS lookup for a held app, some requests, such as
 TXT and SRV lookups, can reach your local network's resolver. If the extension knows the saved copy is stale
 and has no usable fallback rules, it refuses to start the tunnel from that copy.
+
+### Reopening while the VPN runs
+
+When unbraid reopens and takes over a running VPN, a route whose server is confirmed as no longer offered is blocked,
+together with the routes that go through it with *Via*. The other routes keep running
+only if unbraid can set them up again; if it can't, it stops the VPN rather than leave a route on a server it can't
+vouch for. While a server list is temporarily unavailable, the running tunnel can stay up while unbraid retries.
+
+### Proton and Gluetun's list
+
+*Gluetun's list (third party)* is a copy of Proton's server addresses and public keys kept by a third party, not
+by Proton. It stays on for Proton accounts added before this version so their routes keep working, and starts off for
+accounts added now. Turning it off reconnects the VPN and stops routes whose server is only on that list until you
+choose a new location.
 
 ### Pauses and Connect on demand
 

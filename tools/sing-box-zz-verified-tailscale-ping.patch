@@ -1,0 +1,368 @@
+diff --git a/daemon/ping_verified_unbraid.go b/daemon/ping_verified_unbraid.go
+new file mode 100644
+index 0000000..f045760
+--- /dev/null
++++ b/daemon/ping_verified_unbraid.go
+@@ -0,0 +1,51 @@
++package daemon
++
++import (
++	"context"
++	"net/netip"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/tailscale/net/tsaddr"
++
++	"google.golang.org/grpc/codes"
++	"google.golang.org/grpc/status"
++)
++
++type verifiedTailscalePinger interface {
++	RunVerifiedTailscalePing(context.Context, netip.Addr, string, func(func()) bool, func(*adapter.TailscalePingResult)) error
++}
++
++// PrepareVerifiedTailscalePing takes the lease before returning the run function. A caller must run it once, even
++// after cancellation, to release the lease. A reload cannot redirect a run prepared for the previous service.
++func (s *StartedService) PrepareVerifiedTailscalePing(ctx context.Context, tag, peerID, peerIP string, result func(*adapter.TailscalePingResult)) (func() error, error) {
++	ip, err := netip.ParseAddr(peerIP)
++	if err != nil || !ip.Is4() || !tsaddr.IsTailscaleIP(ip) || peerID == "" {
++		return nil, status.Error(codes.InvalidArgument, "invalid Tailscale ping target")
++	}
++	instance, leaseCtx, release, err := s.leaseInstance(ctx)
++	if err != nil {
++		return nil, err
++	}
++	endpoint, err := resolveTailscaleEndpoint(instance, tag)
++	if err != nil {
++		release()
++		return nil, err
++	}
++	pinger, ok := endpoint.(verifiedTailscalePinger)
++	if !ok {
++		release()
++		return nil, status.Error(codes.Unavailable, "verified Tailscale ping unavailable")
++	}
++	return func() error {
++		defer release()
++		return pinger.RunVerifiedTailscalePing(leaseCtx, ip, peerID, func(send func()) bool {
++			s.serviceAccess.RLock()
++			defer s.serviceAccess.RUnlock()
++			if s.instance != instance || s.serviceStatus == nil || s.serviceStatus.Status != ServiceStatus_STARTED || leaseCtx.Err() != nil {
++				return false
++			}
++			send()
++			return true
++		}, result)
++	}, nil
++}
+diff --git a/daemon/ping_verified_unbraid_test.go b/daemon/ping_verified_unbraid_test.go
+new file mode 100644
+index 0000000..2aecc81
+--- /dev/null
++++ b/daemon/ping_verified_unbraid_test.go
+@@ -0,0 +1,14 @@
++package daemon
++
++import (
++	"context"
++	"testing"
++)
++
++func TestVerifiedPingRefusesStoppedService(t *testing.T) {
++	service := &StartedService{}
++	_, err := service.PrepareVerifiedTailscalePing(context.Background(), "ignored", "fake", "100.64.0.10", nil)
++	if err == nil {
++		t.Fatal("started ping with no running service")
++	}
++}
+diff --git a/experimental/libbox/command_server_ping_verified.go b/experimental/libbox/command_server_ping_verified.go
+new file mode 100644
+index 0000000..76baf66
+--- /dev/null
++++ b/experimental/libbox/command_server_ping_verified.go
+@@ -0,0 +1,36 @@
++package libbox
++
++import (
++	"context"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// StartVerifiedTailscalePing is a direct command-server binding. The extension selects and holds the running
++// server while making the call. Untrusted addresses are never retried through the address-only RPC.
++func (s *CommandServer) StartVerifiedTailscalePing(endpointTag, peerID, peerIP string, handler TailscalePingHandler) *TailscalePingSession {
++	if handler == nil {
++		return nil
++	}
++	ctx, cancel := context.WithCancel(s.ctx)
++	run, err := s.StartedService.PrepareVerifiedTailscalePing(ctx, endpointTag, peerID, peerIP, func(result *adapter.TailscalePingResult) {
++		handler.OnPingResult(&TailscalePingResult{
++			LatencyMs: result.LatencyMs, IsDirect: result.IsDirect, Endpoint: result.Endpoint,
++			PeerRelay: result.PeerRelay, DERPRegionID: result.DERPRegionID, DERPRegionCode: result.DERPRegionCode,
++			Error: result.Error,
++		})
++	})
++	if err != nil {
++		cancel()
++		return nil
++	}
++	session := &TailscalePingSession{streamSession{ctx: ctx, cancel: cancel, closeDone: make(chan struct{})}}
++	go func() {
++		defer close(session.closeDone)
++		defer cancel()
++		if err := run(); err != nil && ctx.Err() == nil {
++			handler.OnError("Tailscale ping ended")
++		}
++	}()
++	return session
++}
+diff --git a/protocol/tailscale/ping_verified.go b/protocol/tailscale/ping_verified.go
+new file mode 100644
+index 0000000..de56f15
+--- /dev/null
++++ b/protocol/tailscale/ping_verified.go
+@@ -0,0 +1,111 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/ipn/ipnstate"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/wgengine"
++)
++
++var errPingPeerChanged = errors.New("selected Tailscale peer unavailable")
++
++func (t *Endpoint) RunVerifiedTailscalePing(ctx context.Context, ip netip.Addr, id string, whileCurrent func(func()) bool, onResult func(*adapter.TailscalePingResult)) error {
++	backend := t.server.ExportLocalBackend()
++	conn, ok := t.server.Sys().MagicSock.GetOK()
++	if backend == nil || !ok {
++		return errPingPeerChanged
++	}
++	ticker := time.NewTicker(time.Second)
++	defer ticker.Stop()
++	return runVerifiedPings(ctx, ticker.C, func(ctx context.Context) (*ipnstate.PingResult, error) {
++		return sendVerifiedDisco(ctx, ip, id, backend.PeerForIP, func(peer tailcfg.NodeView, callback func(*ipnstate.PingResult)) {
++			sent := false
++			// The service cannot change between this check and dispatch. Ping itself chooses the node by key,
++			// so it cannot re-resolve the address to another peer after checking the selected node.
++			whileCurrent(func() {
++				if ctx.Err() == nil && backend.State() == ipn.Running {
++					sent = true
++					conn.Ping(peer, &ipnstate.PingResult{IP: ip.String()}, 0, callback)
++				}
++			})
++			if !sent {
++				callback(nil)
++			}
++		})
++	}, func(result *ipnstate.PingResult) {
++		onResult(convertPingResult(result))
++	})
++}
++
++func sendVerifiedDisco(ctx context.Context, ip netip.Addr, id string,
++	lookup func(netip.Addr) (wgengine.PeerForIP, bool),
++	send func(tailcfg.NodeView, func(*ipnstate.PingResult)),
++) (*ipnstate.PingResult, error) {
++	if err := ctx.Err(); err != nil {
++		return nil, err
++	}
++	match, ok := lookup(ip)
++	if !ok || match.IsSelf || !match.Node.Valid() || id == "" || string(match.Node.StableID()) != id {
++		return nil, errPingPeerChanged
++	}
++	ownsAddress := false
++	for _, address := range match.Node.Addresses().All() {
++		if address.IsSingleIP() && address.Addr() == ip {
++			ownsAddress = true
++			break
++		}
++	}
++	if !ownsAddress {
++		return nil, errPingPeerChanged
++	}
++	done := make(chan *ipnstate.PingResult, 1)
++	send(match.Node, func(result *ipnstate.PingResult) {
++		select {
++		case done <- result:
++		default:
++		}
++	})
++	select {
++	case <-ctx.Done():
++		return nil, ctx.Err()
++	case result := <-done:
++		if result == nil {
++			return nil, errPingPeerChanged
++		}
++		return result, nil
++	}
++}
++
++func runVerifiedPings(ctx context.Context, ticks <-chan time.Time,
++	ping func(context.Context) (*ipnstate.PingResult, error), onResult func(*ipnstate.PingResult),
++) error {
++	const maxReplies = 5
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	for reply := 1; ctx.Err() == nil; reply++ {
++		result, err := ping(ctx)
++		if ctx.Err() != nil {
++			break
++		}
++		if err != nil {
++			return err
++		}
++		onResult(result)
++		if result.Err != "" || reply == maxReplies {
++			return nil
++		}
++		select {
++		case <-ctx.Done():
++		case <-ticks:
++		}
++	}
++	return ctx.Err()
++}
+diff --git a/protocol/tailscale/ping_verified_test.go b/protocol/tailscale/ping_verified_test.go
+new file mode 100644
+index 0000000..398b3d8
+--- /dev/null
++++ b/protocol/tailscale/ping_verified_test.go
+@@ -0,0 +1,126 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"errors"
++	"net/netip"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/sagernet/tailscale/ipn/ipnstate"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/wgengine"
++)
++
++func TestVerifiedPingOnlySendsToSelectedPeer(t *testing.T) {
++	ip := netip.MustParseAddr("100.64.0.10")
++	peer := (&tailcfg.Node{StableID: "selected", Addresses: []netip.Prefix{netip.PrefixFrom(ip, 32)}}).View()
++	other := (&tailcfg.Node{StableID: "replacement", Addresses: []netip.Prefix{netip.PrefixFrom(ip, 32)}}).View()
++	for _, test := range []struct {
++		name     string
++		match    wgengine.PeerForIP
++		found    bool
++		wantSend bool
++	}{
++		{name: "match", match: wgengine.PeerForIP{Node: peer}, found: true, wantSend: true},
++		{name: "address reused", match: wgengine.PeerForIP{Node: other}, found: true},
++		{name: "self", match: wgengine.PeerForIP{Node: peer, IsSelf: true}, found: true},
++		{name: "missing", found: false},
++		{name: "route only", match: wgengine.PeerForIP{Node: (&tailcfg.Node{StableID: "selected"}).View()}, found: true},
++	} {
++		t.Run(test.name, func(t *testing.T) {
++			sent := false
++			_, err := sendVerifiedDisco(context.Background(), ip, "selected", func(got netip.Addr) (wgengine.PeerForIP, bool) {
++				if got != ip {
++					t.Fatalf("looked up %v", got)
++				}
++				return test.match, test.found
++			}, func(node tailcfg.NodeView, callback func(*ipnstate.PingResult)) {
++				sent = true
++				if node.AsStruct().StableID != "selected" {
++					t.Fatal("wrong node sent")
++				}
++				callback(&ipnstate.PingResult{})
++			})
++			if sent != test.wantSend || (err == nil) != test.wantSend {
++				t.Fatalf("sent = %v, error = %v, want send = %v", sent, err, test.wantSend)
++			}
++		})
++	}
++}
++
++func TestVerifiedPingRechecksPeerOnEverySend(t *testing.T) {
++	ip := netip.MustParseAddr("100.64.0.10")
++	ticks := make(chan time.Time, 2)
++	ticks <- time.Time{}
++	ticks <- time.Time{}
++	var lookups, sends, replies int
++	err := runVerifiedPings(context.Background(), ticks, func(ctx context.Context) (*ipnstate.PingResult, error) {
++		return sendVerifiedDisco(ctx, ip, "selected", func(netip.Addr) (wgengine.PeerForIP, bool) {
++			lookups++
++			id := tailcfg.StableNodeID("selected")
++			if lookups > 1 {
++				id = "replacement"
++			}
++			return wgengine.PeerForIP{Node: (&tailcfg.Node{StableID: id, Addresses: []netip.Prefix{netip.PrefixFrom(ip, 32)}}).View()}, true
++		}, func(_ tailcfg.NodeView, cb func(*ipnstate.PingResult)) {
++			sends++
++			cb(&ipnstate.PingResult{})
++		})
++	}, func(*ipnstate.PingResult) { replies++ })
++	if err == nil || lookups != 2 || sends != 1 || replies != 1 {
++		t.Fatalf("lookups %d, sends %d, replies %d, error %v", lookups, sends, replies, err)
++	}
++}
++
++func TestVerifiedPingStopSuppressesRepliesAndLaterSends(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	ticks := make(chan time.Time, 1)
++	ticks <- time.Time{}
++	sends := 0
++	err := runVerifiedPings(ctx, ticks, func(context.Context) (*ipnstate.PingResult, error) {
++		sends++
++		cancel()
++		return &ipnstate.PingResult{}, nil
++	}, func(*ipnstate.PingResult) { t.Error("reply after stop") })
++	if !errors.Is(err, context.Canceled) || sends != 1 {
++		t.Fatalf("sends %d, error %v", sends, err)
++	}
++}
++
++func TestVerifiedPingStopsAfterFiveReplies(t *testing.T) {
++	ticks := make(chan time.Time, 6)
++	for range cap(ticks) {
++		ticks <- time.Time{}
++	}
++	sends, replies := 0, 0
++	err := runVerifiedPings(context.Background(), ticks, func(context.Context) (*ipnstate.PingResult, error) {
++		sends++
++		if sends > 5 {
++			return nil, errors.New("unexpected sixth probe")
++		}
++		return &ipnstate.PingResult{}, nil
++	}, func(*ipnstate.PingResult) { replies++ })
++	if err != nil || sends != 5 || replies != 5 {
++		t.Fatalf("sends %d, replies %d, error %v", sends, replies, err)
++	}
++}
++
++func TestVerifiedPingTimesOutWhileWaitingForReply(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		start := time.Now()
++		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
++		defer cancel()
++		err := runVerifiedPings(ctx, nil, func(ctx context.Context) (*ipnstate.PingResult, error) {
++			<-ctx.Done()
++			return &ipnstate.PingResult{}, nil
++		}, func(*ipnstate.PingResult) { t.Error("reply after deadline") })
++		if !errors.Is(err, context.DeadlineExceeded) || time.Since(start) != 10*time.Second {
++			t.Fatalf("elapsed %v, error %v", time.Since(start), err)
++		}
++	})
++}

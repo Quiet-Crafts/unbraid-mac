@@ -34,7 +34,8 @@ import Observation
         let v = vpn.state
         let engine = v.phase == .on && vpn.probe != nil ? v.runState.engineStarts : nil
         let accounts = Running.fingerprints(Store.shared.accounts)
-        let routes: [String: ExitRoute] = engine == nil ? [:] : (vpn.running?.activeRoutes ?? []).reduce(into: [:]) { out, route in
+        // The accepted tags below include the engine's website domain and any proxy overrides.
+        let routes: [String: ExitRoute] = engine == nil ? [:] : (vpn.running?.routes ?? []).reduce(into: [:]) { out, route in
             guard route.id != DIRECT, route.id != BLOCK, v.blocked[route.id] == nil,
                   let tag = vpn.tags[route.id], tag != "direct", tag != "block" else { return }
             out[route.id] = ExitRoute(tag: tag, server: v.servers[route.id], route: route, owner: accounts[route.loc.provider] ?? "")

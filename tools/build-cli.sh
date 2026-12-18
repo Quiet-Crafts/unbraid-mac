@@ -2,13 +2,13 @@
 # The sing-box command-line tool from the same pinned source, unbraid patches, Go toolchain and build tags as
 # tools/build-libbox.sh, for the tests that check generated configs against the engine unbraid ships
 # (UNBRAID_SING_BOX, default $WORK/sing-box-cli-mac). Next to it, <cli>.patches records the patches it was built with
-# (sing-box's and its OpenVPN, sing-tun and gVisor modules') and the binary's hash: the tests refuse a CLI built from any other source commit or patch set. The source is v1.14.4 from the
+# (sing-box's and its OpenVPN, sing-tun and gVisor modules') and the binary's hash: the tests refuse a CLI built from any other source commit or patch set. The source is v1.14.7 from the
 # checkout's git objects with the patches applied in a temporary folder, so whatever state the checkout's working tree
 # is in (another build may be patching it) doesn't matter, and nothing in the checkout is written.
 set -euo pipefail
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${WORK:-$HOME/Development/unbraid-mac-deps}
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
 SRC=$(cd "$WORK/sing-box" && pwd -P)
 # The output's real place, decided before anything else: a plain file (or nothing yet), never inside the checkout.
 # Its folder must exist already: creating one first could create it inside the checkout before the check below.
@@ -45,9 +45,9 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
     GIT_ALTERNATE_OBJECT_DIRECTORIES="$OBJECTS"
   mkdir "$TMP/objects" "$TMP/src"
   g() { git -c core.splitIndex=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false "$@"; }
-  g cat-file -e "$PIN^{commit}" || { echo "the checkout in $SRC doesn't have sing-box v1.14.4: run tools/build-libbox.sh"; exit 1; }
+  g cat-file -e "$PIN^{commit}" || { echo "the checkout in $SRC doesn't have sing-box v1.14.7: run tools/build-libbox.sh"; exit 1; }
   g read-tree "$PIN" || exit 1
-  g apply --cached "${PATCHES[@]}" || { echo "the patches don't apply to v1.14.4"; exit 1; }
+  g apply --cached "${PATCHES[@]}" || { echo "the patches don't apply to v1.14.7"; exit 1; }
   g checkout-index -a -f || exit 1
 )
 
@@ -58,7 +58,7 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
 (
   cd "$TMP/src"
   SDK=$(xcrun --sdk macosx --show-sdk-path)
-  export GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=readonly GOWORK=off CGO_ENABLED=1 SDKROOT="$SDK" \
+  export GOTOOLCHAIN=go1.26.12 GOFLAGS=-mod=readonly GOWORK=off CGO_ENABLED=1 SDKROOT="$SDK" \
     GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org,direct GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY=
   go mod download github.com/sagernet/sing-openvpn
   go mod verify
@@ -82,7 +82,7 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
     go mod edit -replace github.com/sagernet/"$m"=../"$m"
   done
   go build -o "$TMP/sing-box" -trimpath -buildvcs=false \
-    -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.4 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
+    -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.7 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
     -tags with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,grpcnotrace,badlinkname,tfogo_checklinkname0 \
     ./cmd/sing-box
 )

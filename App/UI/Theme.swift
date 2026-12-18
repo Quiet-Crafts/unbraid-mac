@@ -3,6 +3,8 @@ import SwiftUI
 // The look shared by every window: page and sidebar backgrounds, button styles, sheet frames and consent sheets,
 // fonts, and the view that keeps sign-in and key windows out of screen captures.
 
+// The host-less view tests do not compile the app’s appearance settings or app catalogue.
+#if !UNBRAID_TESTS
 private struct WindowBlur: NSViewRepresentable {
     func makeNSView(context: Context) -> NSVisualEffectView {
         let view = NSVisualEffectView()
@@ -62,6 +64,8 @@ private struct SidebarGround: ViewModifier {
     }
 }
 
+#endif
+
 /// A small icon button that answers the pointer: a soft wash on hover, a little more and a slight give when pressed.
 /// Plain ink, never orange, and not for glass: it draws a fill.
 struct QuietButtonStyle: ButtonStyle {
@@ -104,8 +108,10 @@ private struct FadesIn: ViewModifier {
 
 extension View {
     func fadesIn() -> some View { modifier(FadesIn()) }
+    #if !UNBRAID_TESTS
     func pageGround() -> some View { modifier(PageGround()) }
     func sidebarGround() -> some View { modifier(SidebarGround()) }
+    #endif
 }
 
 /// Keep sensitive windows out of ordinary window capture while their contents are visible.
@@ -314,7 +320,9 @@ struct Wordmark: View {
 /// A route's mark in lists, menus and legends: the slash (see Slash), so every place draws routes the same way.
 struct RouteDot: View {
     let color: Color
-    var body: some View { Slash(color: color, height: 12) }
+    var via = false
+    var columnWidth: CGFloat? = nil
+    var body: some View { Slash(color: color, via: via, columnWidth: columnWidth) }
 }
 
 /// A status dot; its accompanying text provides the accessible state.
@@ -323,6 +331,7 @@ struct StatusDot: View {
     var body: some View { Circle().fill(color).frame(width: Measure.dot, height: Measure.dot).accessibilityHidden(true) }
 }
 
+#if !UNBRAID_TESTS
 /// An app's icon from its bundle, a globe for a website counted in an app's place, or a terminal glyph for a command-line
 /// tool.
 struct AppIconView: View {
@@ -337,6 +346,8 @@ struct AppIconView: View {
         }
     }
 }
+
+#endif
 
 /// Names for a route id in menus and labels (`label` is beside `Route.nameDetail`).
 extension Setup {
@@ -431,6 +442,7 @@ extension View {
 struct GlassMenu<Content: View, Label: View>: View {
     /// A route's slash before the label.
     var slash: Color?
+    var slashVia = false
     var glass = true
     var chevron = true
     /// A 32 pt circle for a lone symbol (the dock's options, "More routes"); else a 28 pt capsule.
@@ -445,7 +457,7 @@ struct GlassMenu<Content: View, Label: View>: View {
         let shape = circle ? AnyShape(Circle()) : AnyShape(Capsule())
         let menu = Menu { content } label: {
             HStack(spacing: 6) {
-                if let slash { RouteDot(color: slash) }
+                if let slash { RouteDot(color: slash, via: slashVia) }
                 label
                 if chevron { Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold)).foregroundStyle(Ink.dim) }
             }
@@ -500,6 +512,7 @@ struct PageHeader<Trailing: View>: View {
     let title: String
     var subtitle = ""
     var slash: Color?
+    var slashVia = false
     /// A problem after the facts, as a dot and red words (never colour alone): a route that isn't answering.
     var status: (text: String, color: Color)? = nil
     @ViewBuilder var trailing: Trailing
@@ -509,7 +522,13 @@ struct PageHeader<Trailing: View>: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).font(.system(size: 26, weight: .bold)).tracking(-0.3).lineLimit(1).accessibilityAddTraits(.isHeader)
                     // A route's slash hangs in the gutter, so every page's title starts at the same place.
-                    .overlay(alignment: .leading) { if let slash { Slash(color: slash, height: 24).offset(x: -16) } }
+                    .overlay(alignment: .leading) {
+                        if let slash {
+                            let markHeight: CGFloat = slashVia ? 17 : 24
+                            Slash(color: slash, height: markHeight, via: slashVia)
+                                .offset(x: -4 - Slash.width(height: markHeight, via: slashVia))
+                        }
+                    }
                 // The line is kept while a subtitle loads, so the page below doesn't move.
                 HStack(spacing: 8) {
                     Text(subtitle.isEmpty ? " " : subtitle).font(.system(size: 13)).foregroundStyle(Ink.dim).lineLimit(1).help(subtitle)
@@ -532,7 +551,8 @@ struct PageHeader<Trailing: View>: View {
 }
 
 extension PageHeader where Trailing == EmptyView {
-    init(title: String, subtitle: String = "", slash: Color? = nil, status: (text: String, color: Color)? = nil) {
-        self.init(title: title, subtitle: subtitle, slash: slash, status: status) { EmptyView() }
+    init(title: String, subtitle: String = "", slash: Color? = nil, slashVia: Bool = false,
+         status: (text: String, color: Color)? = nil) {
+        self.init(title: title, subtitle: subtitle, slash: slash, slashVia: slashVia, status: status) { EmptyView() }
     }
 }

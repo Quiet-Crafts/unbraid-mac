@@ -353,41 +353,105 @@ struct NoticeRow: View {
     }
 }
 
-/// The saved settings came from a newer unbraid: they are left as they are until unbraid is updated or the user starts
-/// fresh. Nothing dismisses it for good, since nothing can connect meanwhile.
+/// Saved settings that this build cannot use. The original is kept if the user chooses to start fresh.
 struct NewerSetupRow: View {
     private let model = AppModel.shared
     @State private var confirming = false
+    @State private var choice: Choice?
     @State private var failed = false
+    @State private var unsupportedCopy = false
+
+    private enum Choice {
+        case newer(format: Int)
+        case unsupported(Store.UnsupportedSetupReset)
+    }
 
     var body: some View {
+        let unsupported = model.store.setupReadBlock == .unsupportedDNSRules
+        let changed = model.store.unsupportedSetupChanged
+        let newerTitle = "These settings were saved by a newer unbraid"
+        let announcement = changed ? UnsupportedSetupTexts.changed
+            : unsupported ? UnsupportedSetupTexts.announcement : newerTitle
         HStack(alignment: .firstTextBaseline) {
             Label {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("These settings were saved by a newer unbraid").fontWeight(.semibold)
-                    Text("Update unbraid to use them, or start fresh. Starting fresh removes your routes, app choices and profiles on this Mac; your provider sign-ins stay.")
-                        .fixedSize(horizontal: false, vertical: true)
+                    if unsupported {
+                        Text(UnsupportedSetupTexts.title).fontWeight(.semibold)
+                        if changed {
+                            Text(UnsupportedSetupTexts.changed).fixedSize(horizontal: false, vertical: true)
+                        } else {
+                            Text(UnsupportedSetupTexts.explanation).fixedSize(horizontal: false, vertical: true)
+                            Text(UnsupportedSetupTexts.consequence).fixedSize(horizontal: false, vertical: true)
+                        }
+                    } else {
+                        Text("These settings were saved by a newer unbraid").fontWeight(.semibold)
+                        Text("Update unbraid to use them, or start fresh. Starting fresh removes your routes, app choices and profiles on this Mac; your provider sign-ins stay.")
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } icon: { Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText) }
             Spacer(minLength: 8)
             HStack {
-                Button("Download…") { if let url = URL(string: Site.download) { NSWorkspace.shared.open(url) } }
-                Button("Start Fresh…", role: .destructive) { confirming = true }
+                if !unsupported {
+                    Button("Download…") { if let url = URL(string: Site.download) { NSWorkspace.shared.open(url) } }
+                }
+                Button("Start Fresh…", role: .destructive) {
+                    if unsupported {
+                        guard let request = model.store.unsupportedSetupReset else { return }
+                        choice = .unsupported(request)
+                    } else {
+                        guard case .newer(let format)? = model.store.setupReadBlock else { return }
+                        choice = .newer(format: format)
+                    }
+                    confirming = true
+                }.disabled(unsupported && model.store.unsupportedSetupReset == nil)
             }.fixedSize()
         }
         .accessibilityElement(children: .contain)
-        .onAppear { AccessibilityNotification.Announcement("These settings were saved by a newer unbraid").post() }
-        .alert("Start fresh?", isPresented: $confirming) {
-            Button("Start Fresh", role: .destructive) { failed = !model.store.startFresh() }
-            Button("Cancel", role: .cancel) {}
-        } message: {
-            Text("Your routes, app choices and profiles on this Mac are replaced by a new setup. Your provider sign-ins stay. A copy of the newer settings is kept, but this unbraid can't read it.")
+        .onAppear { announce(announcement) }
+        .onChange(of: announcement) { _, value in announce(value) }
+        .alert("Start fresh?", isPresented: $confirming, presenting: choice) { choice in
+            switch choice {
+            case .newer(let format):
+                Button("Start Fresh", role: .destructive) {
+                    guard model.store.setupReadBlock == .newer(format: format) else { return }
+                    unsupportedCopy = false
+                    failed = !model.store.startFresh()
+                }
+                Button("Cancel", role: .cancel) {}
+            case .unsupported(let request):
+                Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+                Button("Start Fresh", role: .destructive) {
+                    switch model.store.startFresh(unsupported: request) {
+                    case .changed: break
+                    case .started: model.vpn.dismissUnsupportedSetupError()
+                    case .copyFailed:
+                        unsupportedCopy = true
+                        failed = true
+                    }
+                }
+            }
+        } message: { choice in
+            switch choice {
+            case .newer:
+                Text("Your routes, app choices and profiles on this Mac are replaced by a new setup. Your provider sign-ins stay. A copy of the newer settings is kept, but this unbraid can't read it.")
+            case .unsupported:
+                Text(UnsupportedSetupTexts.confirmation)
+            }
         }
         .alert("Nothing was changed", isPresented: $failed) {
             Button("OK", role: .cancel) {}
         } message: {
-            Text("unbraid couldn't keep a copy of the newer settings, so it left them as they are. Check that your disk has room, then try again.")
+            if unsupportedCopy {
+                Text(UnsupportedSetupTexts.copyFailed)
+            } else {
+                Text("unbraid couldn't keep a copy of the newer settings, so it left them as they are. Check that your disk has room, then try again.")
+            }
         }
+    }
+
+    private func announce(_ text: String) {
+        AccessibilityNotification.Announcement(text).post()
     }
 }
 

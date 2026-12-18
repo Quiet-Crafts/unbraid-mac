@@ -89,6 +89,123 @@ final class StatsSitesTests: XCTestCase {
         }
     }
 
+    // Android StatsTest.kt, v3.5.5.
+    private var localNamesSetup: Setup {
+        var setup = Setup(routes: [Route(id: "it"), Route(id: "ts", tsExit: "100.64.0.1")], defaultRoute: "it",
+                          home: Home(tailscale: true, subnets: ["192.168.1.0/24"]))
+        setup.apps = ["com.a": "it"]
+        setup.prefs.dnsRules = [DnsRule(names: "lan", server: "192.168.1.1", via: .tailscale)]
+        return setup
+    }
+
+    private let localTags = ["it": "r-it", "ts": Compiler.tsTag]
+
+    func testARulesNameCountsAsTheHomeTunnel() {
+        var setup = localNamesSetup
+        let rules = StatsMath.countedRules(setup)
+        let rule = rules.answer("printer.lan")
+        XCTAssertEqual(rule, .init(ending: "lan", kind: .manual))
+        XCTAssertEqual(rules.answer("Printer.LAN."), rule)
+        XCTAssertNil(rules.answer("example.com"))
+        XCTAssertNil(rules.answer(""))
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: localTags,
+                                       ruled: rule != nil), StatsMath.home)
+        XCTAssertEqual(StatsMath.exitOf(tag: "home-wg", app: "com.a", setup: setup, tags: localTags,
+                                       ruled: true), StatsMath.home)
+        setup.home.subnets = []
+        XCTAssertNil(StatsMath.countedRules(setup).answer("printer.lan"))
+        setup.prefs.dnsRules = []
+        XCTAssertNil(StatsMath.countedRules(setup).answer("printer.lan"))
+    }
+
+    func testTheTagDecidesARulesNameNever() {
+        var setup = localNamesSetup
+        XCTAssertEqual(StatsMath.exitOf(tag: "r-it", app: "com.a", setup: setup, tags: localTags, ruled: true), "it")
+        XCTAssertEqual(StatsMath.exitOf(tag: nil, app: "com.a", setup: setup, tags: localTags, ruled: true), DIRECT)
+        XCTAssertEqual(StatsMath.exitOf(tag: "direct", app: "com.a", setup: setup, tags: localTags, ruled: true), DIRECT)
+        setup.apps["com.a"] = "ts"
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: localTags), "ts")
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: localTags,
+                                       ruled: true), StatsMath.home)
+    }
+
+    func testARulesNameIsNoWebsitesInStats() {
+        var setup = localNamesSetup
+        setup.sites = ["example.com": "it"]
+        setup.prefs.dnsRules = [DnsRule(names: "office.example.com", server: "192.168.1.1", via: .tailscale)]
+        let rules = StatsMath.countedRules(setup)
+        let sites = ["example.com"]
+        let covered = rules.attribution(domain: "", destination: "pc.office.example.com:443", sites: sites)
+        XCTAssertNil(covered.site)
+        XCTAssertEqual(covered.rule?.ending, "office.example.com")
+        XCTAssertEqual(rules.attribution(domain: "www.example.com", destination: "", sites: sites).site, "example.com")
+        setup.prefs.dnsRules = []
+        XCTAssertEqual(StatsMath.countedRules(setup).attribution(domain: "pc.office.example.com", destination: "",
+                                                                 sites: sites).site, "example.com")
+        var event = ev("1", site: "example.com")
+        event.ruled = true
+        XCTAssertEqual(StatsMath.key(of: event, own: "app.unbraid") { _ in "com.a" }, "com.a")
+    }
+
+    func testARulesNameStaysHomeDuringANodeTest() {
+        var setup = localNamesSetup
+        setup.apps["com.a"] = "ts"
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: localTags,
+                                       ruled: true, tested: "node:x"), StatsMath.home)
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: localTags,
+                                       tested: "node:x"), "node:x")
+    }
+
+    func testTheTailnetsNamesAreNoRulesInStats() throws {
+        var setup = localNamesSetup
+        setup.home.tsControlUrl = "https://hs.example.org"
+        setup.home.tsSuffix = "corp.example"
+        setup.prefs.dnsRules = [DnsRule(names: "example", server: "192.168.1.1", via: .tailscale)]
+        XCTAssertNil(StatsMath.countedRules(setup).answer("api.corp.example"))
+        XCTAssertEqual(StatsMath.countedRules(setup).answer("api.other.example")?.kind, .manual)
+
+        let split = EngineWire.StatsRules(entries: [
+            .init(ending: "example", kind: .tailnet, excluding: "corp.example"),
+            .init(ending: "held.other.example", kind: nil)
+        ])
+        XCTAssertNil(split.answer("api.corp.example"))
+        XCTAssertNil(split.answer("api.held.other.example"))
+        XCTAssertEqual(split.answer("api.other.example")?.kind, .tailnet)
+        XCTAssertNil(split.attribution(domain: "", destination: "100.64.0.1:443", sites: []).rule)
+
+        setup.home.tsControlUrl = "https://control.example"
+        setup.home.tsSuffix = nil
+        setup.home.tsDns = try CompilerTests.previewTailnet()
+        setup.prefs.dnsRules = []
+        let effective = StatsMath.countedRules(setup)
+        XCTAssertEqual(effective.answer("api.corp.example"), .init(ending: "corp.example", kind: .tailnet))
+        XCTAssertNil(effective.answer("api.magic.corp.example"))
+        XCTAssertNil(effective.answer("outside.example"))
+        XCTAssertEqual(StatsMath.countedRules(setup, hasDefaultTunnel: true).answer("outside.example")?.kind, .tailnet)
+        setup.home.tsDns = try CompilerTests.previewTailnet(confirmed: false)
+        XCTAssertNil(StatsMath.countedRules(setup).answer("api.corp.example"))
+    }
+
+    func testTheRuleWireKeepsOnlyTheEndingAndKind() throws {
+        let rules = StatsMath.countedRules(localNamesSetup)
+        let name = "printer.lan"
+        XCTAssertEqual(EngineWire.StatsRules.accepted(try JSONEncoder().encode(rules)), rules)
+        let invalid = EngineWire.StatsRules(entries: [.init(ending: "printer.lan/path", kind: .manual)])
+        XCTAssertNil(EngineWire.StatsRules.accepted(try JSONEncoder().encode(invalid)))
+        XCTAssertNil(rules.attribution(domain: name, destination: "", sites: [], own: true).rule)
+        var connection = EngineWire.Connection(up: 1, down: 2, path: "", chain: [Compiler.tsTag],
+                                               inbound: "tun", createdAt: 3, closedAt: 0)
+        let old = try JSONEncoder().encode(connection)
+        XCTAssertNil(try JSONDecoder().decode(EngineWire.Connection.self, from: old).dnsRule)
+        connection.dnsRule = rules.attribution(domain: name, destination: "", sites: []).rule
+        let data = try JSONEncoder().encode(connection)
+        let decoded = try JSONDecoder().decode(EngineWire.Connection.self, from: data)
+        XCTAssertEqual(decoded.dnsRule, .init(ending: "lan", kind: .manual))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains(name))
+        let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        XCTAssertEqual(object["dnsRule"] as? [String: String], ["ending": "lan", "kind": "manual"])
+    }
+
     func testKeysAndAddressesRoundTrip() {
         XCTAssertEqual(StatsMath.siteKey("example.com"), "site:example.com")
         XCTAssertNil(StatsMath.siteKey(nil))

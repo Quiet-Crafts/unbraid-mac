@@ -244,6 +244,440 @@ final class BackupWeakensTests: XCTestCase {
 
     // MARK: The evaluator against the compiler
 
+    func testRestoreWalkDoesNotInventManualDNSAnswers() {
+        let home: [String: Any] = ["type": "udp", "tag": "dns-rule-0", "server": "192.0.2.53", "detour": "home-wg"]
+        let scope = ["lab.example"]
+        let terminal = RestoreTraffic.Config(rules: [], final: "direct", servers: ["dns-rule-0": home],
+                                             defaultResolver: "local", blocking: [])
+        // No cache flag: the old walker must reach the evaluate action rather than fail on an unknown field.
+        terminal.dns = [["domain_suffix": scope, "query_type": ["A", "AAAA"], "action": "evaluate", "server": "dns-rule-0"]]
+        XCTAssertNil(RestoreTraffic.connect(terminal, process: "/fixture", name: "host.lab.example"))
+
+        let fakeFirst = RestoreTraffic.Config(rules: [
+            ["domain_suffix": scope, "inbound": "tun", "action": "resolve", "server": "dns-rule-0", "strategy": "ipv4_only"],
+            ["type": "logical", "mode": "and", "rules": [
+                ["domain_suffix": scope, "inbound": "tun"], ["ip_cidr": ["0.0.0.0/0"]],
+            ], "outbound": "home-wg"],
+            ["domain_suffix": scope, "inbound": "tun", "action": "reject", "no_drop": true],
+        ], final: "direct", servers: ["dns-rule-0": home], defaultResolver: "local", blocking: [])
+        // This stand-in isolates connect-time resolution from DNS evaluation. No answer is available at this step either.
+        fakeFirst.dns = [["domain_suffix": scope, "query_type": ["A", "AAAA"], "server": "fake"]]
+        XCTAssertNil(RestoreTraffic.connect(fakeFirst, process: "/fixture", name: "host.lab.example"))
+        XCTAssertEqual(RestoreTraffic.connect(fakeFirst, process: "/fixture", name: "outside.example"),
+                       .init(exit: .direct, resolver: .local))
+    }
+
+    func testRestoreWalkPreservesUnaffectedNamesBesideManualRules() {
+        let home: [String: Any] = ["type": "udp", "tag": "dns-rule-0", "server": "192.0.2.53", "detour": "home-wg"]
+        let c = RestoreTraffic.Config(rules: [], final: "direct", servers: ["dns-rule-0": home], defaultResolver: "local", blocking: [])
+        let scope: [String: Any] = ["domain_suffix": ["lab.example"], "query_type": ["A", "AAAA"]]
+        let reply: [String: Any] = [
+            "type": "logical", "mode": "and", "rules": [scope, ["match_response": true, "ip_accept_any": true]],
+            "server": "fake", "rewrite_ttl": 1,
+        ]
+        let respond = scope.merging(["match_response": true, "action": "respond"]) { $1 }
+        c.dns = [
+            ["domain_suffix": ["closed.lab.example"], "action": "predefined", "rcode": "REFUSED"],
+            scope.merging(["action": "evaluate", "server": "dns-rule-0", "disable_optimistic_cache": true]) { $1 },
+            reply,
+            respond,
+            scope.merging(["action": "reject"]) { $1 },
+            ["domain_suffix": ["lab.example"], "server": "dns-rule-0", "disable_cache": true],
+        ]
+        func walk(_ name: String?) -> RestoreTraffic.Outcome? {
+            RestoreTraffic.connect(c, process: "/fixture", name: name, address: "192.0.2.55")
+        }
+        let ordinary = RestoreTraffic.Outcome(exit: .direct, resolver: .local)
+        XCTAssertEqual(walk("outside.example"), ordinary)
+        XCTAssertEqual(walk("closed.lab.example")?.exit, .rejected)
+        XCTAssertEqual(walk(nil), .init(exit: .direct, resolver: nil))
+
+        // Neither the earlier evaluator nor a later terminal reject can mask the response guard checks.
+        for rule in [reply, respond] {
+            c.dns = [rule]
+            XCTAssertEqual(walk("outside.example"), ordinary)
+            XCTAssertNil(walk("host.lab.example"))
+        }
+        c.dns = [["domain_suffix": ["unplaced.example"], "action": "reject"]]
+        XCTAssertEqual(walk("host.unplaced.example")?.exit, .rejected)
+
+        var malformed = reply
+        malformed["mode"] = "or"
+        c.dns = [malformed]
+        XCTAssertNil(walk("outside.example"))
+        malformed = reply
+        malformed["rules"] = [scope, ["match_response": 1, "ip_accept_any": true]]
+        c.dns = [malformed]
+        XCTAssertNil(walk("outside.example"))
+        malformed = reply
+        malformed["rules"] = [scope, ["match_response": true, "ip_accept_any": true, "unsupported": true]]
+        c.dns = [malformed]
+        XCTAssertNil(walk("outside.example"))
+    }
+
+    func testRestoreWalkReadsGeneratedManualPreviewsConservatively() throws {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, home: Home(wg: wg()))
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "^/owner$")
+        let placed = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        let unplaced = DnsRule(names: "unplaced.example", server: "192.0.2.53", via: .tailscale)
+        let active = try Compiler.manualConnectPreview(input, rules: [unplaced, placed])
+        let paused = try Compiler.manualProtectionPreview(input, rules: [unplaced, placed], mode: .paused)
+        let activeConfig = try restorePreviewConfig(active), heldConfig = try restorePreviewConfig(paused)
+        XCTAssertNil(RestoreTraffic.connect(activeConfig, process: "/fixture", name: "host.lab.example"))
+        XCTAssertEqual(RestoreTraffic.connect(heldConfig, process: "/fixture", name: "host.lab.example")?.exit, .rejected)
+        for config in [activeConfig, heldConfig] {
+            XCTAssertEqual(RestoreTraffic.connect(config, process: "/fixture", name: "host.unplaced.example")?.exit, .rejected)
+            XCTAssertEqual(RestoreTraffic.connect(config, process: "/fixture", name: "outside.example"),
+                           .init(exit: .direct, resolver: .local))
+            XCTAssertEqual(RestoreTraffic.connect(config, process: "/fixture", name: nil, address: "192.0.2.55"),
+                           .init(exit: .direct, resolver: nil))
+        }
+    }
+
+    private func restorePreviewConfig(_ preview: Compiler.ManualConnectPreview) throws -> RestoreTraffic.Config {
+        let dns = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(preview.dnsSection.string.utf8)) as? [String: Any])
+        let route = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(preview.routeSection.string.utf8)) as? [String: Any])
+        var servers: [String: [String: Any]] = [:]
+        for server in try XCTUnwrap(dns["servers"] as? [[String: Any]]) {
+            servers[try XCTUnwrap(server["tag"] as? String)] = server
+        }
+        let config = try RestoreTraffic.Config(rules: XCTUnwrap(route["rules"] as? [[String: Any]]),
+                                                final: XCTUnwrap(route["final"] as? String), servers: servers,
+                                                defaultResolver: XCTUnwrap(route["default_domain_resolver"] as? String), blocking: [])
+        config.dns = try XCTUnwrap(dns["rules"] as? [[String: Any]])
+        config.dnsFinal = try XCTUnwrap(dns["final"] as? String)
+        return config
+    }
+
+    func testRestoreComparisonKeepsConfirmedLossesWhenIncomplete() {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: ["/closed": BLOCK, "/stable": DIRECT, "/unreadable": DIRECT],
+                          sites: ["opened.example": BLOCK, "default-site.example": BLOCK, "unknown.example": DIRECT],
+                          home: Home(tailscale: true, subnets: ["192.168.90.4/31"]))
+        let apps = RestoreTraffic.patterns(setup.apps.keys)
+        let ordinary = RestoreTraffic.outsideName([setup])
+        let before = RestoreTraffic.Config(rules: [
+            ["domain_suffix": ["opened.example"], "process_path_regex": ["^/unreadable$"], "action": "reject"],
+            ["domain_suffix": ["default-site.example"], "process_path_regex": [
+                Compiler.pattern(forPath: RestoreTraffic.otherProgram)
+            ], "action": "reject"],
+            ["domain": ["opened.example"], "process_path_regex": ["^/stable$"], "action": "unmodelled"],
+            ["domain_suffix": ["unknown.example"], "action": "unmodelled"],
+            ["domain": [ordinary], "process_path_regex": ["^/closed$"], "action": "reject"],
+            ["domain": [ordinary], "process_path_regex": ["^/stable$"], "outbound": "direct"],
+            ["domain": [ordinary], "action": "unmodelled"],
+            ["ip_cidr": ["192.168.90.4/32"], "outbound": "home-wg"],
+            ["ip_cidr": ["192.168.90.5/32"], "action": "unmodelled"],
+        ], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let after = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        before.dnsFinal = "fake"
+        after.dnsFinal = "fake"
+
+        let report = RestoreTraffic.comparison(setup, setup, before: before, after: after, apps: apps)
+        XCTAssertFalse(report.coverage.isComplete)
+        XCTAssertTrue(report.coverage.unknownDefault)
+        XCTAssertEqual(report.coverage.unknownApps, ["/unreadable"])
+        XCTAssertEqual(report.coverage.unknownSites, ["opened.example", "unknown.example"])
+        XCTAssertEqual(report.coverage.uncertainSiteAttribution, ["opened.example", "default-site.example"])
+        XCTAssertEqual(report.coverage.unknownHome, ["192.168.90.5"])
+        XCTAssertFalse(report.coverage.limitedSiteSampling)
+        XCTAssertNil(report.losses.defaultRoute)
+        XCTAssertEqual(report.losses.apps, ["/closed": .unblocked])
+        XCTAssertEqual(report.losses.sites, ["opened.example": .unblocked, "default-site.example": .unblocked],
+                       "The default program and an app with unknown ordinary traffic still have definite website results")
+        XCTAssertEqual(report.losses.home, ["192.168.90.4": .homeDirect])
+
+        let reverse = RestoreTraffic.comparison(setup, setup, before: after, after: before, apps: apps)
+        var reverseCoverage = report.coverage
+        reverseCoverage.uncertainSiteAttribution = []
+        XCTAssertEqual(reverse.coverage, reverseCoverage)
+        XCTAssertFalse(reverse.coverage.isComplete)
+        XCTAssertEqual(reverse.losses, RestoreTraffic.Losses(), "No confirmed loss does not imply a complete comparison")
+    }
+
+    func testRestoreComparisonLeavesGeneratedManualPreviewUnknownWithoutInventingLoss() throws {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, sites: ["lab.example": DIRECT], home: Home(wg: wg()))
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: RestoreTraffic.selfPattern)
+        let rule = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        let active = try Compiler.manualConnectPreview(input, rules: [rule])
+        let config = try restorePreviewConfig(active)
+        let report = RestoreTraffic.comparison(setup, setup, before: config, after: config, apps: [:])
+        XCTAssertEqual(report.losses, RestoreTraffic.Losses())
+        XCTAssertEqual(report.coverage.unknownSites, ["lab.example"])
+        XCTAssertFalse(report.coverage.isComplete)
+        XCTAssertFalse(report.coverage.unknownDefault)
+        XCTAssertTrue(report.coverage.unknownApps.isEmpty)
+        XCTAssertTrue(report.coverage.unknownHome.isEmpty)
+    }
+
+    func testManualDNSPreviewKeepsAnExplicitChildAsAnExceptionToABlockedParent() throws {
+        let rule = DnsRule(names: "corp.lan", server: "192.0.2.53", via: .wireGuard)
+        let setup = Setup(routes: [], defaultRoute: DIRECT,
+                          sites: ["corp.lan": BLOCK, "nas.corp.lan": DIRECT, "closed.nas.corp.lan": BLOCK],
+                          home: Home(wg: wg()))
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: RestoreTraffic.selfPattern)
+        let preview = try Compiler.manualConnectPreview(input, rules: [rule])
+        let walk = try EngineWalk("""
+        {"dns":\(preview.dnsSection.string),"route":\(preview.routeSection.string)}
+        """)
+        XCTAssertEqual(walk.lookup("nas.corp.lan", "TXT"), "server:dns-rule-0")
+        for name in ["corp.lan", "other.corp.lan", "closed.nas.corp.lan"] {
+            XCTAssertEqual(walk.lookup(name, "A"), "rcode:REFUSED", name)
+        }
+    }
+
+    func testCombinedRestoreComparisonGroupsSavedDNSRuleChangesBesideCoverage() {
+        let removed = DnsRule(names: "old.example", server: "192.0.2.53", via: .wireGuard)
+        let added = DnsRule(names: "new.example", server: "192.0.2.53", via: .wireGuard)
+        let server = DnsRule(names: "server.example", server: "192.0.2.53", via: .wireGuard)
+        let tunnel = DnsRule(names: "tunnel.example", server: "192.0.2.53", via: .wireGuard)
+        let same = DnsRule(names: "same.example", server: "192.0.2.53", via: .wireGuard)
+        var before = Setup(routes: [], defaultRoute: DIRECT)
+        before.prefs.dnsRules = [removed, same, server, tunnel]
+        var after = before
+        after.prefs.dnsRules = [added, same,
+                               DnsRule(names: server.names, server: "192.0.2.54", via: server.via),
+                               DnsRule(names: tunnel.names, server: tunnel.server, via: .tailscale)]
+        let config = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let forward = RestoreTraffic.comparison(before, after, before: config, after: config, apps: [:])
+        XCTAssertEqual(forward.ruleChanges, [.added([added.names]), .removed([removed.names]), .changed([server.names, tunnel.names])])
+        XCTAssertTrue(forward.incomplete.contains(.manualSuffix(added.names)))
+        XCTAssertEqual(forward.losses, RestoreTraffic.Losses())
+
+        let reverse = RestoreTraffic.comparison(after, before, before: config, after: config, apps: [:])
+        XCTAssertEqual(reverse.ruleChanges, [.added([removed.names]), .removed([added.names]), .changed([server.names, tunnel.names])])
+
+        var reordered = before
+        reordered.prefs.dnsRules.reverse()
+        XCTAssertTrue(RestoreTraffic.comparison(before, reordered, before: config, after: config, apps: [:]).ruleChanges.isEmpty)
+    }
+
+    func testCombinedRestoreComparisonReportsOmittedManualSuffixes() throws {
+        var saved = Setup(routes: [], defaultRoute: DIRECT, sites: ["example.org": DIRECT, "unused.example.org": DIRECT],
+                          home: Home(wg: wg()))
+        let nested = DnsRule(names: "lab.example.org", server: "192.0.2.53", via: .wireGuard)
+        let omitted = DnsRule(names: "unused.example.org", server: "192.0.2.53", via: .wireGuard)
+        let otherSide = DnsRule(names: "other.example.org", server: "192.0.2.53", via: .wireGuard)
+        let refused = DnsRule(names: "refused.example.org", server: "192.0.2.53", via: .tailscale)
+        saved.prefs.dnsRules = [omitted, nested]
+        let previewSetup = Setup(routes: [], defaultRoute: DIRECT, sites: saved.sites, home: saved.home)
+        let input = Compiler.Input(setup: previewSetup, links: [:], apps: [:], selfPattern: RestoreTraffic.selfPattern)
+        let before = try restorePreviewConfig(Compiler.manualConnectPreview(input, rules: [nested]))
+        let after = try restorePreviewConfig(Compiler.manualConnectPreview(input, rules: [otherSide, refused]))
+
+        for (current, next, was, now) in [(saved, previewSetup, before, after), (previewSetup, saved, after, before)] {
+            let report: RestoreComparison = RestoreTraffic.comparison(current, next, before: was, after: now, apps: [:])
+            XCTAssertEqual(report.incomplete.compactMap { reason in
+                if case .manualSuffix(let suffix) = reason { return suffix }
+                return nil
+            }, [nested.names, otherSide.names, refused.names, omitted.names])
+            XCTAssertEqual(report.losses, RestoreTraffic.Losses())
+            XCTAssertFalse(report.isUnchanged)
+        }
+    }
+
+    func testCombinedRestoreComparisonReportsUnsampledHomeAddressesBesideALoss() {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, home: Home(tailscale: true, subnets: [
+            "192.0.2.6/29", "192.0.2.0/29", "192.0.2.8/31", "192.0.2.10/32", "fd00::/64",
+            "192.0.2.16/30", "192.0.2.16/31", "192.0.2.18/31",
+        ]))
+        let before = RestoreTraffic.Config(rules: [["ip_cidr": ["192.0.2.1/32"], "outbound": "home-wg"]],
+                                           final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let after = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let report = RestoreTraffic.comparison(setup, setup, before: before, after: after, apps: [:])
+        XCTAssertEqual(report.incomplete, [.unsampledHomeRange("192.0.2.0/29"), .unsampledHomeRange("fd00::/64")])
+        XCTAssertEqual(report.losses.home, ["192.0.2.1": .homeDirect])
+        XCTAssertFalse(report.isUnchanged)
+    }
+
+    func testCombinedRestoreComparisonReportsAnOmittedCompiledAppCopy() throws {
+        let key = "org.example.two-copies"
+        let sampled = "/Applications/First.app"
+        let omitted = "/Applications/Second.app"
+        let first = Compiler.pattern(forPath: sampled, ignoringCase: false)
+        let second = Compiler.pattern(forPath: omitted, ignoringCase: false)
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: [key: BLOCK])
+        let was = try XCTUnwrap(RestoreTraffic.compile(setup, apps: [key: [first, second]]))
+        let now = try XCTUnwrap(RestoreTraffic.compile(setup, apps: [key: [first]]))
+        let report = RestoreTraffic.comparison(setup, setup, before: was, after: now, apps: [key: [first]])
+        let complete = RestoreTraffic.comparison(setup, setup, before: was, after: now, apps: [key: [first, second]])
+
+        XCTAssertEqual(complete.losses.apps, [key: .unblocked])
+        XCTAssertTrue(complete.coverage.isComplete)
+        XCTAssertEqual(report.losses, RestoreTraffic.Losses())
+        XCTAssertFalse(report.coverage.isComplete)
+        XCTAssertFalse(report.isUnchanged)
+    }
+
+    func testCombinedRestoreComparisonReportsCompiledOnlyHomeRangesInBothForms() {
+        let setup = Setup(routes: [], defaultRoute: DIRECT)
+        let rules: [[String: Any]] = [
+            ["ip_cidr": "192.0.2.21/32", "outbound": "home-wg"],
+            ["ip_cidr": ["192.0.2.22/32"], "outbound": Compiler.tsTag],
+        ]
+        let routed = RestoreTraffic.Config(rules: rules, final: "direct", servers: [:],
+                                           defaultResolver: "local", blocking: [])
+        let direct = RestoreTraffic.Config(rules: [], final: "direct", servers: [:],
+                                           defaultResolver: "local", blocking: [])
+        let scalarOnly = RestoreTraffic.Config(rules: [rules[0]], final: "direct", servers: [:],
+                                               defaultResolver: "local", blocking: [])
+        XCTAssertEqual(RestoreTraffic.connect(routed, process: RestoreTraffic.otherProgram, name: nil,
+                                              address: "192.0.2.21")?.exit, .home)
+        let scalarReport = RestoreTraffic.comparison(setup, setup, before: scalarOnly, after: direct, apps: [:])
+        XCTAssertFalse(scalarReport.isUnchanged)
+        for (before, after) in [(routed, direct), (direct, routed)] {
+            let report = RestoreTraffic.comparison(setup, setup, before: before, after: after, apps: [:])
+            XCTAssertEqual(report.incomplete, [.unsampledHomeRange("192.0.2.21/32"), .unsampledHomeRange("192.0.2.22/32")])
+            XCTAssertEqual(report.losses, RestoreTraffic.Losses())
+            XCTAssertFalse(report.isUnchanged)
+        }
+    }
+
+    func testCombinedRestoreComparisonDistinguishesCompleteFromIncompleteNoLoss() {
+        let empty = RestoreTraffic.Losses()
+        let complete = RestoreComparison(losses: empty, coverage: .init())
+        XCTAssertTrue(complete.isUnchanged)
+        XCTAssertTrue(complete.incomplete.isEmpty)
+        let coverage: [(RestoreTraffic.Coverage, RestoreComparison.Reason)] = [
+            (.init(unknownDefault: true), .defaultRoute),
+            (.init(unknownApps: ["/fixture"]), .app("/fixture")),
+            (.init(unknownSites: ["site.example"]), .site("site.example")),
+            (.init(uncertainSiteAttribution: ["site.example"]), .siteAttribution("site.example")),
+            (.init(unknownHome: ["192.0.2.1"]), .homeAddress("192.0.2.1")),
+            (.init(limitedSiteSampling: true), .limitedSiteSampling),
+            (.init(omittedManualSuffixes: ["lab.example"]), .manualSuffix("lab.example")),
+            (.init(unsampledHomeRanges: ["192.0.2.0/29"]), .unsampledHomeRange("192.0.2.0/29")),
+        ]
+        for (gap, reason) in coverage {
+            let report = RestoreComparison(losses: empty, coverage: gap)
+            XCTAssertEqual(report.incomplete, [reason])
+            XCTAssertFalse(report.coverage.isComplete)
+            XCTAssertFalse(report.isUnchanged)
+        }
+        let loss = RestoreComparison(losses: .init(defaultRoute: .toDirect), coverage: .init())
+        XCTAssertFalse(loss.isUnchanged)
+
+        let setup = Setup(routes: [], defaultRoute: DIRECT)
+        let config = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let missingSamples = RestoreTraffic.comparison(setup, setup, before: config, after: config,
+                                                       apps: ["catch-all": ["."], "other-copies": ["^/process[0-9]$"]])
+        XCTAssertEqual(missingSamples.incomplete, [.defaultRoute, .app("catch-all"), .app("other-copies")])
+        XCTAssertFalse(missingSamples.isUnchanged)
+    }
+
+    func testRestoreComparisonWithOrdinaryConfigsPreservesLegacyLosses() throws {
+        let empty = Setup(routes: [], defaultRoute: DIRECT)
+        let emptyConfig = try XCTUnwrap(RestoreTraffic.compile(empty, apps: [:]))
+        let unchanged = RestoreTraffic.comparison(empty, empty, before: emptyConfig, after: emptyConfig, apps: [:])
+        XCTAssertEqual(unchanged.losses, RestoreTraffic.Losses())
+        XCTAssertTrue(unchanged.coverage.isComplete)
+        XCTAssertEqual(RestoreTraffic.losses(empty, empty), unchanged.losses)
+
+        let blocked = Setup(routes: [], defaultRoute: DIRECT, apps: ["/restricted": BLOCK], sites: ["closed.example": BLOCK])
+        let apps = RestoreTraffic.patterns(blocked.apps.keys)
+        let was = try XCTUnwrap(RestoreTraffic.compile(blocked, apps: apps))
+        let now = try XCTUnwrap(RestoreTraffic.compile(empty, apps: apps))
+        let report = RestoreTraffic.comparison(blocked, empty, before: was, after: now, apps: apps)
+        XCTAssertTrue(report.coverage.isComplete)
+        XCTAssertEqual(report.losses.apps, ["/restricted": .unblocked])
+        XCTAssertEqual(report.losses.sites, ["closed.example": .unblocked])
+        XCTAssertEqual(RestoreTraffic.losses(blocked, empty, apps: apps), report.losses)
+    }
+
+    func testRestoreComparisonReportsLimitedWebsiteSampling() {
+        let sites = Dictionary(uniqueKeysWithValues: (0..<50).map { ("site\($0).example", DIRECT) })
+        let setup = Setup(routes: [], defaultRoute: DIRECT, sites: sites)
+        let programs = (0..<(RestoreTraffic.maxWalks / (sites.count * 2))).map { "/fixture-\($0)" }
+        let apps = RestoreTraffic.patterns(programs)
+        let config = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        let report = RestoreTraffic.comparison(setup, setup, before: config, after: config, apps: apps)
+        XCTAssertEqual(report.losses, RestoreTraffic.Losses())
+        XCTAssertTrue(report.coverage.limitedSiteSampling)
+        XCTAssertTrue(report.coverage.unknownSites.isEmpty, "The default program's sampled sites are known")
+        XCTAssertFalse(report.coverage.isComplete, "The other site and app combinations could not be walked")
+    }
+
+    func testRestoreComparisonKeepsDistinctWebsiteLossWhenDetailedSamplingIsLimited() {
+        let sites = Dictionary(uniqueKeysWithValues: (0..<50).map { ("site\($0).example", DIRECT) })
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: ["copies": DIRECT, "different": DIRECT], sites: sites)
+        let distinct = "/fixture-distinct"
+        let distinctPattern = Compiler.pattern(forPath: distinct)
+        let capacity = RestoreTraffic.maxWalks / (sites.count * 2)
+        let copies = (0..<(capacity - 1)).map { Compiler.pattern(forPath: "/fixture-copy-\($0)") }
+        let apps = ["copies": copies, "different": [distinctPattern]]
+        let ordinaryRoute: [String: Any] = ["process_path_regex": [distinctPattern], "outbound": "r-fixture"]
+        let site = "site0.example"
+        let refuseSite: [String: Any] = ["domain_suffix": [site], "process_path_regex": [distinctPattern], "action": "reject"]
+        let before = RestoreTraffic.Config(rules: [refuseSite, ordinaryRoute], final: "direct", servers: [:],
+                                           defaultResolver: "local", blocking: [])
+        let after = RestoreTraffic.Config(rules: [ordinaryRoute], final: "direct", servers: [:],
+                                          defaultResolver: "local", blocking: [])
+        before.dnsFinal = "fake"
+        after.dnsFinal = "fake"
+        let ordinary = RestoreTraffic.outsideName([setup])
+        XCTAssertEqual(RestoreTraffic.connect(before, process: distinct, name: ordinary)?.exit, .tunnel("r-fixture"))
+        XCTAssertEqual(RestoreTraffic.connect(after, process: distinct, name: ordinary)?.exit, .tunnel("r-fixture"))
+        XCTAssertEqual(RestoreTraffic.connect(before, process: RestoreTraffic.otherProgram, name: site)?.exit, .direct)
+        XCTAssertEqual(RestoreTraffic.connect(before, process: distinct, name: site)?.exit, .rejected)
+        XCTAssertEqual(RestoreTraffic.connect(after, process: distinct, name: site)?.exit, .tunnel("r-fixture"))
+
+        let report = RestoreTraffic.comparison(setup, setup, before: before, after: after, apps: apps)
+        XCTAssertEqual(report.losses.sites, [site: .unblocked], "Two ordinary outcome groups still fit the budget")
+        XCTAssertTrue(report.losses.apps.isEmpty)
+        XCTAssertNil(report.losses.defaultRoute)
+        XCTAssertTrue(report.coverage.limitedSiteSampling)
+        XCTAssertFalse(report.coverage.isComplete)
+    }
+
+    func testRestoreComparisonWalksOrdinaryEqualAppsSeparatelyWhenTheyFit() {
+        let site = "site.example"
+        let first = "/first"
+        let second = "/second"
+        let apps = RestoreTraffic.patterns([first, second])
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: [first: DIRECT, second: DIRECT], sites: [site: DIRECT])
+        let ordinaryRoute: [String: Any] = ["process_path_regex": apps.values.flatMap { $0 }, "outbound": "r-fixture"]
+        let refuseSite: [String: Any] = ["domain_suffix": [site], "process_path_regex": apps[second]!, "action": "reject"]
+        let before = RestoreTraffic.Config(rules: [refuseSite, ordinaryRoute], final: "direct", servers: [:],
+                                           defaultResolver: "local", blocking: [])
+        let after = RestoreTraffic.Config(rules: [ordinaryRoute], final: "direct", servers: [:],
+                                          defaultResolver: "local", blocking: [])
+        before.dnsFinal = "fake"
+        after.dnsFinal = "fake"
+        let ordinary = RestoreTraffic.outsideName([setup])
+        XCTAssertEqual(RestoreTraffic.connect(before, process: first, name: ordinary),
+                       RestoreTraffic.connect(before, process: second, name: ordinary))
+        XCTAssertEqual(RestoreTraffic.connect(after, process: first, name: ordinary),
+                       RestoreTraffic.connect(after, process: second, name: ordinary))
+        XCTAssertEqual(RestoreTraffic.connect(before, process: first, name: site),
+                       RestoreTraffic.connect(after, process: first, name: site))
+        XCTAssertEqual(RestoreTraffic.connect(before, process: second, name: site)?.exit, .rejected)
+        XCTAssertEqual(RestoreTraffic.connect(after, process: second, name: site)?.exit, .tunnel("r-fixture"))
+
+        let report = RestoreTraffic.comparison(setup, setup, before: before, after: after, apps: apps)
+        XCTAssertEqual(report.losses.sites, [site: .unblocked])
+        XCTAssertTrue(report.losses.apps.isEmpty)
+        XCTAssertTrue(report.coverage.isComplete)
+        XCTAssertFalse(report.coverage.limitedSiteSampling)
+    }
+
+    func testRestoreComparisonMarksUnobservedProxyCompanionIncomplete() {
+        let helper = "/fixture-helper"
+        let proxy = Socks5Profile(name: "Fixture", host: "127.0.0.1", port: 1080, username: nil,
+                                  item: "00000000-0000-4000-8000-000000000001", proxyApp: helper)
+        let setup = Setup(routes: [Route(id: "proxy", socks5: proxy)], defaultRoute: "proxy")
+        let empty = Setup(routes: [], defaultRoute: DIRECT)
+        let config = RestoreTraffic.Config(rules: [], final: "direct", servers: [:], defaultResolver: "local", blocking: [])
+        for (current, next) in [(setup, empty), (empty, setup)] {
+            let missing = RestoreTraffic.comparison(current, next, before: config, after: config, apps: [:])
+            XCTAssertEqual(missing.coverage.unknownApps, [helper])
+            XCTAssertFalse(missing.coverage.isComplete)
+            XCTAssertEqual(missing.losses, RestoreTraffic.Losses())
+            let observed = RestoreTraffic.comparison(current, next, before: config, after: config,
+                                                       apps: RestoreTraffic.patterns([helper]))
+            XCTAssertTrue(observed.coverage.isComplete)
+            XCTAssertEqual(observed.losses, missing.losses)
+        }
+    }
+
     /// What the walk of a compiled config says, for cases whose outcome the compiler's own tests check by hand.
     func testTheWalkAgreesWithTheCompilersOwnRules() throws {
         var s = base()

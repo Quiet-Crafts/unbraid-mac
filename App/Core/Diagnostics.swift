@@ -29,6 +29,8 @@ nonisolated struct DiagnosticsReport: Equatable, Sendable {
     var rejection: Diagnostics.Rejection?
     /// How many websites have a route of their own, never which.
     var sites = Diagnostics.Sites()
+    /// How many local DNS rules the setup holds, never their names or servers. No line while there are none.
+    var localRules = 0
 
     func text(now: Date, names: (String) -> String?) -> String {
         func flag(_ requested: Bool, _ applied: Bool?) -> String {
@@ -52,6 +54,7 @@ nonisolated struct DiagnosticsReport: Equatable, Sendable {
             "Providers in the setup: \(listed.isEmpty ? "none" : listed.joined(separator: ", "))",
             "Websites: \(sites.text)",
         ]
+        if localRules > 0 { lines.append("Local DNS rules: \(localRules)") }
         if let home { lines.append("Home network: \(home)") }
         if let f = failure { lines.append("Last failure (\(ago(f.at))): \(f.kind), \(f.facts)") }
         if let s = stop { lines.append("Tunnel last stopped on its own (\(ago(s.at))): \(s.facts)") }
@@ -80,6 +83,9 @@ nonisolated enum Diagnostics {
         }
     }
 
+    /// The local DNS rules in use, counted: their endings and servers stay out of a report.
+    static func localRules(_ setup: Setup) -> Int { setup.prefs.dnsRules.count }
+
     struct Rejection: Equatable, Sendable {
         var at: Date
         /// Already cleaned.
@@ -100,7 +106,10 @@ nonisolated enum Diagnostics {
 
     /// The engine's reason for refusing `config`, kept (cleaned) for a diagnostics report; the log keeps it private.
     static func noteRejection(_ reason: String?, config: String? = nil, at: Date = .now) {
-        let r = Rejection(at: at, text: clean(reason, values: values(of: config) + localNames()))
+        let text = config.map(EngineOutput.protects) == true
+            ? EngineOutput.Failure.configuration.rawValue
+            : clean(reason, values: values(of: config) + localNames())
+        let r = Rejection(at: at, text: text)
         lock.withLock { rejection = r }
     }
 

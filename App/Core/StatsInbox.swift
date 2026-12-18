@@ -25,12 +25,22 @@ nonisolated final class StatsInbox: @unchecked Sendable {
     private let wake: AsyncStream<Void>.Continuation
     private let lock = NSCondition()
     private let capacity: Int
-    private var queue: [StatsMessage] = []
+    struct Entry: Sendable {
+        let message: StatsMessage
+        let received: ContinuousClock.Instant
+    }
+    private var queue: [Entry] = []
     private var generation = 0
 
     init(capacity: Int = 64) {
         self.capacity = max(1, capacity)
         (wakeups, wake) = AsyncStream.makeStream(bufferingPolicy: .bufferingNewest(1))
+    }
+
+    var currentGeneration: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return generation
     }
 
     func advance(to generation: Int) {
@@ -42,17 +52,20 @@ nonisolated final class StatsInbox: @unchecked Sendable {
     }
 
     func send(_ message: StatsMessage) {
+        let entry = Entry(message: message, received: .now)
         lock.lock()
         defer { lock.unlock() }
         // At most three control messages may sit beside the bounded traffic batches. Controls never block the writer.
         while message.control == nil, queue.count >= capacity, message.generation == generation { lock.wait() }
         guard message.generation == generation else { return }
-        if let kind = message.control, queue.contains(where: { $0.control == kind }) { return }
-        queue.append(message)
+        if let kind = message.control, queue.contains(where: { $0.message.control == kind }) { return }
+        queue.append(entry)
         wake.yield(())
     }
 
-    func next() -> StatsMessage? {
+    func next() -> StatsMessage? { take()?.message }
+
+    func take() -> Entry? {
         lock.lock()
         defer { lock.unlock() }
         guard !queue.isEmpty else { return nil }

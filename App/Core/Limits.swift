@@ -263,7 +263,21 @@ nonisolated enum Limits {
         Set(setup.activeRoutes.filter { !$0.imported && $0.loc.provider == provider }.compactMap { r in links[r.id].map { Compiler.linkKey(r, $0) } }).count
     }
 
-    static func shareAnchor(_ setup: Setup, running: Setup?, servers: [String: Server], provider: String) -> (Route, Server)? {
+    /// Whether `provider` is on either side of an active Via in `setup`: a route and the route it goes through can't share
+    /// one server (there they're refused as on the same server), so the offer must not try. A one-tunnel Via counts: its
+    /// entry needs a server of its own even though it runs no tunnel (`Route.viaNative`). Android's `Ui.guarded`.
+    static func paired(_ setup: Setup, _ provider: String) -> Bool {
+        setup.activeRoutes.contains { r in
+            r.via != nil && (r.loc.provider == provider || setup.route(r.via)?.loc.provider == provider)
+        }
+    }
+
+    /// The one route of `provider` that runs as saved, with its server, when putting the provider's routes on that server
+    /// is safe: never while the provider is paired with a Via in `proposed` (the setup the change would make, `setup` when
+    /// nil), since that would pin a route and its entry to one server.
+    static func shareAnchor(_ setup: Setup, running: Setup?, servers: [String: Server], provider: String,
+                            proposed: Setup? = nil) -> (Route, Server)? {
+        guard !paired(proposed ?? setup, provider) else { return nil }
         let running = running?.activeRoutes ?? []
         let routes = setup.activeRoutes.filter { r in
             !r.imported && r.loc.provider == provider &&
@@ -271,6 +285,16 @@ nonisolated enum Limits {
         }
         guard routes.count == 1, let route = routes.first, let server = servers[route.id] else { return nil }
         return (route, server)
+    }
+
+    /// Whether an offer to use `server` for `provider`'s routes may still apply, judged as the offer was: the anchor still
+    /// runs as saved there, and `proposed` (the pending change on today's setup, `setup` when nil) has the provider on
+    /// neither side of a Via, so an offer from before a Via was set can't pin a route and its entry to one server, and one
+    /// the pending change is about to pair can't either. Saving or removing the Via leaves the answer as the offer's.
+    static func stillShareable(_ setup: Setup, running: Setup?, servers: [String: Server], provider: String,
+                               anchor: Route, server: Server, proposed: Setup? = nil) -> Bool {
+        guard let (now, sv) = shareAnchor(setup, running: running, servers: servers, provider: provider, proposed: proposed) else { return false }
+        return now.id == anchor.id && now.loc == anchor.loc && sv == server
     }
 
     /// The first provider counted per tunnel that `new` takes over its known limit with more tunnels than `old` had, counting

@@ -224,7 +224,7 @@ struct UsageCard: View {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 16) {
                     ForEach(legend, id: \.self) { e in
-                        HStack(spacing: 8) { RouteDot(color: v.exits[e]?.color ?? Ink.dim); Text(v.exits[e]?.name ?? "Removed route") }
+                        HStack(spacing: 8) { RouteDot(color: v.exits[e]?.color ?? Ink.dim, via: v.exits[e]?.viaMark == true); Text(v.exits[e]?.name ?? "Removed route") }
                     }
                 }.font(.system(size: 12)).foregroundStyle(Ink.dim)
             }
@@ -308,12 +308,13 @@ private struct Tooltip: View {
     let title: String
     var body: some View {
         let col = v.columns[column]
+        let markWidth = Slash.columnWidth(for: col.keys) { v.exits[$0]?.viaMark == true }
         VStack(alignment: .leading, spacing: 8) {
             Text(title).font(.system(size: 12, weight: .semibold))
             Text(Units.bytes(usageTotal(col))).monospaced()
             ForEach(col.keys.sorted(), id: \.self) { e in
                 HStack(spacing: 8) {
-                    RouteDot(color: v.exits[e]?.color ?? Ink.dim)
+                    RouteDot(color: v.exits[e]?.color ?? Ink.dim, via: v.exits[e]?.viaMark == true, columnWidth: markWidth)
                     Text(v.exits[e]?.name ?? "Removed route")
                     Spacer()
                     Text(Units.bytes(col[e]?.total ?? 0)).monospaced()
@@ -378,7 +379,7 @@ struct LiveCard: View {
                     if phase == .connecting {
                         ProgressView().controlSize(.small).frame(height: 30)
                     } else if phase != .on {
-                        Button { model.connect() } label: { Text(phase == .paused ? "Resume" : "Connect") }
+                        Button { model.connect(observeKey: true) } label: { Text(phase == .paused ? "Resume" : "Connect") }
                             .contentButton(prominent: true)
                             .frame(height: 30)
                     }
@@ -387,7 +388,8 @@ struct LiveCard: View {
             } else {
                 Figure(value: down.0, unit: down.1).frame(maxWidth: .infinity, alignment: .leading)
                 Text("↑ \(Units.rate(Double(live.upNow)))").font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
-                let setup = model.vpn.running ?? model.setup
+                let running = model.vpn.running
+                let setup = running ?? model.setup
                 let peak = Double(exits.compactMap { live.down[$0]?.max() }.max() ?? 0) / 1e6
                 ZStack {
                     LiveAxes(top: speedCeiling(peak))
@@ -399,13 +401,14 @@ struct LiveCard: View {
                 .font(.system(size: 12, design: .monospaced)).frame(height: 200).padding(.vertical, 8)
                 .accessibilityLabel("Download over the last minute: \(Units.rate(Double(live.downNow))) now")
                 Text("Per route · now").overline()
+                let markWidth = Slash.columnWidth(for: exits) { running?.route($0)?.viaMark == true }
                 ForEach(exits, id: \.self) { exit in
                     let route = setup.route(exit)
                     let historyID = StatsMath.idOf(exit, setup: setup)
                     let saved = v.exits[historyID]
                     let name = saved?.name ?? route?.name ?? exit
                     HStack(spacing: 12) {
-                        RouteDot(color: saved?.color ?? Ink.dim)
+                        RouteDot(color: saved?.color ?? Ink.dim, via: running?.route(exit)?.viaMark == true, columnWidth: markWidth)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(RouteText.line(name, route: route, routes: setup.routes, compact: true)).lineLimit(1)
                                 .truncationMode(.middle)

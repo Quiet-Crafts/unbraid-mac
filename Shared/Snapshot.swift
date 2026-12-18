@@ -24,6 +24,67 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
         /// Whether its tunnel works, only while connected: true once a check was answered, false when blocked or not
         /// answering; nil when not known (not connected, not checked or not yet, or an older snapshot).
         var ok: Bool? = nil
+        /// An explicit Via route. Older snapshots have no mark information.
+        var via: Bool? = nil
+
+        /// Legacy snapshots can still hold an imported server or tailnet node's private name.
+        var widgetName: String {
+            if let name = Snapshot.publicCountry(country) { return name }
+            switch code {
+            case "WG": return RouteSource.wireGuard.rawValue
+            case "OV", "OVPN": return RouteSource.openVPN.rawValue
+            case "SS": return RouteSource.shadowsocks.rawValue
+            case "S5": return RouteSource.socks5.rawValue
+            case "TS": return RouteSource.tailscale.rawValue
+            default: return RouteSource(rawValue: name)?.rawValue ?? RouteSource.vpn.rawValue
+            }
+        }
+    }
+
+    /// Only known public route labels can appear in the shared snapshot.
+    enum RouteSource: String, Codable, Equatable, Sendable {
+        case vpn = "VPN route", wireGuard = "WireGuard", openVPN = "OpenVPN", shadowsocks = "Shadowsocks", socks5 = "SOCKS5", tailscale = "Tailscale"
+        case nord = "Nord", mullvad = "Mullvad", pia = "PIA", ivpn = "IVPN", proton = "Proton", protonFree = "Proton Free"
+        case surfshark = "Surfshark", expressVPN = "ExpressVPN", windscribe = "Windscribe", airVPN = "AirVPN"
+    }
+
+    struct SavedRoute: Codable, Equatable, Sendable {
+        var source: RouteSource
+        var hue: Int
+        var country: String? = nil
+        var via: Bool? = nil
+
+        var widgetName: String {
+            switch source {
+            case .wireGuard, .openVPN, .shadowsocks, .socks5, .tailscale: source.rawValue
+            default: Snapshot.publicCountry(country) ?? source.rawValue
+            }
+        }
+    }
+
+    /// A damaged optional list must not discard the active widget state.
+    struct SavedRoutes: Codable, Equatable, Sendable {
+        var rows: [SavedRoute]
+        init(rows: [SavedRoute]) { self.rows = rows }
+
+        init(from decoder: Decoder) throws {
+            let value = try decoder.singleValueContainer()
+            rows = (try? value.decode([SavedRoute].self)) ?? []
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var value = encoder.singleValueContainer()
+            try value.encode(rows)
+        }
+    }
+
+    static func publicCountryCode(_ code: String?) -> String? {
+        guard let code, countryFlag(code) != nil else { return nil }
+        return code.uppercased()
+    }
+
+    static func publicCountry(_ code: String?) -> String? {
+        publicCountryCode(code).flatMap { Locale(identifier: "en").localizedString(forRegionCode: $0) }
     }
 
     /// One day of this week: bytes per route id.
@@ -37,6 +98,8 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
     var pausedUntil: Date?
     var exits = 0
     var routes: [Route] = []
+    /// Idle routes for display only. They never enter health, traffic or connection decisions.
+    var savedRoutes: SavedRoutes? = nil
     var direct = 0
     var blocked = 0
     /// Websites on Direct and Blocked; absent in older snapshots.
@@ -111,6 +174,19 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
         return Array((routes.filter(\.isDefault) + others).prefix(cap))
     }
 
+    var widgetRouteSlots: Int {
+        let directRow = defaultRoute == "direct" || direct > 0 || (directSites ?? 0) > 0
+        let blockedRow = blocked > 0 || (blockedSites ?? 0) > 0
+        return 5 - (directRow ? 1 : 0) - (blockedRow ? 1 : 0)
+    }
+
+    var savedRouteSlots: Int { max(0, widgetRouteSlots - routes.count) }
+
+    func visibleSavedRoutes(live: Bool) -> [SavedRoute] {
+        guard live, held != true, phase != .connecting else { return [] }
+        return Array((savedRoutes?.rows ?? []).prefix(savedRouteSlots))
+    }
+
     /// The profile in use and Tailscale, under the status: "Home · Tailscale on". Nil when there is neither.
     var statusLine: String? {
         let line = [profile, tailscale].compactMap { $0 }.joined(separator: " · ")
@@ -118,6 +194,25 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
     }
     /// The status line where all of it doesn't fit: the profile alone, else Tailscale.
     var statusShort: String? { profile ?? tailscale }
+
+    enum WidgetDestination: Equatable, Sendable {
+        case allApps
+        case route(String)
+    }
+
+    /// The route list opens All Apps; there is no route or profile identity in its link.
+    static let routesLink = URL(string: "unbraid://routes")!
+
+    static func widgetDestination(_ urls: [URL], routes: [String]) -> WidgetDestination? {
+        let links = urls.filter { $0.scheme?.lowercased() == "unbraid" }
+        func destination(_ link: URL) -> WidgetDestination? {
+            if link == routesLink { return .allApps }
+            return linkedRoute(link, routes: routes).map(WidgetDestination.route)
+        }
+        guard let first = links.first.flatMap(destination),
+              links.dropFirst().allSatisfy({ destination($0) == first }) else { return nil }
+        return first
+    }
 
     /// The link View Route opens: the app's window on that route's page, nothing else.
     static func routeLink(_ id: String) -> URL {
@@ -129,7 +224,8 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
     /// page that exists, and never changes the protection.
     static func linkedRoute(_ url: URL, routes: [String]) -> String? {
         guard url.scheme?.lowercased() == "unbraid", url.host?.lowercased() == "route",
-              let c = URLComponents(url: url, resolvingAgainstBaseURL: false), c.query == nil, c.fragment == nil else { return nil }
+              let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              c.user == nil, c.password == nil, c.port == nil, c.query == nil, c.fragment == nil else { return nil }
         let id = String(c.path.dropFirst())
         return c.path.hasPrefix("/") && !id.isEmpty && routes.contains(id) ? id : nil
     }
@@ -221,11 +317,32 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
         var s = read()
         guard let url, s.updated != .distantPast else { return }
         s.updated = .distantPast
+        s.savedRoutes = nil
         _ = save(s, to: url)
     }
 
+    /// Retiring a legacy snapshot can write it again without going through the current setup projection.
+    func withPublicRouteLabels() -> Snapshot {
+        var safe = self
+        for i in safe.routes.indices {
+            safe.routes[i].name = safe.routes[i].widgetName
+            safe.routes[i].country = Self.publicCountryCode(safe.routes[i].country)
+            let code = safe.routes[i].code
+            if !["WG", "OV", "OVPN", "SS", "S5", "TS"].contains(code) {
+                safe.routes[i].code = Self.publicCountryCode(code) ?? "··"
+            }
+        }
+        let saved = visibleSavedRoutes(live: true).map { route in
+            var publicRoute = route
+            publicRoute.country = Self.publicCountryCode(route.country)
+            return publicRoute
+        }
+        safe.savedRoutes = saved.isEmpty ? nil : SavedRoutes(rows: saved)
+        return safe
+    }
+
     private static func save(_ s: Snapshot, to url: URL) -> Bool {
-        guard let data = try? JSONEncoder().encode(s) else { return false }
+        guard let data = try? JSONEncoder().encode(s.withPublicRouteLabels()) else { return false }
         try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         return (try? data.write(to: url, options: .atomic)) != nil
     }

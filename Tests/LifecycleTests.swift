@@ -1,4 +1,66 @@
+import Foundation
 import XCTest
+
+final class LifecycleTests: XCTestCase {
+    func testSeparateSafeSealCannotBootstrapPublication() throws {
+        let installed = try install()
+        let seal = try XCTUnwrap(SealedPolicy.encode("{\"safe\":true}", owner: 501))
+        XCTAssertFalse(Lifecycle.ordinaryPublicationMatches(installed, durableSeal: seal, currentOwner: 501))
+        let exact = try XCTUnwrap(SealedPolicy.encode("{}", owner: 501))
+        XCTAssertTrue(Lifecycle.ordinaryPublicationMatches(installed, durableSeal: exact, currentOwner: 501))
+    }
+
+    func testFailedPersistenceCannotBootstrapPublication() throws {
+        XCTAssertFalse(Lifecycle.ordinaryPublicationMatches(try install(), durableSeal: nil, currentOwner: 501))
+    }
+
+    func testForgottenOwnerCannotBootstrapPublication() throws {
+        let seal = try XCTUnwrap(SealedPolicy.encode("{}", owner: 501))
+        let installed = try install()
+        XCTAssertFalse(Lifecycle.ordinaryPublicationMatches(installed, durableSeal: seal, currentOwner: nil))
+        XCTAssertFalse(Lifecycle.ordinaryPublicationMatches(installed, durableSeal: seal, currentOwner: 502))
+    }
+
+    func testOrdinaryCommitWithoutLockRunsOnce() {
+        var commits = 0
+        XCTAssertEqual(Lifecycle.ordinaryCommit(using: nil) { commits += 1 }, .entered(nil))
+        XCTAssertEqual(commits, 1)
+    }
+
+    private func install() throws -> InstalledSetup {
+        try XCTUnwrap(InstalledSetup(reply: InstalledSetupWire.reply(
+            stamp: .init(processSession: UUID(), starts: 1), revision: Staging.revision("{}"))))
+    }
+}
+
+final class Loop2Tests: XCTestCase {
+    func testQueuedGiveUpRechecksAtDisconnectAdmission() throws {
+        let task = try connectionCode(after: "private func giveUpBlocking(", before: "static let gaveUp")
+        XCTAssertTrue(task.contains("g == self.generation, self.givesUpBlocking"),
+                      "The queued task must check both its generation and current protection")
+        XCTAssertTrue(task.contains("await self.disconnect(while: { self.givesUpBlocking })"),
+                      "Protection could change again while Disconnect waits for the queue")
+    }
+
+    func testCurrentDenyAllUsesBlockingTakeoverBudget() throws {
+        let retry = try connectionCode(after: "let first = adoptRetry.key == nil", before: "private static let probe")
+        XCTAssertTrue(retry.contains("blocking: removalStillRunning || denyAllRuns"),
+                      "A current deny-all still holds traffic even when takeover had no recovery to install")
+        XCTAssertTrue(retry.contains("let givesUp = denyAllRuns && givesUpBlocking"),
+                      "Only an actual deny-all may stop at the retry limit")
+        XCTAssertTrue(retry.contains("if givesUp { stopAdopting(); return giveUpBlocking(failure) }"))
+    }
+
+    // The test bundle has no Connection or Network Extension controller. Check that the real callers use the policy.
+    private func connectionCode(after start: String, before end: String) throws -> Substring {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/Engine/Connection.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: start)?.upperBound)
+        let end = try XCTUnwrap(source[start...].range(of: end)?.lowerBound)
+        return source[start..<end]
+    }
+}
 
 final class RetryTests: XCTestCase {
     private let t0 = ContinuousClock.now
@@ -30,6 +92,42 @@ final class RetryTests: XCTestCase {
         XCTAssertEqual(waits.first, .seconds(10))
         XCTAssertEqual(waits.last, .seconds(600))
         XCTAssertEqual(waits, waits.sorted())
+    }
+
+    /// a deny-all standing in is kept retrying only with the kill switch on. With it off, the third
+    /// disrupted failure gives up (the caller stops the VPN: the Mac was Connected but offline for minutes on 16 Dec).
+    func testBlockingGivesUpOnlyWithTheKillSwitchOff() {
+        var setup = Setup()
+        for level in [KillLevel.internet, .home] {
+            var kept = Retry<Int>()
+            setup.prefs.killLevel = level
+            for attempt in 0..<10 {
+                XCTAssertNotNil(kept.failed(1, disrupted: true, blocking: true,
+                                            givesUp: Lifecycle.givesUpBlocking(blocking: true, setup: setup), now: t0 + .seconds(attempt)))
+            }
+        }
+        setup.prefs.killLevel = .off
+        let givesUp = Lifecycle.givesUpBlocking(blocking: true, setup: setup)
+        var given = Retry<Int>()
+        for _ in 1..<Retry<Int>.limit {
+            XCTAssertNotNil(given.failed(1, disrupted: true, blocking: true, givesUp: givesUp, now: t0))
+        }
+        XCTAssertNil(given.failed(1, disrupted: true, blocking: true, givesUp: givesUp, now: t0), "third disrupted failure")
+        var passing = Retry<Int>()
+        for _ in 0..<10 { XCTAssertNotNil(passing.failed(1, disrupted: false, blocking: true, givesUp: givesUp, now: t0), "only disrupted ones count") }
+        XCTAssertTrue(givesUp)
+        XCTAssertFalse(Lifecycle.givesUpBlocking(blocking: false, setup: setup))
+    }
+
+    func testGiveUpUsesNewAppAndWebsiteBlocks() {
+        var setup = Setup()
+        setup.prefs.killLevel = .off
+        XCTAssertTrue(Lifecycle.givesUpBlocking(blocking: true, setup: setup))
+        setup.apps["example.app"] = BLOCK
+        XCTAssertFalse(Lifecycle.givesUpBlocking(blocking: true, setup: setup))
+        setup.apps.removeAll()
+        setup.sites["example.com"] = BLOCK
+        XCTAssertFalse(Lifecycle.givesUpBlocking(blocking: true, setup: setup))
     }
 
     func testNewInputsStartOver() {
@@ -348,6 +446,13 @@ final class RevokeTests: XCTestCase {
         XCTAssertFalse(Lifecycle.acceptsTakeover(["n": .signedOut("Nord")], activeRoutes: 1))
         XCTAssertFalse(Lifecycle.acceptsTakeover(["n": .unreachable("offline")], activeRoutes: 2))
         XCTAssertTrue(Lifecycle.acceptsTakeover([:], activeRoutes: 0))
+        // What runs holds a server its provider no longer vouches for (a Proton server gone from the list, a key the
+        // snapshot dropped): the alternative is ending the whole VPN, so a pick that holds only what it can't reach is
+        // taken over, the other routes kept. Nothing at all to run still isn't.
+        XCTAssertTrue(Lifecycle.acceptsTakeover(["p": .unreachable("gone")], activeRoutes: 2, unvouched: true))
+        XCTAssertTrue(Lifecycle.acceptsTakeover(["p": .noLongerOffered("DE#2"), "n": .signedOut("Nord")], activeRoutes: 3, unvouched: true))
+        XCTAssertFalse(Lifecycle.acceptsTakeover(["p": .unreachable("gone")], activeRoutes: 1, unvouched: true))
+        XCTAssertFalse(Lifecycle.acceptsTakeover(["p": .unreachable("gone")], activeRoutes: 2, unvouched: false))
         let protected = Lifecycle.protected(record: s, linked: ["m"], store: s, blockedRoutes: ["n"])
         XCTAssertNotNil(protected)
         XCTAssertEqual(Lifecycle.sealAdmission(locked: false, record: true, tainted: false, baseline: "d", digest: "d", built: protected != nil, sealed: false, due: true, provenance: .same), .seal)
@@ -726,6 +831,27 @@ final class ProtectedTests: XCTestCase {
         XCTAssertTrue(back.activeRoutes.contains { $0.id == "us" })
     }
 
+    func testPauseBaselineDigestWithoutDNSRulesMatchesBeforeProtectedScope() {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: ["test.app": BLOCK], sites: ["tracker.example": BLOCK])
+        let paused = Compiler.pausedSetup(setup)
+        let apps = ["test.app": ["/Applications/Test.app/"]]
+        let remembered: Set<String> = ["test.app"]
+        let input = Compiler.Input(setup: paused, links: [:], apps: apps, remembered: remembered, selfPattern: "",
+                                   tsSuffix: "tail1.ts.net")
+        let key = PauseKey(input, search: "tail1.ts.net")
+        XCTAssertEqual(Running.digest(key.setup),
+                       "a5ca59edfc05bc1f17c8f5b81b1d7c17d85050d35a85b0b7a13db205341114d1")
+        XCTAssertEqual(key.apps, apps)
+        XCTAssertEqual(key.suffix, "tail1.ts.net")
+        XCTAssertEqual(key.search, "tail1.ts.net")
+        XCTAssertEqual(key.remembered, remembered)
+        XCTAssertEqual(key.protectedScope, [])
+
+        var explicit = input
+        explicit.protectedDNSRules = []
+        XCTAssertEqual(key, PauseKey(explicit, search: "tail1.ts.net"))
+    }
+
     /// The pause's baseline is compared with the record read back: the same setup gives the same digest after a round trip.
     func testTheBaselineDigestSurvivesTheRecord() throws {
         var s = record
@@ -1098,6 +1224,46 @@ final class TsEnrolmentTests: XCTestCase {
         XCTAssertEqual(none.update(state: "Running", sealed: sealed("a", restored: true), enrolled: "a", hasKey: false, control: nil, now: t0), [])
     }
 
+    func testAnEnrollmentReplacementStartsAFullLoginWindow() {
+        var e = TsEnrolment()
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: nil, now: t0), [.checkLogin])
+        let replacement = t0 + .seconds(45)
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: "b", hasKey: true, control: nil, now: replacement), [.checkLogin])
+        XCTAssertFalse(e.isLost(now: t0 + .seconds(60)).lost)
+        XCTAssertTrue(e.isLost(now: replacement + .seconds(60)) == (true, true))
+        XCTAssertTrue(e.isLost(now: replacement + .seconds(61)) == (true, false))
+    }
+
+    func testAControllerReplacementStartsANewLoginWindowForTheSameEnrollment() {
+        var e = TsEnrolment()
+        let server = "https://control.example"
+        _ = e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: nil, now: t0)
+        let replacement = t0 + .seconds(60)
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: server, now: replacement), [.checkLogin])
+        XCTAssertFalse(e.isLost(now: replacement).tell)
+        XCTAssertTrue(e.isLost(now: replacement + .seconds(60)) == (true, true))
+        let returned = replacement + .seconds(61)
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: nil, now: returned), [.checkLogin])
+        XCTAssertFalse(e.isLost(now: returned).lost)
+    }
+
+    func testRetryNoticeSurvivesOnlyTheSameContinuousUnenrolledEpisode() {
+        var e = TsEnrolment()
+        _ = e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: nil, now: t0)
+        let retry = t0 + .seconds(60)
+        XCTAssertTrue(e.isLost(now: retry) == (true, true))
+        e.retry(now: retry)
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: nil, hasKey: true, control: nil, now: retry + .seconds(5)), [])
+        XCTAssertTrue(e.isLost(now: retry + .seconds(60)) == (true, true))
+        var f = e
+        _ = f.update(state: "NeedsMachineAuth", sealed: nil, enrolled: nil, hasKey: true, control: nil, now: retry + .seconds(61))
+        XCTAssertEqual(f.update(state: "NeedsLogin", sealed: nil, enrolled: nil, hasKey: true, control: nil, now: retry + .seconds(62)), [])
+        XCTAssertFalse(f.isLost(now: retry + .seconds(180)).lost)
+        let replacement = retry + .seconds(70)
+        XCTAssertEqual(e.update(state: "NeedsLogin", sealed: nil, enrolled: "a", hasKey: true, control: nil, now: replacement), [.checkLogin])
+        XCTAssertTrue(e.isLost(now: replacement + .seconds(60)) == (true, true))
+    }
+
     /// A login wanted for a minute while enrolled: enrolment is forgotten, told once; a transient one isn't.
     func testAPersistentLoginForgetsEnrolment() {
         var e = TsEnrolment()
@@ -1125,6 +1291,27 @@ final class TsEnrolmentTests: XCTestCase {
 }
 
 final class PauseStepTests: XCTestCase {
+    func testPauseKeyChangesWhenProtectedScopeChanges() {
+        let setup = Setup(routes: [], defaultRoute: DIRECT, apps: [:])
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "")
+        func key(_ rules: [DnsRule]) -> PauseKey {
+            var input = input
+            input.protectedDNSRules = rules
+            return PauseKey(input)
+        }
+
+        let rule = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        let original = key([rule])
+        XCTAssertEqual(PauseKey(input), key([]))
+        XCTAssertNotEqual(original, key([]))
+        XCTAssertEqual(original, key([rule]))
+        for changed in [DnsRule(names: "other.example", server: rule.server, via: rule.via),
+                        DnsRule(names: rule.names, server: "192.0.2.54", via: rule.via),
+                        DnsRule(names: rule.names, server: rule.server, via: .tailscale)] {
+            XCTAssertNotEqual(original, key([changed]))
+        }
+    }
+
     private let t0 = ContinuousClock.now
     private func key(_ apps: [String: String]) -> PauseKey {
         let s = Setup(routes: [], defaultRoute: DIRECT, apps: apps)
@@ -1276,6 +1463,136 @@ final class PauseStepTests: XCTestCase {
 
 final class TsRestoreTests: XCTestCase {
     private let t0 = ContinuousClock.now
+
+    func testUnreadableRecoveryNoteClearsAnUnlistedExit() {
+        let note = Store.NodeTestNote.unreadable
+        let target = TsTestRecovery.target("configured", [("temporary", "100.64.0.3", "test")])
+        XCTAssertNil(target)
+        let key = TsTestRecovery.Key(engine: [1, 2, 3], commit: 2, routed: "configured", target: target, note: note)
+        XCTAssertEqual(TsRestore().next(want: key.want, shows: false, now: t0), .send(""))
+        var restore = TsRestore()
+        restore.answered(true, key.want, switching: false, now: t0)
+        XCTAssertFalse(restore.final(ok: true, routed: true, listed: false, now: t0).done,
+                       "Keep trying to return to the configured exit when it becomes available")
+    }
+
+    func testRefusedRestoreOfUnreadableNoteUsesThePendingRecoveryBudget() {
+        var recovery = TsTestRecovery()
+        var key = TsTestRecovery.Key(engine: [1, 2, 3], commit: 2, routed: "configured", target: "configured", note: .unreadable)
+        XCTAssertTrue(recovery.deferRetry(key, now: t0), "A refusal must enter the clear and recovery path")
+        XCTAssertFalse(recovery.exhausted(key))
+        var refusedClear = recovery
+        XCTAssertEqual(refusedClear.request(key), .restart)
+        var restarted = key
+        restarted.engine = [1, 3, 4]
+        restarted.commit = 3
+        XCTAssertEqual(refusedClear.request(restarted), .hold)
+        XCTAssertTrue(recovery.deferRetry(key, now: t0 + Lifecycle.repairEvery))
+        XCTAssertFalse(recovery.exhausted(key))
+        XCTAssertTrue(recovery.deferRetry(key, now: t0 + Lifecycle.repairEvery * 2))
+        XCTAssertTrue(recovery.exhausted(key), "An accepted clear still reports repeated restore failures")
+        key.note = .missing
+        XCTAssertFalse(recovery.deferRetry(key, now: t0))
+    }
+
+    func testNodeTestReportsWhyTheExitWasLeftAlone() {
+        XCTAssertEqual(TsTestRecovery.SwitchResult.noteSaveFailed.failureMessage(node: "test"),
+                       "Couldn't save the Tailscale recovery note. The exit node was left as it was.")
+        XCTAssertEqual(TsTestRecovery.SwitchResult.sent(false, at: t0).failureMessage(node: "test"),
+                       "Tailscale couldn't switch to test.")
+    }
+
+    func testRunningTailscaleCanRecoverDuringAnotherRouteTest() throws {
+        XCTAssertFalse(TsTestRecovery.ownsTemporaryExit(testing: true, exit: "another-route"))
+        XCTAssertFalse(TsTestRecovery.ownsTemporaryExit(testing: true, exit: nil), "Combined tests do not switch the exit")
+        XCTAssertTrue(TsTestRecovery.ownsTemporaryExit(testing: true, exit: StatsMath.tsNode + "test"))
+        XCTAssertFalse(TsTestRecovery.ownsTemporaryExit(testing: false, exit: StatsMath.tsNode + "test"))
+
+        let nodes = [(id: "configured", ip: "100.64.0.2", name: "office"),
+                     (id: "temporary", ip: "100.64.0.3", name: "test")]
+        let want = try XCTUnwrap(TsTestRecovery.target("office", nodes))
+        var restarted = TsRestore()
+        XCTAssertEqual(restarted.next(want: want, shows: false, now: t0), .send("configured"))
+        XCTAssertEqual(want, "configured")
+        restarted.answered(true, want, switching: false, now: t0)
+        XCTAssertTrue(restarted.final(ok: true, routed: true, listed: true, seen: true, now: t0).0)
+    }
+
+    func testRefusedExitRestoresHaveAFiniteBudget() {
+        var recovery = TsTestRecovery()
+        let key = TsTestRecovery.Key(engine: [1, 2, 3], commit: 2, routed: "first", target: "node", note: .recorded(UUID()))
+        for i in 0..<3 {
+            let time = t0 + .seconds(11 * i)
+            XCTAssertFalse(recovery.waiting(key, now: time))
+            recovery.deferRetry(key, now: time)
+        }
+        let later = t0 + .seconds(3600)
+        XCTAssertTrue(recovery.waiting(key, now: later))
+        var changed = key
+        changed.engine = [1, 2, 4]
+        XCTAssertTrue(recovery.waiting(changed, now: later), "a failed apply does not renew the budget")
+        changed.engine = [1, 3, 5]
+        changed.commit = 3
+        XCTAssertFalse(recovery.waiting(changed, now: later))
+        changed = key
+        changed.note = .recorded(UUID())
+        XCTAssertFalse(recovery.waiting(changed, now: later))
+        changed = key
+        changed.target = nil
+        XCTAssertTrue(recovery.waiting(changed, now: later), "a disappearing node is not a new configuration")
+        changed.routed = "new"
+        XCTAssertFalse(recovery.waiting(changed, now: later))
+    }
+
+    func testRecoveryIsBoundToOneEngineTargetAndNote() {
+        var recovery = TsTestRecovery()
+        let note = Store.NodeTestNote.recorded(UUID())
+        let before = TsTestRecovery.Key(engine: [1, 2, 3], commit: 2, routed: "first", target: "node", note: note)
+        var changed = before
+        changed.engine = [1, 3, 4]
+        changed.commit = 3
+        var moved = before
+        moved.routed = "second"
+        var replaced = before
+        replaced.note = .recorded(UUID())
+        var renamed = before
+        renamed.target = "new"
+        XCTAssertFalse(recovery.confirmed(before, shows: nil))
+        recovery.restored = before
+        XCTAssertTrue(recovery.confirmed(before, shows: nil))
+        XCTAssertTrue(recovery.confirmed(before, shows: true))
+        for key in [changed, moved, replaced, renamed] {
+            XCTAssertFalse(recovery.confirmed(key, shows: nil))
+        }
+        XCTAssertFalse(recovery.confirmed(before, shows: false))
+        recovery.deferRetry(before, now: t0)
+        XCTAssertTrue(recovery.waiting(before, now: t0))
+        XCTAssertFalse(recovery.waiting(before, now: t0 + Lifecycle.repairEvery))
+        XCTAssertFalse(recovery.waiting(changed, now: t0))
+        XCTAssertEqual(recovery.request(before), .restart)
+        XCTAssertNil(recovery.request(before))
+        var refused = before
+        refused.engine = [1, 2, 9]
+        XCTAssertTrue(recovery.waiting(refused, now: t0 + .seconds(3600)))
+        XCTAssertNil(recovery.request(refused))
+        XCTAssertEqual(recovery.request(changed), .hold)
+        XCTAssertNil(recovery.request(changed))
+        XCTAssertEqual(recovery.request(replaced), .restart)
+    }
+
+    func testReturnTargetMustBeUniqueInTheRunningDirectory() {
+        let nodes = [(id: "n1", ip: "100.64.0.2", name: "office"),
+                     (id: "n2", ip: "100.64.0.3", name: "Office")]
+        XCTAssertEqual(TsTestRecovery.target(nil, nodes), "")
+        XCTAssertEqual(TsTestRecovery.target("100.64.0.2", nodes), "n1")
+        XCTAssertEqual(TsTestRecovery.target("n2", nodes), "n2")
+        XCTAssertNil(TsTestRecovery.target("office", nodes))
+        XCTAssertNil(TsTestRecovery.target("unknown", nodes))
+        XCTAssertNil(TsTestRecovery.target("100.64.0.2", nodes + [("other", "100.64.0.2", "second")]))
+        XCTAssertNil(TsTestRecovery.target("100.64.0.2", [("", "100.64.0.2", "empty")]))
+        XCTAssertEqual(TsTestRecovery.target("OFFICE.corp.example.", [nodes[0]]), "n1")
+        XCTAssertNil(TsTestRecovery.target("100.64.0.4", [("n1", "100.64.0.5", "100")]))
+    }
 
     func testAnAnsweredRestoreIsFinal() {
         var r = TsRestore()
@@ -2136,5 +2453,366 @@ final class ProbeResultTests: XCTestCase {
             }
             await fulfillment(of: [done], timeout: 2)
         }
+    }
+}
+
+final class TsDevicesTests: XCTestCase {
+    private func peer(_ id: String, _ host: String, online: Bool = false, hidden: Bool = false) -> EngineWire.DevicePeer {
+        .init(id: id, host: host, dns: "fallback.example.com.", os: "macOS", ips: ["2001:db8::1", "192.0.2.1", "192.0.2.2"],
+              online: online, lastSeen: 42, exitOption: true, exit: false, sharee: hidden)
+    }
+
+    private func sample(_ state: String = "Running") -> EngineWire.DeviceSnapshot {
+        .init(state: state, me: peer("self", "This Mac"), groups: [
+            .init(login: "", display: "", peers: [peer("z", "zulu")]),
+            .init(login: "", display: "Empty", peers: [peer(" \t", "Blank"), peer("hidden", "Hidden", hidden: true)]),
+            .init(login: "owner", display: "Unused", peers: [peer("self", "Duplicate"), peer("b", "Beta"), peer("a", "", online: true)]),
+            .init(login: "", display: "Guest", peers: [peer("c", "Laptop")])
+        ], network: "example")
+    }
+
+    func testFilteringPreservesExitChoices() throws {
+        let snapshot = sample()
+        let devices = try XCTUnwrap(snapshot.devices)
+        XCTAssertEqual(devices.me?.id, "self")
+        XCTAssertEqual(devices.network, "example")
+        XCTAssertEqual(devices.owners.map(\.label), ["owner", "Guest", nil])
+        XCTAssertEqual(devices.owners.flatMap(\.devices).map(\.name), ["fallback", "Beta", "Laptop", "zulu"])
+        let first = try XCTUnwrap(devices.owners.first?.devices.first)
+        XCTAssertEqual(first.dns, "fallback.example.com")
+        XCTAssertEqual(first.ipv4, "192.0.2.1")
+        XCTAssertEqual(first.ipv6, "2001:db8::1")
+        XCTAssertEqual(first.lastSeen, 42)
+        XCTAssertTrue(first.exitOption)
+        XCTAssertEqual(snapshot.nodes.map(\.name), ["Beta", "Blank", "Duplicate", "fallback", "Hidden", "Laptop", "zulu"])
+        XCTAssertTrue(snapshot.nodes.allSatisfy { $0.ip == "2001:db8::1" })
+        var other = peer("other", "Other")
+        other.exitOption = false
+        var empty = peer("empty", "Empty")
+        empty.ips = []
+        let extra = EngineWire.DeviceSnapshot(state: "Running", me: peer(" ", "Bad"), groups: [
+            .init(login: "", display: "", peers: [other, empty])], network: " ")
+        XCTAssertNil(extra.devices?.me)
+        XCTAssertNil(extra.devices?.network)
+        XCTAssertEqual(extra.devices?.owners.first?.devices.count, 2)
+        XCTAssertTrue(extra.nodes.isEmpty)
+    }
+
+    func testOnlyRunningPublishesAndClearWins() throws {
+        let d = try XCTUnwrap(sample().devices)
+        XCTAssertNil(sample("NeedsLogin").devices)
+        var slot = TsDeviceSlot()
+        let first = slot.epoch
+        slot.receive(d, epoch: first, running: false)
+        XCTAssertNil(slot.devices)
+        slot.receive(d, epoch: first, running: true)
+        XCTAssertEqual(slot.devices, d)
+        slot.clear()
+        slot.receive(d, epoch: first, running: true)
+        XCTAssertNil(slot.devices)
+        slot.receive(d, epoch: slot.epoch, running: true)
+        slot.receive(nil, epoch: first, running: false)
+        XCTAssertEqual(slot.devices, d)
+        slot.receive(nil, epoch: slot.epoch, running: true)
+        XCTAssertNil(slot.devices)
+    }
+
+    func testDirectoryEventsAreSeparateFromStatus() throws {
+        let legacy = Data(#"{"backendState":"Running","suffix":"","nodes":[]}"#.utf8)
+        XCTAssertNoThrow(try JSONDecoder().decode(EngineWire.Tailscale.self, from: legacy))
+        XCTAssertNil(EngineWire.DeviceEvent.decode(legacy))
+        var feed = EngineWire.DeviceFeed()
+        let packet = try XCTUnwrap(feed.update(sample().devices))
+        XCTAssertThrowsError(try JSONDecoder().decode(EngineWire.Tailscale.self, from: packet))
+        XCTAssertEqual(EngineWire.DeviceEvent.decode(packet)?.devices, sample().devices)
+        XCTAssertNil(EngineWire.DeviceEvent.decode(Data(packet.dropLast())))
+    }
+
+    func testPeerOnlyChangesAndDuplicateUpdates() throws {
+        var feed = EngineWire.DeviceFeed()
+        let devices = try XCTUnwrap(sample().devices)
+        XCTAssertNotNil(feed.update(devices))
+        XCTAssertNil(feed.update(devices))
+        var changed = devices
+        changed.owners[0].devices[0].lastSeen += 1
+        XCTAssertNotNil(feed.update(changed))
+        let clear = try XCTUnwrap(feed.update(nil))
+        XCTAssertNil(try XCTUnwrap(EngineWire.DeviceEvent.decode(clear)).devices)
+        XCTAssertNil(feed.update(nil))
+        XCTAssertNotNil(feed.update(devices))
+    }
+
+    private typealias Devices = EngineWire.Devices
+
+    private func device(_ id: String, _ name: String, dns: String? = nil, ipv4: String? = nil,
+                        ipv6: String? = nil, online: Bool = false) -> Devices.Device {
+        .init(id: id, name: name, os: "macOS", dns: dns, ipv4: ipv4, ipv6: ipv6,
+              online: online, lastSeen: 600, exitOption: false)
+    }
+
+    private func session(_ groups: [Devices.Owner], epoch: Int = 1,
+                         me: Devices.Device? = nil) -> TailnetDevices.Session {
+        .init(epoch: epoch, devices: .init(me: me, owners: groups, network: "private"))
+    }
+
+    func testSearchPreservesPinnedSelfAndOwnerOrder() throws {
+        let local = device("local", "Local Mac", dns: "local.test", ipv4: "192.0.2.1")
+        let sameOnline = device("a", "Shared", dns: "alpha.test", ipv4: "192.0.2.18", ipv6: "2001:db8::11", online: true)
+        let sameOffline = device("b", "Shared", dns: "beta.test", ipv6: "2001:db8::22")
+        let other = device("c", "Other", dns: "other.test")
+        let directory = TailnetDevices(session([
+            .init(label: nil, devices: [other]),
+            .init(label: "Friends", devices: [sameOffline, local]),
+            .init(label: "Friends", devices: [sameOnline, sameOnline]),
+            .init(label: "Owner", devices: [device("d", "Backup")]),
+        ], me: local))
+
+        XCTAssertEqual(directory.thisMac?.device, local)
+        XCTAssertEqual(directory.count, 4)
+        XCTAssertEqual(directory.groups.map(\.id), [.owner("Friends"), .owner("Owner"), .other])
+        XCTAssertEqual(directory.groups.first?.rows.map(\.device.id), ["a", "b"])
+        XCTAssertEqual(directory.matching(" \n ").map { $0.rows.count }, [2, 1, 1])
+        XCTAssertEqual(directory.matching(" shared ").first?.rows.map(\.device.id), ["a", "b"])
+        XCTAssertEqual(directory.matching("ALPHA.TEST").first?.rows.map(\.device.id), ["a"])
+        XCTAssertEqual(directory.matching("192.0.2.18").first?.rows.map(\.device.id), ["a"])
+        XCTAssertEqual(directory.matching("DB8::22").first?.rows.map(\.device.id), ["b"])
+        XCTAssertTrue(directory.matching("local.test").isEmpty)
+        XCTAssertEqual(directory.thisMac?.device, local)
+    }
+
+    func testUnavailableEmptyAndNoMatchesStayDistinct() {
+        let local = device("local", "Local")
+        let empty = TailnetDevices(session([]))
+        let peer = device("one", "Peer")
+        let populated = TailnetDevices(session([.init(label: nil, devices: [peer])], me: local))
+        XCTAssertEqual(TailnetDevices.Results(directory: nil, matching: 0), .unavailable)
+        XCTAssertEqual(TailnetDevices.Results(directory: empty, matching: 0), .empty)
+        XCTAssertEqual(TailnetDevices.Results(directory: populated, matching: 0), .noResults)
+        XCTAssertEqual(TailnetDevices.Results(directory: populated, matching: 1), .peers)
+
+        let now = Date(timeIntervalSince1970: 175_000)
+        XCTAssertNil(TailnetDevices.seen(0, now: now))
+        XCTAssertEqual(TailnetDevices.seen(180_000, now: now), "Seen just now")
+        XCTAssertEqual(TailnetDevices.seen(174_880, now: now), "Seen 2 min ago")
+        XCTAssertEqual(TailnetDevices.seen(171_400, now: now), "Seen 1 h ago")
+        XCTAssertEqual(TailnetDevices.seen(1, now: now), "Seen 2 days ago")
+    }
+
+    func testCopyRequiresVisibleEpochAndExactCurrentField() throws {
+        let currentValue = "192.0.2.10"
+        let original = device("peer", "Peer", dns: "first.test", ipv4: currentValue, ipv6: "2001:db8::10", online: true)
+        let other = device("other", "Other", ipv4: "192.0.2.11")
+        let before = session([.init(label: "Owner", devices: [original, other])])
+        let target = try XCTUnwrap(TailnetDevices(before).groups.first?.rows.first?.reference)
+        let tap = TailnetDevices.Copy(epoch: before.epoch, reference: target, field: .ipv4, value: currentValue)
+        var clipboard = ["previous"]
+        func copy(_ source: TailnetDevices.Session?) -> Bool {
+            tap.perform(current: source) { clipboard.append($0); return true }
+        }
+        let reowned = session([.init(label: "Different owner", devices: [original])])
+        var modified = original
+        modified.dns = currentValue
+        modified.ipv4 = "192.0.2.27"
+        let changedField = session([.init(label: "Owner", devices: [modified])])
+        XCTAssertFalse(copy(nil), "Unavailable after a tap must not touch the clipboard")
+        XCTAssertFalse(copy(session(before.devices.owners, epoch: 2)), "Same device data after reconnect belongs to a new epoch")
+        XCTAssertFalse(copy(reowned))
+        XCTAssertFalse(copy(changedField), "The matching value is now in a different field")
+        XCTAssertFalse(copy(session([])))
+        XCTAssertEqual(clipboard, ["previous"])
+
+        var offline = original
+        offline.online = false
+        offline.lastSeen = 700
+        let reordered = session([.init(label: "Owner", devices: [other, offline])])
+        XCTAssertTrue(copy(reordered), "The address still belongs to the same current peer")
+        XCTAssertEqual(clipboard, ["previous", currentValue])
+        XCTAssertFalse(copy(nil), "Disappearance after an earlier copy does not clear unrelated clipboard contents")
+        XCTAssertEqual(clipboard, ["previous", currentValue])
+    }
+
+    func testConflictingPeerIdentityCannotRenderOrCopy() throws {
+        let original = device("peer", "Peer", ipv4: "192.0.2.18")
+        let conflict = device("peer", "Peer", ipv4: "192.0.2.21")
+        let first = session([.init(label: "Friends", devices: [original])])
+        let row = try XCTUnwrap(TailnetDevices(first).groups.first?.rows.first)
+        let tap = TailnetDevices.Copy(epoch: first.epoch, reference: row.reference, field: .ipv4, value: "192.0.2.18")
+        for duplicates in [
+            session([.init(label: "Friends", devices: [original, conflict])]),
+            session([.init(label: "Friends", devices: [original]), .init(label: "Work", devices: [original])]),
+        ] {
+            XCTAssertTrue(TailnetDevices(duplicates).groups.isEmpty)
+            XCTAssertFalse(tap.perform(current: duplicates) { _ in
+                XCTFail("Conflicting copies must leave the clipboard alone")
+                return true
+            })
+        }
+        let selfOnly = session([.init(label: "Friends", devices: [original])], me: original)
+        let local = try XCTUnwrap(TailnetDevices(selfOnly).thisMac)
+        let localTap = TailnetDevices.Copy(epoch: selfOnly.epoch, reference: local.reference, field: .ipv4, value: "192.0.2.18")
+        XCTAssertNil(local.reference.group)
+        XCTAssertFalse(localTap.perform(current: first) { _ in true })
+        XCTAssertFalse(tap.perform(current: selfOnly) { _ in true })
+        XCTAssertNil(TailnetDevices.Field.dns.value(in: device("blank", "Blank", dns: " ")))
+    }
+
+    func testHomePeerCountUsesUnfilteredListedPeersAndRejectsConflicts() throws {
+        var listed = try XCTUnwrap(sample().devices)
+        XCTAssertNil(TailnetDevices.homePeerCount(nil))
+        XCTAssertEqual(TailnetDevices.homePeerCount(.init(epoch: 1, devices: listed)), 4)
+        XCTAssertTrue(listed.owners.contains { $0.devices.contains { !$0.online } })
+        let duplicate = try XCTUnwrap(listed.owners.first?.devices.first)
+        listed.owners[0].devices.append(duplicate)
+        XCTAssertEqual(TailnetDevices.homePeerCount(.init(epoch: 1, devices: listed)), 4)
+        var conflict = duplicate
+        conflict.name = "Conflicting fixture"
+        listed.owners[0].devices.append(conflict)
+        let conflicted = TailnetDevices.Session(epoch: 1, devices: listed)
+        XCTAssertGreaterThan(TailnetDevices(conflicted).count, 0)
+        XCTAssertNil(TailnetDevices.homePeerCount(conflicted))
+
+        listed.owners = []
+        XCTAssertEqual(TailnetDevices.homePeerCount(.init(epoch: 2, devices: listed)), 0)
+        listed.me = nil
+        XCTAssertNil(TailnetDevices.homePeerCount(.init(epoch: 2, devices: listed)))
+    }
+
+    func testHomeDevicesShortcutRequiresSameCurrentSession() throws {
+        var slot = TsDeviceSlot()
+        func shortcut(enabled: Bool = true, eligible: Bool = true, erasing: Bool = false,
+                      competing: Bool = false, phase: Snapshot.Phase = .on, routed: Bool = true,
+                      status: TailscaleStatus? = .connected, shown: TailscaleStatus? = .connected,
+                      watch: Int = 1, identity: Int = 1) -> TailnetDevices.HomeShortcut? {
+            let access = TailnetDevices.Access(signedIn: eligible, setupKnown: true, erasing: erasing, configured: true,
+                                              enrolled: false, routed: routed, phase: phase, status: status)
+            return access.homeShortcut(enabled: enabled, competingAction: competing, shown: shown, watch: watch,
+                                       identity: identity, slot: slot)
+        }
+        let off = try XCTUnwrap(shortcut(phase: .off, routed: false, status: nil, shown: nil))
+        var opens = 0
+        XCTAssertTrue(off.open(current: shortcut(phase: .off, routed: false, status: nil, shown: nil)) { opens += 1 })
+        XCTAssertFalse(off.open(current: shortcut()) { opens += 1 })
+        XCTAssertNotNil(shortcut(phase: .paused, routed: false, status: nil, shown: nil))
+        XCTAssertNil(shortcut(enabled: false))
+        XCTAssertNil(shortcut(eligible: false))
+        XCTAssertNil(shortcut(erasing: true))
+        XCTAssertNil(shortcut(competing: true))
+        for status in [TailscaleStatus.signInNeeded, .awaitingApproval] {
+            XCTAssertNil(shortcut(status: status))
+            XCTAssertNil(shortcut(shown: status))
+        }
+
+        let devices = try XCTUnwrap(sample().devices)
+        slot.receive(devices, epoch: slot.epoch, running: true)
+        let before = try XCTUnwrap(shortcut())
+        let session = TailnetDevices.Session(epoch: slot.presentationEpoch, devices: devices)
+        XCTAssertEqual(before.peerCount(in: session), 4)
+        XCTAssertNil(off.peerCount(in: session))
+        for status in [TailscaleStatus.starting, .stopped, .unknown] {
+            let waiting = try XCTUnwrap(shortcut(shown: status))
+            XCTAssertNil(waiting.peerCount(in: session))
+        }
+        let staleCount = try XCTUnwrap(shortcut(status: .starting))
+        XCTAssertNil(staleCount.peerCount(in: session))
+        XCTAssertFalse(before.open(current: shortcut(watch: 2)) { opens += 1 })
+        XCTAssertFalse(before.open(current: shortcut(identity: 2)) { opens += 1 })
+        XCTAssertFalse(before.open(current: shortcut(status: .unknown)) { opens += 1 })
+        XCTAssertFalse(before.open(current: shortcut(shown: .unknown)) { opens += 1 })
+        slot.receive(nil, epoch: slot.epoch, running: true)
+        slot.receive(devices, epoch: slot.epoch, running: true)
+        XCTAssertFalse(before.open(current: shortcut()) { opens += 1 })
+        let after = try XCTUnwrap(shortcut())
+        XCTAssertNil(after.peerCount(in: session))
+        XCTAssertTrue(after.open(current: shortcut()) { opens += 1 })
+        XCTAssertEqual(opens, 2)
+    }
+
+    func testDeviceEligibilityNeedsCurrentEvidence() {
+        func access(signedIn: Bool = true, setupKnown: Bool = true, erasing: Bool = false,
+                    configured: Bool = false, enrolled: Bool = false, routed: Bool = false,
+                    phase: Snapshot.Phase = .off, status: TailscaleStatus? = nil) -> TailnetDevices.Access {
+            .init(signedIn: signedIn, setupKnown: setupKnown, erasing: erasing, configured: configured,
+                  enrolled: enrolled, routed: routed, phase: phase, status: status)
+        }
+        var setup = Setup()
+        setup.home.tsControlUrl = "https://control.example.test"
+        XCTAssertFalse(access(configured: setup.tailscaleConfigured).eligible, "A control URL is not setup")
+        let ordinary = Route(id: "main", loc: Location(provider: "mullvad"))
+        let unused = Setup(routes: [ordinary, Route(id: "ts", tsExit: "100.64.0.9")], defaultRoute: "main")
+        XCTAssertFalse(access(configured: Setup(routes: [ordinary], defaultRoute: "main").tailscaleConfigured).eligible)
+        XCTAssertFalse(unused.tailscale, "Fixture must have no active Tailscale route")
+        XCTAssertTrue(access(configured: unused.tailscaleConfigured).eligible, "A genuine unused exit still qualifies")
+        setup.home.tailscale = true
+        XCTAssertTrue(access(configured: setup.tailscaleConfigured).eligible, "Home-only qualifies before any devices arrive")
+        XCTAssertTrue(access(enrolled: true).eligible)
+        XCTAssertFalse(access(setupKnown: false, configured: true, enrolled: true).eligible)
+        XCTAssertFalse(access(erasing: true, configured: true, enrolled: true, routed: true, phase: .on, status: .connected).eligible)
+        XCTAssertFalse(access(signedIn: false, configured: true, routed: true, phase: .on, status: .connected).eligible)
+        XCTAssertFalse(access(routed: true, phase: .on).eligible, "Loading is not current session evidence")
+        XCTAssertFalse(access(phase: .on, status: .connected).eligible, "An unrelated engine is not current Tailscale")
+        XCTAssertTrue(access(routed: true, phase: .on, status: .connected).eligible)
+
+        var slot = TsDeviceSlot()
+        let visible = session([.init(label: nil, devices: [device("one", "Peer")])])
+        slot.receive(visible.devices, epoch: slot.epoch, running: true)
+        for inactive in [access(configured: true), access(configured: true, phase: .paused),
+                         access(configured: true, routed: true, phase: .on, status: .signInNeeded),
+                         access(configured: true, routed: true, phase: .on, status: .awaitingApproval)] {
+            XCTAssertTrue(inactive.eligible)
+            XCTAssertNil(inactive.session(slot))
+        }
+        XCTAssertEqual(access(routed: true, phase: .on, status: .connected).session(slot)?.devices, visible.devices)
+    }
+
+    func testPresentationEpochRejectsCoalescedDirectoryRevival() throws {
+        let access = TailnetDevices.Access(signedIn: true, setupKnown: true, erasing: false,
+            configured: true, enrolled: false, routed: true, phase: .on, status: .connected)
+        let visible = session([.init(label: nil, devices: [device("one", "Peer", ipv6: "2001:db8::1")])])
+        var slot = TsDeviceSlot()
+        let subscription = slot.epoch
+        slot.receive(visible.devices, epoch: subscription, running: true)
+        let original = try XCTUnwrap(access.session(slot))
+        let row = try XCTUnwrap(TailnetDevices(original).groups.first?.rows.first)
+        let tap = TailnetDevices.Copy(epoch: original.epoch, reference: row.reference, field: .ipv6, value: "2001:db8::1")
+
+        // No view update between loss and a reappearance with identical peer data.
+        slot.receive(nil, epoch: subscription, running: false)
+        slot.receive(visible.devices, epoch: subscription, running: true)
+        let revived = try XCTUnwrap(access.session(slot))
+        XCTAssertEqual(slot.epoch, subscription, "The existing subscription still publishes")
+        XCTAssertEqual(revived.devices, original.devices)
+        XCTAssertNotEqual(revived.epoch, original.epoch)
+        XCTAssertFalse(tap.perform(current: revived) { _ in
+            XCTFail("An old tap cannot follow a revived presentation")
+            return true
+        })
+
+        slot.clear()
+        slot.receive(visible.devices, epoch: subscription, running: true)
+        XCTAssertNil(access.session(slot))
+        slot.receive(visible.devices, epoch: slot.epoch, running: true)
+        XCTAssertNotEqual(access.session(slot)?.epoch, revived.epoch)
+    }
+
+    func testConflictingDirectoryIsNotEmpty() {
+        let initial = device("peer", "One", dns: "one.test")
+        let conflicting = device("peer", "Another", dns: "another.test")
+        let directory = TailnetDevices(session([.init(label: "Owner", devices: [initial, conflicting])]))
+        XCTAssertEqual(directory.count, 0)
+        XCTAssertNotEqual(TailnetDevices.Results(directory: directory, matching: 0), .empty)
+    }
+
+    func testDeviceDisplayHandlesBlankRecordsAndSeenBoundaries() {
+        let directory = TailnetDevices(session([
+            .init(label: " \t", devices: [device("empty", "Unnamed")]),
+            .init(label: "Owner", devices: [device(" \n", "No identifier")]),
+        ]))
+        XCTAssertEqual(directory.count, 1)
+        XCTAssertEqual(directory.groups.map(\.id), [.other])
+        let now = Date(timeIntervalSince1970: 200_000)
+        XCTAssertEqual(TailnetDevices.seen(200_000 - 119, now: now), "Seen just now")
+        XCTAssertEqual(TailnetDevices.seen(200_000 - 120, now: now), "Seen 2 min ago")
+        XCTAssertEqual(TailnetDevices.seen(200_000 - 3_600, now: now), "Seen 1 h ago")
+        XCTAssertEqual(TailnetDevices.seen(200_000 - 172_800, now: now), "Seen 2 days ago")
     }
 }

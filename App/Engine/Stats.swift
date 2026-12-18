@@ -72,12 +72,28 @@ final class Stats {
     private(set) var epoch = 0
 
     private var tail: Task<Void, Never>?
-    /// What the writer follows, in the order it changed: the phase and the setting, and the websites the engine runs.
-    private enum Change { case state(VpnState.Phase, Bool), sites([String]) }
+    private struct Attribution: Equatable, Sendable {
+        var sites: [String] = []
+        var rules = EngineWire.StatsRules()
+    }
+
+    /// The phase, recording setting and attribution policy, in the order they changed.
+    private enum Change { case state(VpnState.Phase, Bool, Live.Session?), attribution(Attribution) }
+    private var liveSession: Live.Session?
+
+    func menuLive(connected: Date) -> Live {
+        live.belongs(to: liveSession, connected: connected, generation: StatsWriter.shared.currentGeneration) ? live : Live()
+    }
     private var changes: AsyncStream<Change>.Continuation?
 
     private init() {
-        Task { for await l in StatsWriter.shared.liveStream { live = l } }
+        Task {
+            for await l in StatsWriter.shared.liveStream {
+                // A replacement may have started while an old sample or disconnect waited on this actor.
+                guard l.generation == StatsWriter.shared.currentGeneration, l.session == liveSession else { continue }
+                live = l
+            }
+        }
     }
 
     /// Everything the writer is told runs in order, like the one worker thread of the Kotlin.
@@ -98,8 +114,8 @@ final class Stats {
         Task {
             for await c in stream {
                 switch c {
-                case .state(let p, let on): await StatsWriter.shared.apply(phase: on ? p : .off, recording: on)
-                case .sites(let s): await StatsWriter.shared.setSites(s)
+                case .state(let p, let on, let session): await StatsWriter.shared.apply(phase: on ? p : .off, recording: on, session: session)
+                case .attribution(let policy): await StatsWriter.shared.setAttribution(sites: policy.sites, rules: policy.rules)
                 }
             }
         }
@@ -108,19 +124,33 @@ final class Stats {
     }
 
     private var lastSent: (VpnState.Phase, Bool)?
-    private var lastSites: [String]?
+    private var lastAttribution: Attribution?
 
     private func track() {
         let now = withObservationTracking {
-            (Connection.shared.state.phase, Store.shared.setup.prefs.stats, StatsMath.countedSites(Connection.shared.running ?? Store.shared.setup))
+            let connection = Connection.shared
+            let phase = connection.state.phase
+            let running = connection.running
+            let sites = StatsMath.countedSites(running ?? Store.shared.setup)
+            let rules: EngineWire.StatsRules
+            if phase == .on, let running, connection.routing != nil {
+                let hasDefaultTunnel = running.prefs.tailnetDns && running.home.tsDns?.withRoutes != nil &&
+                    connection.hasDefaultLocalNamesTunnel(for: running.defaultRoute)
+                rules = StatsMath.countedRules(running, hasDefaultTunnel: hasDefaultTunnel)
+            } else {
+                rules = .init()
+            }
+            return (phase, Store.shared.setup.prefs.stats, Attribution(sites: sites, rules: rules), connection.state.since)
         } onChange: {
             Task { @MainActor [weak self] in self?.track() }
         }
-        // The websites first, so a subscription the new state starts already has them.
-        if lastSites != now.2 { lastSites = now.2; changes?.yield(.sites(now.2)) }
-        guard lastSent?.0 != now.0 || lastSent?.1 != now.1 else { return }
+        // Subscriptions started by the new state need its policy from their first batch.
+        if lastAttribution != now.2 { lastAttribution = now.2; changes?.yield(.attribution(now.2)) }
+        let connected = now.0 == .on && now.1 ? now.3 : nil
+        guard lastSent?.0 != now.0 || lastSent?.1 != now.1 || liveSession?.connected != connected else { return }
         lastSent = (now.0, now.1)
-        changes?.yield(.state(now.0, now.1))
+        liveSession = connected.map { Live.Session(connected: $0) }
+        changes?.yield(.state(now.0, now.1, liveSession))
     }
 
     fileprivate func context() -> StatsContext {
@@ -236,6 +266,8 @@ actor StatsWriter {
     nonisolated let liveStream: AsyncStream<Live>
     private nonisolated let liveOut: AsyncStream<Live>.Continuation
     private nonisolated let post = StatsInbox()
+    nonisolated var currentGeneration: Int { post.currentGeneration }
+    private var liveSession: Live.Session?
     private var pump: Task<Void, Never>?
 
     private var database: SQL?
@@ -264,6 +296,7 @@ actor StatsWriter {
     private var owners: [String: String] = [:]
     /// The running setup's websites that carry traffic: the extension counts them apart (`StatsMath.countedSites`).
     private var sites: [String] = []
+    private var rules = EngineWire.StatsRules()
     private var bundles: [BundleRoot] = []
     private var bundlesAt: Int64 = 0
 
@@ -298,7 +331,14 @@ actor StatsWriter {
     // MARK: Lifecycle
 
     /// On every change of phase or of the setting: sessions follow the phase, traffic the running engine.
-    func apply(phase p: VpnState.Phase, recording on: Bool) async {
+    func apply(phase p: VpnState.Phase, recording on: Bool, session: Live.Session?) async {
+        let replaced = liveSession != nil && session != nil && liveSession != session
+        liveSession = session
+        if replaced {
+            // A reconnect observed without the intervening phase still needs a fresh subscription.
+            await startCollector(retime: true)
+            return
+        }
         recording = on
         let now = Self.wall()
         if let (start, paused) = open { writeSpan(start, now, paused) }
@@ -330,11 +370,11 @@ actor StatsWriter {
         await flush(force: true)
     }
 
-    /// Websites added, removed or moved to or from Block in what the engine runs: a subscription under way takes the new
-    /// list by subscribing again, as for a new sampling rate.
-    func setSites(_ s: [String]) async {
-        guard sites != s else { return }
-        sites = s
+    /// A subscription under way takes new lists by subscribing again, as for a new sampling rate.
+    func setAttribution(sites: [String], rules: EngineWire.StatsRules) async {
+        guard self.sites != sites || self.rules != rules else { return }
+        self.sites = sites
+        self.rules = rules
         if client != nil { await startCollector(retime: true) }
     }
 
@@ -538,7 +578,7 @@ actor StatsWriter {
             },
             tests: { self.testRows() },
             spans: { self.spanRows($0, $1) })
-        return StatsMath.view(p, now: now, setup: context.setup, source: source)
+        return StatsMath.view(p, now: now, setup: context.setup, running: context.running, source: source)
     }
 
     func appTotals(_ p: Period, now: Date) async -> [String: Int64] {
@@ -613,14 +653,19 @@ actor StatsWriter {
         stopClient()
         ledger.startedAt = now
         interval = watching ? 1_000_000_000 : 15_000_000_000
-        if pump == nil { pump = Task { [self] in for await _ in self.post.wakeups { while let m = self.post.next() { await handle(m) } } } }
+        if pump == nil { pump = Task { [self] in for await _ in self.post.wakeups { while let entry = self.post.take() { await handle(entry.message, received: entry.received) } } } }
         let g = gen, post = post, interval = interval, sites = sites
+        let policy = rules.entries.isEmpty ? nil : try? JSONEncoder().encode(rules)
         var logs = false
         #if DEBUG
         logs = DebugHooks.engineLog
         #endif
         client = EngineLink.subscribe(Collector(gen: g, post: post), lost: { post.send(.lost(gen: g)) }) {
-            $0.subscribeStats(interval: interval, logs: logs, sites: sites, reply: $1)
+            if let policy {
+                $0.subscribeStats(interval: interval, logs: logs, sites: sites, rules: policy, reply: $1)
+            } else {
+                $0.subscribeStats(interval: interval, logs: logs, sites: sites, reply: $1)
+            }
         }
     }
 
@@ -637,18 +682,19 @@ actor StatsWriter {
         gen += 1
         post.advance(to: gen)
         lastTick = 0; heard = 0; window = LiveWindow(); live = Live()
+        live.stamp(liveSession, generation: gen, received: nil)
         liveOut.yield(live)
     }
 
     /// Recording ends: the ledger goes too (a later start baselines whatever is open then).
     private func stopCollector() { stopClient(); ledger.clear(); retries = 0 }
 
-    private func handle(_ m: StatsMessage) async {
+    private func handle(_ m: StatsMessage, received: ContinuousClock.Instant) async {
         switch m {
         case .events(let g, let list, let reset):
             guard g == gen else { return }
             heard = Self.wall(); retries = 0
-            await apply(list, reset: reset, gen: g)
+            await apply(list, reset: reset, gen: g, received: received)
         case .status(let g):
             guard g == gen else { return }
             let now = Self.wall()
@@ -660,7 +706,7 @@ actor StatsWriter {
             if fast && quiet > 1_600 {
                 let ctx = await Stats.shared.context()
                 guard g == gen else { return }
-                sample(now, Int((quiet + 500) / 1000), active: ctx.liveExits)
+                sample(now, Int((quiet + 500) / 1000), active: ctx.liveExits, received: received)
             }
             if mono - lastFlush > 25_000 { lastFlush = mono; await flush(); checkpoint() }
         case .lost(let g): if g == gen { retry(g) }
@@ -670,7 +716,7 @@ actor StatsWriter {
 
     /// New and Closed carry a connection's totals, Update the change since the last one. A connection's app, exit and
     /// server are fixed when it is first seen, against the configuration the engine actually runs.
-    private func apply(_ events: [Ledger.Ev], reset: Bool, gen g: Int) async {
+    private func apply(_ events: [Ledger.Ev], reset: Bool, gen g: Int, received: ContinuousClock.Instant) async {
         let ctx = await Stats.shared.context()
         if bundlesAt == 0 || Ndt7.uptimeMs() - bundlesAt > (bundles.isEmpty ? 30_000 : 300_000) {
             // Each app under its listed path and its real one (Safari's lives in a system cryptex behind a link).
@@ -684,7 +730,8 @@ actor StatsWriter {
         let now = Self.wall()
         let (counted, batch) = ledger.apply(events, reset: reset) { e in
             let app = StatsMath.key(of: e, own: ctx.own) { appOf($0, ctx) }
-            let exit = (e.own ? ctx.exitOn(e.tag) : nil) ?? StatsMath.exitOf(tag: e.tag, app: app, setup: ctx.running, tags: ctx.tags)
+            let exit = StatsMath.exitOf(tag: e.tag, app: app, setup: ctx.running, tags: ctx.tags, ruled: e.ruled,
+                                        tested: e.own ? ctx.exitOn(e.tag) : nil)
             return Ledger.Conn(app: app, exit: StatsMath.idOf(exit, setup: ctx.running), server: ctx.servers[exit])
         }
         for c in counted {
@@ -696,15 +743,20 @@ actor StatsWriter {
             if c.app == ctx.own || c.kind == .closed { window.close(exit: StatsMath.routeId(c.exit), up: c.up, down: c.down) }
             else if c.kind == .update { window.update(exit: StatsMath.routeId(c.exit), up: c.up, down: c.down) }
         }
-        if fast && batch { sample(now, 1, active: ctx.liveExits) }
+        if fast && batch { sample(now, 1, active: ctx.liveExits, received: reset ? nil : received) }
+        else if reset {
+            live.stamp(liveSession, generation: g, received: nil)
+            liveOut.yield(live)
+        }
     }
 
     /// Closes the live window: the series and headline come from it. The engine sends one traffic batch per
     /// second with that second's bytes, so a batch is one sample whenever it arrives (timing it here would turn a late
     /// batch and the one after into a spike and a gap). Quiet seconds send none: status ticks fill them in.
-    private func sample(_ now: Int64, _ seconds: Int, active: Set<String>) {
+    private func sample(_ now: Int64, _ seconds: Int, active: Set<String>, received: ContinuousClock.Instant?) {
         lastTick = Ndt7.uptimeMs()
         live = window.sample(prev: live, seconds: seconds, active: active)
+        live.stamp(liveSession, generation: gen, received: received)
         liveOut.yield(live)
     }
 
@@ -736,7 +788,7 @@ private nonisolated final class Collector: NSObject, EngineEventsProtocol, @unch
                 kind: Self.kind(e.kind), id: e.id, total: c.map { Traffic(up: $0.up, down: $0.down) },
                 delta: Traffic(up: e.deltaUp, down: e.deltaDown), path: c?.path ?? "",
                 tag: c.flatMap { Self.first($0.chain) }, closed: (c?.closedAt ?? 0) > 0, created: c?.createdAt ?? 0,
-                own: c?.inbound == Compiler.probeTag, site: c?.site)
+                own: c?.inbound == Compiler.probeTag, site: c?.site, ruled: c?.dnsRule != nil)
         }
         post.send(.events(gen: gen, list, reset: events.reset))
     }

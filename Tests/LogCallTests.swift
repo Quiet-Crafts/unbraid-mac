@@ -29,6 +29,27 @@ final class LogCallTests: XCTestCase {
         }
     }
 
+    func testTailscaleBackendStateLogsOnlyTransitions() {
+        XCTAssertEqual(Log.tailscaleBackendTransition(from: nil, to: "Starting"), "Unobserved -> Starting")
+        XCTAssertEqual(Log.tailscaleBackendTransition(from: "Starting", to: "Running"), "Starting -> Running")
+        XCTAssertNil(Log.tailscaleBackendTransition(from: "Running", to: "Running"))
+    }
+
+    func testTailscaleBackendStateRedactsUnexpectedValues() {
+        XCTAssertEqual(Log.tailscaleBackendTransition(from: "unexpected backend text", to: "Running"), "Unknown -> Running")
+        XCTAssertEqual(Log.tailscaleBackendTransition(from: "Running", to: "unexpected backend text"), "Running -> Unknown")
+        XCTAssertNil(Log.tailscaleBackendTransition(from: "unexpected backend text", to: "another unknown value"))
+    }
+
+    func testTunnelStartLogsImmediatelyBeforeReportingSuccess() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appending(path: "Tunnel/PacketTunnelProvider.swift"), encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func start("))
+        let success = try XCTUnwrap(source.range(of: "completionHandler(nil)", range: start.upperBound..<source.endIndex))
+        let linesBeforeSuccess = source[start.upperBound..<success.lowerBound].split(whereSeparator: \.isNewline)
+        XCTAssertEqual(linesBeforeSuccess.dropLast().last?.trimmingCharacters(in: .whitespaces), #"Log.info("start: completed")"#)
+    }
+
     func testEveryLogMessageIsAPlainLiteral() throws {
         let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
         var found: [String] = [], files = 0

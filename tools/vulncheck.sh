@@ -1,9 +1,9 @@
 #!/bin/bash
-# Scan the same patched engine source and build tags as the CLI and framework builds.
+# Scan the standalone Kyber helper and the patched engine with the CLI and framework build tags.
 set -euo pipefail
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${WORK:-$HOME/Development/unbraid-mac-deps}
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
 SRC=$(cd "$WORK/sing-box" && pwd -P)
 # The commit tools/build-libbox.sh builds the engine from, read from there so the two can't drift apart.
 PIN=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\)$/\1/p' "$ROOT/tools/build-libbox.sh")
@@ -29,9 +29,9 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
     GIT_ALTERNATE_OBJECT_DIRECTORIES="$OBJECTS"
   mkdir "$TMP/objects" "$TMP/src"
   g() { git -c core.splitIndex=false -c core.fsmonitor=false -c core.hooksPath=/dev/null -c core.autocrlf=false "$@"; }
-  g cat-file -e "$PIN^{commit}" || { echo "the checkout in $SRC doesn't have sing-box v1.14.4: run tools/build-libbox.sh"; exit 1; }
+  g cat-file -e "$PIN^{commit}" || { echo "the checkout in $SRC doesn't have sing-box v1.14.7: run tools/build-libbox.sh"; exit 1; }
   g read-tree "$PIN" || exit 1
-  g apply --cached "${PATCHES[@]}" || { echo "the patches don't apply to v1.14.4"; exit 1; }
+  g apply --cached "${PATCHES[@]}" || { echo "the patches don't apply to v1.14.7"; exit 1; }
   g checkout-index -a -f || exit 1
 )
 
@@ -42,8 +42,15 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
 (
   cd "$TMP/src"
   SDK=$(xcrun --sdk macosx --show-sdk-path)
-  export GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=readonly GOWORK=off CGO_ENABLED=1 GOOS=darwin SDKROOT="$SDK" \
+  export GOTOOLCHAIN=go1.26.12 GOFLAGS=-mod=readonly GOWORK=off CGO_ENABLED=1 GOOS=darwin SDKROOT="$SDK" \
     GOSUMDB=sum.golang.org GOPROXY=https://proxy.golang.org,direct GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY=
+  echo "== Kyber helper"
+  (
+    cd "$ROOT/tools/kyber"
+    go mod verify
+    go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
+  )
+  echo "== Patched engine"
   go mod download github.com/sagernet/sing-openvpn
   go mod verify
   OVPN_SRC=$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-openvpn)

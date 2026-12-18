@@ -78,8 +78,8 @@ nonisolated enum Http {
     }
 
     class NoRedirect: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
-        func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                        newRequest request: URLRequest) async -> URLRequest? { nil }
+        @concurrent func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                                    newRequest request: URLRequest) async -> URLRequest? { nil }
     }
 
     /// The delegate that checks a request against the host it *names*, when that isn't the host it dials: a server

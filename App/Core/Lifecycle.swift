@@ -61,12 +61,15 @@ nonisolated struct Retry<Key: Equatable & Sendable>: Sendable {
     /// A passing failure of [k]: the wait before trying it again, or nil when it is refused from now on. [blocking]: a
     /// deny-all stands in for the setup (`Connection.recover`): tried again for as long as it does, the wait growing to
     /// the longest of `delays`.
-    mutating func failed(_ k: Key, disrupted: Bool, blocking: Bool = false, now: ContinuousClock.Instant) -> Duration? {
+    /// [givesUp]: a deny-all that blocks nobody the user asked to block (kill switch off) is given up like any other
+    /// (`Lifecycle.givesUpBlocking`): the caller then stops the VPN instead of leaving the Mac offline.
+    mutating func failed(_ k: Key, disrupted: Bool, blocking: Bool = false, givesUp: Bool = false,
+                         now: ContinuousClock.Instant) -> Duration? {
         if k != key { self = Retry(); key = k }
         else if refused { refused = false; failures = 0; due = nil }
         failedAt = now
         if disrupted { disruptions += 1 }
-        if disruptions >= Self.limit && !blocking { refuse(k); return nil }
+        if disruptions >= Self.limit && (!blocking || givesUp) { refuse(k); return nil }
         let wait = Self.delays[min(failures, Self.delays.count - 1)]
         failures += 1
         due = now + wait
@@ -97,6 +100,27 @@ nonisolated struct Retry<Key: Equatable & Sendable>: Sendable {
 /// Decisions about the running tunnel that need no tunnel, kept here so they can be tested.
 nonisolated enum Lifecycle {
     enum QuitPause: Equatable { case wait, resume, done }
+
+    /// Invalidate a pending publication before changing the ordinary committed run.
+    /// Keep the callback synchronous, with no XPC, persistence or nested publication lock.
+    /// A lost lock may have admitted the callback, but supplies no nonce for publication.
+    static func ordinaryCommit(using lock: PublicationLock?, committing: () -> Void) -> SharedGateOutcome<UUID?> {
+        guard let lock else {
+            committing()
+            return .entered(nil)
+        }
+        return lock.invalidate { intent in
+            committing()
+            return Optional(intent)
+        }
+    }
+
+    /// Compare the seal made by the install. A separate safe seal has its own persistence path.
+    static func ordinaryPublicationMatches(_ installed: InstalledSetup, durableSeal: Data?, currentOwner: uid_t?) -> Bool {
+        guard let currentOwner, let durableSeal, let seal = SealedPolicy.decodeWithPublication(durableSeal),
+              seal.owner == currentOwner, !seal.fallback, seal.publication == .legacy else { return false }
+        return installed.revision == Staging.revision(seal.config, search: seal.search)
+    }
 
     /// The VPN profile's parts as the deny-all chooses them (`TunnelControl.Profile`): [lan] the home network bypasses the
     /// tunnel.
@@ -142,8 +166,15 @@ nonisolated enum Lifecycle {
         return running.activeRoutes.contains { r in
             guard !r.imported, linked.contains(r.id) else { return false }
             let p = r.loc.provider
-            return accounts[p] == nil || applied.map { $0[p] != accounts[p] } ?? false
+            return accounts[p] == nil || applied.map { replaced($0[p], accounts[p], p) } ?? false
         }
+    }
+
+    /// The account a route ran with is another one now; turning Gluetun's list on isn't (`Running.listTurnedOn`).
+    private static func replaced(_ applied: String?, _ account: String?, _ provider: String) -> Bool {
+        guard applied != account else { return false }
+        guard let applied, let account else { return true }
+        return !Running.listTurnedOn(provider, applied, account)
     }
 
     enum SignOutChange: Equatable { case unchanged, replace, teardown }
@@ -156,10 +187,21 @@ nonisolated enum Lifecycle {
         // A replaced account retains the existing revocation behavior.
         guard !missing.isEmpty,
               !routes.contains(where: { r in
-                  !r.imported && accounts[r.loc.provider] != nil && (applied.map { $0[r.loc.provider] != accounts[r.loc.provider] } ?? false)
+                  !r.imported && accounts[r.loc.provider] != nil && (applied.map { replaced($0[r.loc.provider], accounts[r.loc.provider], r.loc.provider) } ?? false)
               }),
               missing.count < routes.count else { return .teardown }
         return .replace
+    }
+
+    /// Every account that differs from what runs was made with ([applied]) is the same Proton login, only its
+    /// Gluetun-list choice or server-list session changed (`Running.sameLogin`): turning that list off, not a sign-out.
+    static func listChoiceOnly(applied: [String: String]?, accounts: [String: String]) -> Bool {
+        guard let applied else { return false }
+        let changed = Set(applied.keys).union(accounts.keys).filter { applied[$0] != accounts[$0] }
+        return !changed.isEmpty && changed.allSatisfy { p in
+            guard let was = applied[p], let now = accounts[p] else { return false }
+            return Running.sameLogin(p, was, now) && Running.bookkeepingChanged(was, now)
+        }
     }
 
     static func requiresDurable(_ change: SignOutChange) -> Bool { change == .replace }
@@ -196,6 +238,13 @@ nonisolated enum Lifecycle {
     /// `waitsForInputs`): [blocking] the deny-all runs, or local rules a retry put in place of it while providers are
     /// asked ([interim], with the deny-all still the last stand-in recorded, [standIn]: an interim records nothing). Until
     /// a final configuration of the setup runs (it ends the stand-in), the retry keeps the deny-all's: never given up.
+    /// a deny-all standing in for a change that keeps failing is given up after `Retry.limit`
+    /// disrupted failures only when the current setup has the kill switch off and no explicit Blocks. Then the VPN is
+    /// stopped and Connect on Demand turned off so the Mac isn't left Connected but offline.
+    static func givesUpBlocking(blocking: Bool, setup: Setup) -> Bool {
+        blocking && setup.prefs.killLevel == .off && !setup.apps.values.contains(BLOCK) && !setup.sites.values.contains(BLOCK)
+    }
+
     static func retriesAsBlocking(blocking: Bool, interim: Bool, standIn: RunState.StandIn) -> Bool {
         blocking || interim && standIn == .denyAll
     }
@@ -229,11 +278,15 @@ nonisolated enum Lifecycle {
         return a == b
     }
 
-    static func acceptsTakeover(_ blocked: [String: LinkPicker.Blocked], activeRoutes: Int) -> Bool {
-        (activeRoutes == 0 || blocked.count < activeRoutes) &&
-            // A route restored without its keys is as settled as one signed out: refused until the user acts, so it
-            // never holds a takeover back.
-            blocked.values.allSatisfy { switch $0 { case .signedOut, .keyLeftOut: true; default: false } }
+    /// Whether a takeover installs this pick. [unvouched]: what runs holds a server its provider no longer vouches for, so
+    /// keeping it and trying again later isn't on offer (`takeoverFailure` would end the whole VPN): then any pick that
+    /// still runs something is taken, its held routes blocked (their apps can't get out) and retried as after a change.
+    static func acceptsTakeover(_ blocked: [String: LinkPicker.Blocked], activeRoutes: Int, unvouched: Bool = false) -> Bool {
+        guard activeRoutes == 0 || blocked.count < activeRoutes else { return false }
+        if unvouched { return true }
+        // A route restored without its keys is as settled as one signed out: refused until the user acts, so it
+        // never holds a takeover back.
+        return blocked.values.allSatisfy { switch $0 { case .signedOut, .keyLeftOut: true; default: false } }
     }
 
     static func holds(_ provider: String, setup: Setup, linked: Set<String>?) -> Bool {
@@ -566,6 +619,13 @@ nonisolated extension Lifecycle {
         return blockerFailed && !blocking ? Array(steps.dropFirst()) : steps
     }
 
+    /// A refused staging attempt leaves the previous links running. If one uses a removed entry, try replacing
+    /// that configuration too. A change restricting app traffic still gets the usual deny-all first.
+    static func removedEntryRecovery(appliedHopRemoved: Bool, blocking: Bool, restricts: Bool, testChange: Bool) -> [Recovery]? {
+        guard appliedHopRemoved else { return nil }
+        return recovery(blocking: blocking, restricts: restricts, testChange: testChange)
+    }
+
     /// A change that restricts someone: the deny-all first, since the previous rules would let the app just restricted
     /// out by its old Direct rule; they come back only if it can't run, as they expose only that app while a stopped
     /// tunnel would let every VPN app out.
@@ -726,10 +786,20 @@ nonisolated extension Lifecycle {
             p.sites[site] = store.sites[site].flatMap { $0 == DIRECT || ran.contains($0) ? $0 : nil }
         }
         for (site, route) in store.sites where route == BLOCK { p.sites[site] = BLOCK }
+        p.prefs.directPing = record.prefs.directPing && store.prefs.directPing
         p.prefs.killSwitch = store.prefs.killSwitch
         p.prefs.killSwitchHome = store.prefs.killSwitchHome
         guard p.activeRoutes.allSatisfy({ $0.tsExit != nil || linked.contains($0.id) || (ran.contains($0.id) && blockedRoutes.contains($0.id)) }) else { return nil }
         return p
+    }
+
+    /// Keep the recorded setup for stamping while the compiler input and seal key share the current DNS rules.
+    static func pausedSeal(_ source: Compiler.Input, desired: Setup) -> (key: SealKey, input: Compiler.Input) {
+        var input = source
+        input.protectedDNSRules = desired.prefs.dnsRules
+        let key = SealKey(setup: input.setup, apps: input.apps, search: Compiler.searchDomain(input), siteDomain: input.websiteDomain,
+                          held: input.blocked, protectedScope: input.protectedScope)
+        return (key, input)
     }
 }
 
@@ -854,8 +924,110 @@ nonisolated struct PauseKey: Equatable, Sendable {
     var search: String
     /// A blocked app back where it was remembered takes the whole-Mac guards back with the same patterns.
     var remembered: Set<String>
+    let protectedScope: [DnsRule]
     init(_ input: Compiler.Input, search: String = "") {
         setup = input.setup; apps = input.apps; suffix = input.tsSuffix; remembered = input.remembered; self.search = search
+        protectedScope = input.protectedScope
+    }
+}
+
+/// What was last sealed for an unattended start during a pause.
+nonisolated struct SealKey: Equatable, Sendable {
+    let setup: Setup
+    let apps: [String: [String]]
+    let search: String
+    /// The tailnet domain websites are judged by: one accepted during the pause seals again.
+    let siteDomain: String?
+    /// The routes refused because their Via changed since the pause: a Via given while paused seals again.
+    let held: Set<String>
+    let protectedScope: [DnsRule]
+}
+
+/// Evidence for undoing a temporary switch. A note never chooses the destination.
+nonisolated struct TsTestRecovery: Sendable {
+    struct Key: Equatable, Sendable {
+        var engine: [Int]
+        var commit: Int
+        var routed: String?
+        var target: String?
+        var note: Store.NodeTestNote
+
+        /// Clear the temporary exit while the configured node is unavailable.
+        var want: String { target ?? "" }
+
+        /// A failed apply changes the engine epoch. Only an accepted configuration renews the budget.
+        func sameRecovery(as other: Key) -> Bool {
+            commit == other.commit && routed == other.routed && note == other.note
+        }
+    }
+
+    enum SwitchResult: Sendable {
+        case skipped
+        case noteSaveFailed
+        case sent(Bool?, at: ContinuousClock.Instant?)
+
+        func failureMessage(node: String) -> String {
+            switch self {
+            case .noteSaveFailed:
+                return "Couldn't save the Tailscale recovery note. The exit node was left as it was."
+            case .sent(nil, _):
+                return "Tailscale didn't confirm the switch to \(node)."
+            case .skipped, .sent:
+                return "Tailscale couldn't switch to \(node)."
+            }
+        }
+    }
+
+    static func ownsTemporaryExit(testing: Bool, exit: String?) -> Bool {
+        testing && exit?.hasPrefix(StatsMath.tsNode) == true
+    }
+
+    /// A failed deletion is retried without sending another switch to the same engine.
+    var restored: Key?
+    func confirmed(_ key: Key, shows: Bool?) -> Bool { restored == key && shows != false }
+
+    /// Allow up to three refusals if clearing the temporary exit succeeds. Once both commands
+    /// fail, wait for a fresh status confirming recovery or for the next accepted configuration.
+    private var refused: (key: Key, until: ContinuousClock.Instant, count: Int)?
+    @discardableResult
+    mutating func deferRetry(_ key: Key, now: ContinuousClock.Instant) -> Bool {
+        guard key.note != .missing else { return false }
+        let count = refused.flatMap { $0.key.sameRecovery(as: key) ? $0.count : nil } ?? 0
+        refused = (key, now + Lifecycle.repairEvery, count + 1)
+        return true
+    }
+    func exhausted(_ key: Key) -> Bool {
+        if requested?.sameRecovery(as: key) == true { return true }
+        guard let refused, refused.key.sameRecovery(as: key) else { return false }
+        return refused.count >= 3
+    }
+    func waiting(_ key: Key, now: ContinuousClock.Instant) -> Bool {
+        if exhausted(key) { return true }
+        guard let refused, refused.key.sameRecovery(as: key) else { return false }
+        return now < refused.until
+    }
+
+    enum Action { case restart, hold }
+    private var requested: Key?
+    mutating func request(_ key: Key) -> Action? {
+        guard requested?.sameRecovery(as: key) != true else { return nil }
+        defer { requested = key }
+        return requested?.note == key.note ? .hold : .restart
+    }
+
+    /// Empty selects no node. Nil means the configured node cannot safely be identified.
+    static func target(_ routed: String?, _ nodes: [(id: String, ip: String, name: String)]) -> String? {
+        guard var name = routed else { return "" }
+        if name.hasSuffix(".") { name.removeLast() }
+        guard !name.isEmpty else { return nil }
+        var found = nodes.filter { $0.ip == name || $0.id == name }
+        if found.isEmpty, !FilterServer.ipv4(name), !name.contains(":") {
+            let short = String(name.prefix { $0 != "." })
+            found = nodes.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame ||
+                                   $0.name.caseInsensitiveCompare(short) == .orderedSame }
+        }
+        guard found.count == 1, let id = found.first?.id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return id
     }
 }
 
@@ -880,6 +1052,7 @@ nonisolated struct TsRestore: Sendable {
     /// The node last confirmed ("" = none), and when; nil = not known (a call got no answer since).
     private(set) var confirmed: String?
     private var confirmedAt: ContinuousClock.Instant?
+    mutating func forgetConfirmation() { confirmed = nil; confirmedAt = nil }
     /// A call went unanswered this session: it may still land, whenever.
     private(set) var unresolved = false
     private(set) var lateUntil: ContinuousClock.Instant?
@@ -958,11 +1131,41 @@ nonisolated struct TsEnrolment: Sendable {
     static let lost: Duration = .seconds(60)
     static let tailscaleControl = "https://controlplane.tailscale.com"
 
+    struct Owner: Equatable, Sendable {
+        let watch: Int
+        let operation: Int
+        var identity: Int
+        let session: Date
+    }
+
+    struct Check: Sendable {
+        let owner: Owner
+        let episode: UUID
+        let id: String?
+
+        func owns(current: Owner?, scheduled: Owner?, episode: UUID?, id: String?, cancelled: Bool) -> Bool {
+            !cancelled && scheduled == owner && current == owner && episode == self.episode && id == self.id
+        }
+
+        /// The timer can carry its notice into its own marker clear, on the same watch and session.
+        func afterForgetting(current: Owner?, scheduled: Owner?, episode: UUID?, id: String?, cancelled: Bool) -> Owner? {
+            guard !cancelled, scheduled == owner, episode == self.episode, self.id != nil, id == nil else { return nil }
+            var expected = owner
+            expected.identity += 1
+            return current == expected ? current : nil
+        }
+    }
+
     /// Since when the enrolled identity, read back from the seal, has run without a contrary status; nil when it isn't.
     private(set) var restoredSince: ContinuousClock.Instant?
     private(set) var restoredId: String?
-    /// Since when Tailscale has wanted a login while enrolled.
+    private var restoredControl: String?
+    private(set) var keyEpisode: UUID?
+    /// Since when Tailscale has wanted a login while enrolled, or during its one existing retry.
     private(set) var needsLoginSince: ContinuousClock.Instant?
+    private var loginId: String?
+    private var loginControl: String?
+    private(set) var loginEpisode: UUID?
     /// The user was told once in this login episode.
     private(set) var told = false
 
@@ -981,19 +1184,35 @@ nonisolated struct TsEnrolment: Sendable {
     mutating func update(state: String, sealed: EngineWire.Tailscale.SealedIdentity?, enrolled: String?, hasKey: Bool, control: String?,
                          now: ContinuousClock.Instant) -> [Action] {
         var out: [Action] = []
-        if state != "NeedsLogin" { needsLoginSince = nil; told = false }
-        guard state == "Running" else {
-            restoredSince = nil; restoredId = nil
-            if state == "NeedsLogin", enrolled != nil, needsLoginSince == nil { needsLoginSince = now; out.append(.checkLogin) }
+        if state == "NeedsLogin", let enrolled {
+            if needsLoginSince == nil || loginId != enrolled || loginControl != control {
+                beginLogin(enrolled: enrolled, control: control, now: now)
+                out.append(.checkLogin)
+            }
+        } else if state != "NeedsLogin" || loginId != nil || loginControl != control {
+            needsLoginSince = nil; loginEpisode = nil; loginId = nil; loginControl = nil; told = false
+        }
+        guard state == "Running", let sealed, Self.sameControl(sealed.control, control) else {
+            clearRestored()
             return out
         }
-        guard let sealed, Self.sameControl(sealed.control, control) else { restoredSince = nil; restoredId = nil; return out }
         if sealed.id != enrolled { out.append(.enrol(sealed.id)) }
         if sealed.restored, sealed.id == enrolled, hasKey {
-            // Repeated statuses keep the first time: only a contrary one starts the wait over.
-            if restoredId != sealed.id { restoredId = sealed.id; restoredSince = now; out.append(.checkKey) }
-        } else { restoredSince = nil; restoredId = nil }
+            // Repeated statuses keep the first observation only for the same identity and controller.
+            if restoredId != sealed.id || restoredControl != control {
+                restoredId = sealed.id; restoredControl = control; restoredSince = now; keyEpisode = UUID()
+                out.append(.checkKey)
+            }
+        } else { clearRestored() }
         return out
+    }
+
+    private mutating func clearRestored() {
+        restoredId = nil; restoredControl = nil; restoredSince = nil; keyEpisode = nil
+    }
+
+    private mutating func beginLogin(enrolled: String?, control: String?, now: ContinuousClock.Instant) {
+        loginId = enrolled; loginControl = control; needsLoginSince = now; loginEpisode = UUID(); told = false
     }
 
     /// The key may go: [id] (still the enrolled one) has run, read back from the seal, for `keep`.
@@ -1012,8 +1231,7 @@ nonisolated struct TsEnrolment: Sendable {
     /// Enrolment was forgotten and the kept key is to enrol the node again: still wanting a login `lost` from now on, the
     /// user is told.
     mutating func retry(now: ContinuousClock.Instant) {
-        needsLoginSince = now
-        told = false
+        beginLogin(enrolled: nil, control: loginControl, now: now)
     }
 
     /// Nothing seen counts any more (the status watch closed, the engine changed).

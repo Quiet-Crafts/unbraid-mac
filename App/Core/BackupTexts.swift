@@ -20,6 +20,7 @@ nonisolated enum BackupTexts {
 
     static let footer = "A backup is one file, locked with a passphrase you choose. Provider sign-ins, your Tailscale sign-in and statistics are never in it."
     static let standIn = "Not available while your settings are held for the keychain or were saved by a newer unbraid"
+    static let unsupportedStandIn = "Not available while unbraid can’t use its settings."
     static let never = "Never in the file: provider sign-ins, your Tailscale sign-in, statistics. On another Mac, you sign in again after a restore."
     static let unrecoverable = "unbraid can't recover a forgotten passphrase"
     static let keysTitle = "Include server keys and passwords"
@@ -119,9 +120,76 @@ nonisolated enum BackupTexts {
     /// The keep switch's title, with the name the plan would give the kept profile.
     static func keepTitle(_ name: String?) -> String { "Keep my current setup as the profile \"\(name ?? Backup.previous)\"" }
 
+    /// Settings changes in the summary card, from the setup the restore will apply.
+    static func restoreWarnings(_ current: Setup, _ next: Setup, skipped: Backup.SkippedSites, keptRoutes: [String: String]) -> [String] {
+        var warnings: [String] = []
+        if skipped.ruleCount > 0 {
+            var endings = Array(skipped.endings.sorted().prefix(3))
+            let more = skipped.endings.count - endings.count
+            if more > 0 { endings.append("\(more) more") }
+            let list = endings.dropLast().joined(separator: ", ") + (endings.count > 1 ? " and " : "") + (endings.last ?? "")
+            let rules = skipped.ruleCount == 1 ? "1 website rule" : "\(skipped.ruleCount) website rules"
+            let shared = skipped.endings.count == 1 ? "a shared ending" : "\(skipped.endings.count) shared endings"
+            var note = "Restore will skip \(rules) for \(shared) (\(list))."
+            if skipped.blocked {
+                note += " An omitted rule blocked a shared ending in the backup. To block a specific site, add a Block rule for that site after restoring."
+            }
+            warnings.append(note)
+        }
+        if !current.prefs.directPing && next.prefs.directPing {
+            warnings.append("This restore allows ping over your normal connection when Direct is the default. The server sees your real address. Names may be looked up outside the VPN.")
+        }
+        if let note = filterChange(current.prefs.effectiveFilter.server, next.prefs.effectiveFilter.server) { warnings.append(note) }
+        if current.home.wg == nil, let home = next.home.wg {
+            let address = displayEndpoint(home.endpoint).map { " at \($0)" } ?? ""
+            warnings.append("This restore adds a Home WireGuard tunnel\(address).")
+        }
+        if current.disguiseMode("mullvad") == .shadowsocks, next.disguiseMode("mullvad") == nil,
+           current.routes.contains(where: { route in
+               guard !route.imported, route.loc.provider == "mullvad", let kept = next.route(keptRoutes[route.id] ?? route.id) else { return false }
+               return !kept.imported && kept.loc.provider == "mullvad"
+           }) {
+            warnings.append("Mullvad Disguise turns off.")
+        }
+        warnings += RestoreTraffic.ruleChanges(from: current.prefs.dnsRules, to: next.prefs.dnsRules).map(ruleChangeNote)
+        if current.prefs.tailnetDns != next.prefs.tailnetDns {
+            let change = next.prefs.tailnetDns ? "on" : "off"
+            warnings.append("This restore turns \(change) Use your tailnet's rules.")
+        }
+        return warnings
+    }
+
+    private static func filterChange(_ old: FilterServer?, _ new: FilterServer?) -> String? {
+        guard let new else { return nil } // Turning it off belongs with the other protection notes.
+        if let old, old.id == new.id, old.address == new.address, old.tls == new.tls, old.path == new.path, old.port == new.port { return nil }
+        let name: String
+        switch new.id {
+        case "nextdns": name = "\(new.name) profile \(new.path?.dropFirst() ?? "")"
+        case "own": name = new.address // A custom DoH path can contain a private token.
+        default: name = new.name
+        }
+        return old == nil ? "This restore adds \(name) as your DNS filter." : "Your DNS filter changes to \(name)."
+    }
+
+    /// Some older configs read any text before the port. Show only a hostname or IP address.
+    private static func displayEndpoint(_ endpoint: String) -> String? {
+        guard WgConf.validEndpoint(endpoint), let colon = endpoint.lastIndex(of: ":"),
+              let port = UInt16(endpoint[endpoint.index(after: colon)...]) else { return nil }
+        let host = endpoint[..<colon]
+        if host.hasPrefix("[") {
+            var ip = in6_addr()
+            guard inet_pton(AF_INET6, String(host.dropFirst().dropLast()), &ip) == 1 else { return nil }
+        } else {
+            guard host.utf8.count <= 253,
+                  host.wholeMatch(of: /[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*\.?/) != nil else { return nil }
+        }
+        return "\(host):\(port)"
+    }
+
     /// What else the restore does, each said only when it is true.
-    static func restoreNotes(_ plan: Backup.Plan, accounts: [String: String], tunnelUp: Bool) -> [String] {
-        var notes: [String] = []
+    static func restoreNotes(_ plan: Backup.Plan, accounts: [String: String], tunnelUp: Bool,
+                             includeSummaryWarnings: Bool = true, comparison: RestoreComparison? = nil) -> [String] {
+        var notes = includeSummaryWarnings ? plan.summaryWarnings : []
         let names = plan.needConfig.map { "\"\($0)\"" }
         if !names.isEmpty {
             let list = names.count < 2 ? names.joined() : names.dropLast().joined(separator: ", ") + " and " + names.last!
@@ -138,10 +206,39 @@ nonisolated enum BackupTexts {
         }
         if plan.dropsHome { notes.append("The Home WireGuard tunnel on this Mac is removed: this backup has none.") }
         notes += plan.weakens
+        // A detailed comparison can add these lines when the summary card isn't supplying them.
+        if let comparison, !comparison.ruleChanges.isEmpty {
+            notes += comparison.ruleChanges.map(ruleChangeNote).filter { !notes.contains($0) }
+            if !comparison.incomplete.isEmpty {
+                notes.append("unbraid couldn't check every route. Some traffic may take a different route after restoring.")
+            }
+        }
         if tunnelUp {
             notes.append(plan.protectionChanges ? "The kill switch or Connect on Demand setting changes, so the VPN restarts." : "The VPN reconnects for a moment.")
         }
         return notes
+    }
+
+    /// Android RestoreTraffic.kt, ruleChanges: one counted sentence per group, using its full list of endings.
+    /// A rule that changed says where it points now, and never that a server answered a name, which
+    /// nothing here has seen.
+    private static func ruleChangeNote(_ change: RestoreComparison.RuleChange) -> String {
+        let endings: [String]
+        let action: String
+        switch change {
+        case .added(let names):
+            endings = names
+            action = "added for "
+        case .removed(let names):
+            endings = names
+            action = "removed: "
+        case .changed(let names):
+            endings = names
+            action = "changed to another server or another tunnel: "
+        }
+        let list = endings.dropLast().joined(separator: ", ") + (endings.count > 1 ? " and " : "") + (endings.last ?? "")
+        let count = endings.count
+        return "\(count) DNS \(count == 1 ? "rule" : "rules") \(action)\(list)."
     }
 
     /// The notice once restored: on the sign-in page (nothing to connect through yet) it says what comes next.

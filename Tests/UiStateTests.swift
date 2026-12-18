@@ -2,6 +2,42 @@ import XCTest
 
 /// Small pieces of app state that the views and the quit sequence rely on.
 final class UiStateTests: XCTestCase {
+    func testViaMarkColumnFitsTheWidestVisibleMark() {
+        for height: CGFloat in [12, 13] {
+            XCTAssertNil(Slash.columnWidth(for: [Bool](), height: height) { $0 })
+            XCTAssertNil(Slash.columnWidth(for: [false, false], height: height) { $0 })
+            let common = Slash.width(height: height, via: true)
+            XCTAssertGreaterThan(common, Slash.width(height: height, via: false))
+            XCTAssertEqual(Slash.columnWidth(for: [false, true], height: height) { $0 }, common)
+            XCTAssertEqual(Slash.columnWidth(for: [true, false], height: height) { $0 }, common)
+        }
+    }
+
+    func testViaMarkGeometryKeepsTwoDistinctBars() {
+        let cases: [(height: CGFloat, bar: CGFloat, angle: CGFloat)] = [
+            (12, 3, 18), (13, 3, 18), (17, 3.4, 18), (18, 3.6, 18), (10.08, 3.84, 22),
+        ]
+        for item in cases {
+            let radians = item.angle * .pi / 180
+            let separation = DoubleSlash.separation(height: item.height, barWidth: item.bar)
+            let width = DoubleSlash.width(height: item.height, barWidth: item.bar, angle: item.angle)
+            XCTAssertGreaterThanOrEqual(width, separation + item.bar * cos(radians) + item.height * sin(radians))
+            for scale: CGFloat in [1, 2] {
+                XCTAssertGreaterThanOrEqual((separation * cos(radians) - item.bar) * scale, 2 * scale)
+            }
+        }
+        XCTAssertEqual(Slash.width(height: 12, via: false), 6)
+        XCTAssertLessThanOrEqual(Slash.width(height: 12, via: true), 16)
+        XCTAssertLessThan(Slash.width(height: 17, via: true) + 4, 20)
+
+        let via = Route(id: "home", via: "entry")
+        let native = Route(id: "native", viaNative: true)
+        XCTAssertEqual(Setup(routes: [via, native]).viaMarks, ["home"])
+        XCTAssertFalse(Route(id: DIRECT, via: "entry").viaMark)
+        XCTAssertFalse(Route(id: BLOCK, via: "entry").viaMark)
+    }
+
+
     func testSidebarUsesPageBlurOnlyForDarkSeeThroughGround() {
         for dark in [false, true] {
             for (preset, wash, solidity) in [("Standard", 1.0, 0.0), ("Frosted", 0.85, 0.0), ("Clear", 0.70, 0.0), ("Solid", 1.0, 1.0)] {
@@ -162,6 +198,96 @@ final class UiStateTests: XCTestCase {
         XCTAssertEqual(ViaField(ViaChoice(entry: amsterdam.id), setup: setup, pending: exit).title, "Netherlands · Amsterdam · Nord · ams")
     }
 #endif
+
+    func testDefaultRouteCountSeparatesInstalledChosenAndMissing() throws {
+        var setup = Setup()
+        setup.defaultRoute = DIRECT
+        setup.apps = ["chosen": DIRECT, "system-chosen": DIRECT, "elsewhere": BLOCK, "missing": DIRECT,
+                      "missing-elsewhere": BLOCK, "not-in-list": DIRECT]
+        let apps = [
+            AppInfo(id: "inherited", name: "", path: "", system: false),
+            AppInfo(id: "chosen", name: "", path: "", system: false),
+            AppInfo(id: "system-chosen", name: "", path: "", system: true),
+            AppInfo(id: "system-hidden", name: "", path: "", system: true),
+            AppInfo(id: "elsewhere", name: "", path: "", system: false),
+            AppInfo(id: "missing", name: "", path: "", system: false, missing: true),
+            AppInfo(id: "missing-elsewhere", name: "", path: "", system: false, missing: true),
+            AppInfo(id: "missing-unassigned", name: "", path: "", system: false, missing: true),
+        ]
+        let count = try XCTUnwrap(DefaultRouteAppCount(apps, in: setup, loaded: true))
+        XCTAssertEqual(count.installed, 3)
+        XCTAssertEqual(count.chosen, 2)
+        XCTAssertEqual(count.missing, 1)
+        XCTAssertEqual(DefaultRouteAppCount.badge(count, sites: 2), "3 · 2")
+        XCTAssertEqual(DefaultRouteAppCount.detail(count, sites: 2),
+                       ["3 installed apps · 2 chose this route · 1 follows the default",
+                        "1 app isn’t installed on this Mac", "2 websites"])
+        setup.defaultRoute = BLOCK
+        let changed = try XCTUnwrap(DefaultRouteAppCount(apps, in: setup, loaded: true))
+        XCTAssertEqual(changed.installed, 2)
+        XCTAssertEqual(changed.chosen, 1)
+        XCTAssertEqual(changed.missing, 1)
+    }
+
+    func testDefaultRouteCountKeepsUnknownDistinctFromZeroAndKeepsSites() throws {
+        var setup = Setup()
+        setup.apps = ["missing": setup.defaultRoute, "another": setup.defaultRoute]
+        let missing = [
+            AppInfo(id: "missing", name: "", path: "", system: false, missing: true),
+            AppInfo(id: "another", name: "", path: "", system: false, missing: true),
+        ]
+        let unknown = DefaultRouteAppCount(missing, in: setup, loaded: false)
+        XCTAssertNil(unknown)
+        XCTAssertNil(DefaultRouteAppCount.badge(unknown, sites: 0))
+        XCTAssertEqual(DefaultRouteAppCount.badge(unknown, sites: 1), "1 website")
+        XCTAssertEqual(DefaultRouteAppCount.detail(unknown, sites: 2), ["2 websites"])
+        let count = try XCTUnwrap(DefaultRouteAppCount(missing, in: setup, loaded: true))
+        XCTAssertEqual(DefaultRouteAppCount.badge(count, sites: 0), "0")
+        XCTAssertEqual(DefaultRouteAppCount.detail(count, sites: 1),
+                       ["0 installed apps · 0 chose this route · 0 follow the default",
+                        "2 apps aren’t installed on this Mac", "1 website"])
+        let empty = try XCTUnwrap(DefaultRouteAppCount([], in: setup, loaded: true))
+        XCTAssertNil(empty.missingText)
+        let inherited = AppInfo(id: "another-app", name: "", path: "", system: false)
+        XCTAssertEqual(DefaultRouteAppCount([inherited], in: setup, loaded: true)?.breakdown,
+                       "1 installed app · 0 chose this route · 1 follows the default")
+    }
+
+    func testHomeCardKeepsSingleNetworkIdentity() {
+        var h = Home()
+        XCTAssertTrue(homeRows(home: h).isEmpty)
+        h.tailscale = true
+        h.subnets = ["10.0.0.0/24"]
+        XCTAssertEqual(homeRows(home: h), [.tailscale(subnets: h.subnets, domain: nil)])
+        h = Home()
+        h.wg = WgPeer(name: "Home", privateKey: "", address: [], publicKey: "",
+                      endpoint: "[2001:db8::1]:51820", allowedIps: [])
+        XCTAssertEqual(homeRows(home: h), [.wireGuard(host: "2001:db8::1", networks: [])])
+    }
+
+    func testHomeNetworksKeepTheirOwnRanges() {
+        var h = Home()
+        XCTAssertTrue(homeRows(home: h).isEmpty)
+        h.subnets = ["10.0.0.0/24"]
+        h.tsSuffix = "example.ts.net"
+        h.wg = WgPeer(name: "Home", privateKey: "", address: ["192.168.10.2/24"], publicKey: "",
+                      endpoint: "home.example:51820", allowedIps: ["0.0.0.0/0", "172.16.0.3/24", "172.16.0.0/24"])
+        let wire = HomeNetwork.wireGuard(host: "home.example", networks: ["172.16.0.0/24"])
+        XCTAssertEqual(homeRows(home: h), [wire])
+        h.tailscale = true
+        let tail = HomeNetwork.tailscale(subnets: ["10.0.0.0/24"], domain: "example.ts.net")
+        XCTAssertEqual(homeRows(home: h), [tail, wire])
+        h.wg?.allowedIps = ["0.0.0.0/0"]
+        XCTAssertEqual(homeRows(home: h), [tail, .wireGuard(host: "home.example", networks: ["192.168.10.0/24"])])
+        h.wg = nil
+        XCTAssertEqual(homeRows(home: h), [tail])
+        h.tsControlUrl = "https://headscale.example"
+        XCTAssertEqual(homeRows(home: h), [.tailscale(subnets: h.subnets, domain: nil)])
+        h.tsSuffixConfirmed = true
+        XCTAssertEqual(homeRows(home: h), [tail])
+        h.tailscale = false
+        XCTAssertTrue(homeRows(home: h).isEmpty)
+    }
 
     func testTailscaleStatesAreNamedOnce() {
         XCTAssertNil(TailscaleStatus(nil))

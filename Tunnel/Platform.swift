@@ -21,6 +21,7 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
 
     /// The user whose engine this is: its Tailscale identity is theirs alone.
     private let owner: uid_t
+    let output: EngineOutput
     /// The tailnet's search domain for the tunnel's resolver ("" for none), set with each configuration before the engine
     /// opens the tun.
     private let search = Mutex("")
@@ -31,9 +32,10 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     /// Under stateLock.
     private var tracker: TailscaleIdentity.Tracker
 
-    init(_ tunnel: PacketTunnelProvider, owner: uid_t) {
+    init(_ tunnel: PacketTunnelProvider, owner: uid_t, output: EngineOutput) {
         self.tunnel = tunnel
         self.owner = owner
+        self.output = output
         tracker = .init(owner: owner)
     }
     deinit { monitor?.cancel() }
@@ -138,7 +140,8 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
             }
             monitor.start(queue: queue)
         }
-        first.wait()
+        // Bounded like the settings wait: the first path update normally comes at once; never hold the engine queue.
+        if first.wait(timeout: .now() + 5) == .timedOut { Log.error("tunnel: no first network path update in 5 s") }
     }
 
     private func push(_ l: LibboxInterfaceUpdateListenerProtocol, _ now: Pushed, _ generation: Int) {
@@ -340,7 +343,10 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     func setSystemProxyEnabled(_ isEnabled: Bool) throws {}
     func connectSSHAgent(_ ret0_: UnsafeMutablePointer<Int32>?) throws { throw Fail("Unsupported") }
     func triggerNativeCrash() throws {}
-    func writeDebugMessage(_ message: String?) { Log.info("engine", detail: Redact.clean(message)) }
+    func writeDebugMessage(_ message: String?) {
+        guard let detail = output.trace(Redact.clean(message)) else { return }
+        Log.info("engine", detail: detail)
+    }
 
     // MARK: Helpers
 
@@ -355,12 +361,17 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     }
 
     /// Blocks an engine thread on a completion-handler API (the engine calls in synchronously).
+    /// Bounded and abortable (`CompletionWait`): a stop during a start must not hold the engine queue for good.
     private func wait(_ f: (@escaping @Sendable (Error?) -> Void) -> Void) throws {
-        let done = DispatchSemaphore(value: 0)
-        nonisolated(unsafe) var failure: Error?
-        f { failure = $0; done.signal() }
-        done.wait()
-        if let failure { throw failure }
+        let pending = CompletionWait()
+        let owner = tunnel
+        owner?.settingsWait.withLock { $0 = pending }
+        defer { owner?.settingsWait.withLock { if $0 === pending { $0 = nil } } }
+        // This provider's stop asked for since its start: nothing to wait for (checked after registering, so a stop in
+        // between either sees the wait and aborts it or is seen here).
+        if owner?.stopAsked.withLock({ $0 }) == true { throw CompletionWait.Aborted() }
+        f { pending.complete($0) }
+        try pending.wait(timeout: .seconds(8))
     }
 }
 

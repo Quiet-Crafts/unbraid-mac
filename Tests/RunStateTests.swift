@@ -1,6 +1,57 @@
 import XCTest
 
 final class RunStateTests: XCTestCase {
+    func testLocalTailscaleNameChangesOnlyEffectiveRevision() throws {
+        for active in [false, true] {
+            var legacy = Setup()
+            legacy.home.tailscale = active
+            let portable = JSONEncoder()
+            portable.outputFormatting = [.sortedKeys]
+            let data = try portable.encode(legacy)
+            let legacyHash = Running.fingerprint(String(decoding: data, as: UTF8.self))
+            XCTAssertEqual(RunState.revision(legacy), legacyHash)
+            XCTAssertEqual(Running.digest(legacy), legacyHash)
+            var defaultName = legacy
+            defaultName.localTailscaleName = "unbraid"
+            XCTAssertEqual(RunState.revision(defaultName), legacyHash)
+            XCTAssertEqual(Running.digest(defaultName), legacyHash)
+
+            var changed = legacy
+            changed.localTailscaleName = "synthetic-node"
+            XCTAssertEqual(RunState.revision(changed) != legacyHash, active)
+            XCTAssertEqual(Running.digest(changed) != legacyHash, active)
+        }
+    }
+
+    /// The new app can still notice that an older reader dropped the name: the setup an older build would have run
+    /// (same bytes without the name) never has the revision of the named one while Tailscale is on.
+    func testSetupWithTheNameDroppedIsNotTakenForTheNamedApplied() throws {
+        var named = Setup()
+        named.home.tailscale = true
+        named.localTailscaleName = "synthetic-node"
+        let bytes = try Setup.trustedEncoder(includeProfileSalt: true).encode(named)
+        // A named setup is format 11 (D-8c): a reader that can't keep the name refuses it instead of dropping it.
+        XCTAssertThrowsError(try SavedDecoding.$strict.withValue(true) { try JSONDecoder().decode(Setup.self, from: bytes) })
+        var dropped = named
+        dropped.localTailscaleName = nil
+        XCTAssertNotEqual(RunState.revision(dropped), RunState.revision(named))
+        let droppedDigest = try XCTUnwrap(Running.digest(dropped))
+        let namedDigest = try XCTUnwrap(Running.digest(named))
+        XCTAssertNotEqual(droppedDigest, namedDigest)
+    }
+
+    func testLocalTailscaleNameCannotResealAnOlderPause() {
+        var applied = Setup()
+        applied.home.tailscale = true
+        var desired = applied
+        desired.localTailscaleName = "synthetic-node"
+        XCTAssertFalse(Running.maySealPausedHostname(applied, desired: desired))
+        XCTAssertFalse(Running.maySealPausedHostname(desired, desired: applied))
+        XCTAssertTrue(Running.maySealPausedHostname(desired, desired: desired))
+        applied.home.tailscale = false
+        XCTAssertTrue(Running.maySealPausedHostname(applied, desired: desired))
+    }
+
     func testMacOSTurnOffHasItsOwnStatus() {
         XCTAssertEqual(RunState.OffStatus(error: RunState.macOSTurnOffBanner).title, "Turned off by macOS")
     }

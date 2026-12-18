@@ -14,6 +14,18 @@ nonisolated enum SiteMatch {
         return sites.filter { h == $0 || h.hasSuffix("." + $0) }.max { $0.count < $1.count }
     }
 
+    enum Attribution: Equatable, Sendable {
+        case dnsRule(ending: String)
+        case website(String)
+    }
+
+    /// An answering DNS rule takes precedence over a website. Nil leaves the traffic with the app that opened it.
+    static func attribution(_ host: String, sites: some Collection<String>,
+                            ruleEndings: some Collection<String>) -> Attribution? {
+        if let ending = match(host, ruleEndings) { return .dnsRule(ending: ending) }
+        return match(host, sites).map(Attribution.website)
+    }
+
     /// The name a connection goes to, as the engine's own rules read it: the name the engine found for it (sniffed, or
     /// mapped back from an address) when there is one, else its destination when that is a name. A connection to a
     /// stand-in address is the second kind: the engine puts the name it answered in the destination and leaves the

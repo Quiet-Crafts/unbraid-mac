@@ -67,6 +67,31 @@ final class ProfilesTests: XCTestCase {
                           ProfileGeneration.value(setup, accounts: ["a": "x", "b": "y"]))
     }
 
+    func testWidgetGenerationAcceptsAnExplicitlyOffTailnetDNSSwitch() {
+        var setup = Setup()
+        setup.profileSalt = UUID().uuidString
+        let original = ProfileGeneration.value(setup, accounts: [:])
+        setup.prefs.tailnetDns = false
+        let off = ProfileGeneration.value(setup, accounts: [:])
+        XCTAssertEqual(off.count, 64)
+        XCTAssertNotEqual(off, original)
+    }
+
+    func testWidgetGenerationAcceptsSavedTailnetDNS() throws {
+        var setup = Setup()
+        setup.profileSalt = UUID().uuidString
+        let original = ProfileGeneration.value(setup, accounts: [:])
+        // A copy with routes is saved and changes the generation; a route-less one isn't saved (f66d6e4), so it doesn't.
+        setup.home.tsDns = try XCTUnwrap(TsDns.parse(
+            #"{"available":true,"controlURL":"https://controlplane.tailscale.com","routes":[{"domain":"lab.example","resolvers":[]}]}"#))
+        let withCopy = ProfileGeneration.value(setup, accounts: [:])
+        XCTAssertEqual(withCopy.count, 64)
+        XCTAssertNotEqual(withCopy, original)
+        setup.home.tsDns = try XCTUnwrap(TsDns.parse(
+            #"{"available":true,"controlURL":"https://controlplane.tailscale.com","routes":[]}"#))
+        XCTAssertEqual(ProfileGeneration.value(setup, accounts: [:]), original)
+    }
+
     func testSaveSwitchRenameForgetAndMove() {
         var s = Setup()
         s.saveAs("Home")

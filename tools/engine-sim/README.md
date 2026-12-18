@@ -1,7 +1,7 @@
 # The engine simulator: the Mac's closest thing to an emulator
 
 A Mac app has no Android-style emulator, and the owner's Mac runs his own app and his own VPN. This runs the engine the
-app ships (`~/Development/unbraid-mac-deps/sing-box-cli-mac`, the same build `ProviderFixtures.engine()` checks the stamp
+app ships (`~/Development/unbraid/mac-deps/sing-box-cli-mac`, the same build `ProviderFixtures.engine()` checks the stamp
 of) on the configuration the app's own `Compiler.compile` makes for a realistic setup, sends **real** traffic through it
 — `curl` for connections, `dig` for lookups — and reads the engine's debug log back to say where each one went.
 
@@ -14,7 +14,7 @@ device on it, or at the internet.
 ## Running it
 
 ```
-UNBRAID_SING_BOX=$HOME/Development/unbraid-mac-deps/sing-box-cli-mac \
+UNBRAID_SING_BOX=$HOME/Development/unbraid/mac-deps/sing-box-cli-mac \
   xcodebuild -project unbraid.xcodeproj -scheme UnbraidTests -only-testing:UnbraidTests/EngineSimTests test
 ```
 

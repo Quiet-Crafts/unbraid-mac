@@ -20,17 +20,18 @@ B=/tmp/unbraid-kyber
 mkdir -m 700 "$B" 2>/dev/null || { echo "$B exists: another build is running (or one was killed: remove it)"; exit 1; }
 trap 'rm -rf "$B"' EXIT
 mkdir "$B/src" "$B/out" "$B/headers"
-cp "$ROOT"/tools/kyber/{go.mod,go.sum,kem.go,export.go} "$B/src/"
+cp "$ROOT"/tools/kyber/{go.mod,go.sum,kem.go,export.go,kem_test.go} "$B/src/"
 cp "$ROOT"/tools/kyber/unbraid_kyber.h "$ROOT"/tools/kyber/module.modulemap "$B/headers/"
 # ZERO_AR_DATE: libtool would stamp the archive's symbol table with the time of the build.
-export GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=readonly GOWORK=off GOSUMDB=sum.golang.org \
+export GOTOOLCHAIN=go1.26.12 GOFLAGS=-mod=readonly GOWORK=off GOSUMDB=sum.golang.org \
   GOPROXY=https://proxy.golang.org,direct GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY= ZERO_AR_DATE=1 \
   CGO_ENABLED=1 CC="$CC" SDKROOT="$SDK" GOBIN="$B/bin"
 cd "$B/src"
 go mod verify
 # The module's own test (round trip, bad input rejected) runs first, on this machine's architecture.
 CGO_CFLAGS="-mmacosx-version-min=$MINOS -isysroot $SDK" CGO_LDFLAGS="-mmacosx-version-min=$MINOS -isysroot $SDK" \
-  go test -count=1 ./... > "$B/test.log" 2>&1 || { cat "$B/test.log"; echo "the Kyber module's test failed"; exit 1; }
+  go test -v -count=1 ./... > "$B/test.log" 2>&1 || { cat "$B/test.log"; echo "the Kyber module's test failed"; exit 1; }
+grep -q '^--- PASS: TestKyberRoundTrip ' "$B/test.log" || { echo "the Kyber round-trip test did not run"; exit 1; }
 SLICES=()
 for pair in arm64:arm64 amd64:x86_64; do
   goarch=${pair%%:*} arch=${pair##*:}

@@ -2,6 +2,33 @@ import XCTest
 
 /// What a backup holds, how it is checked before anything changes, and how a restore merges it into this Mac's setup.
 final class BackupTests: XCTestCase {
+    func testRestorePreservesLocalTailscaleNameWithoutExportingIt() throws {
+        var original = full()
+        let currentName = "synthetic-current"
+        let exportedName = "synthetic-export"
+        original.localTailscaleName = exportedName
+        var current = original
+        current.localTailscaleName = currentName
+        let created = Date(timeIntervalSince1970: 0)
+        var unnamed = original
+        unnamed.localTailscaleName = nil
+        for keys in [false, true] {
+            let backup = Backup.export(original, app: "fixture", created: created, keys: keys, localRules: false)
+            XCTAssertFalse(backup.isEmpty)
+            XCTAssertEqual(backup, Backup.export(unnamed, app: "fixture", created: created, keys: keys, localRules: false))
+            XCTAssertNil(try Backup.read(backup, localRules: false).setup.localTailscaleName)
+            XCTAssertNil(Backup.contents(original, keys: keys).localTailscaleName)
+            XCTAssertFalse(text(original, keys: keys).contains(exportedName))
+            let forged = try edited(original, keys: keys) { $0["localTailscaleName"] = exportedName }
+            let content = try Backup.read(forged)
+            for keep in [false, true] {
+                XCTAssertEqual(Backup.restored(onto: current, from: content, keepPrevious: keep, now: .now).localTailscaleName, currentName)
+                XCTAssertNil(Backup.restored(onto: Setup(), from: content, keepPrevious: keep, now: .now).localTailscaleName)
+            }
+        }
+        XCTAssertEqual(ProfileGeneration.value(original, accounts: [:]), ProfileGeneration.value(unnamed, accounts: [:]))
+    }
+
     private let key = String(repeating: "A", count: 42) + "E="
     private let peerKey = String(repeating: "B", count: 42) + "E="
     private let psk = String(repeating: "C", count: 42) + "E="
@@ -66,6 +93,36 @@ final class BackupTests: XCTestCase {
     }
 
     // MARK: Round trip
+
+    func testNewKeyMenuSelectionSurvivesBackupRestore() throws {
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        var original = Setup()
+        original.opts = ["ivpn": ["port": "auto"]]
+        let baseline = Backup.export(original, app: "1.2.0", created: date, keys: false)
+        NewKeyMenu.save(.oneWeek, for: "ivpn", in: &original)
+        NewKeyMenu.save(.never, for: "airvpn", in: &original)
+        XCTAssertEqual(Backup.export(original, app: "1.2.0", created: date, keys: false), baseline)
+        XCTAssertEqual(original.renewalInterval(for: "ivpn"), .oneWeek)
+        XCTAssertEqual(original.renewalInterval(for: "airvpn"), .never)
+        let old = try Backup.read(baseline)
+        XCTAssertEqual(old.setup.opts, original.opts)
+        XCTAssertEqual(Backup.export(old.setup, app: "1.2.0", created: date, keys: false), baseline)
+
+        NewKeyMenu.save(.never, for: "ivpn", in: &original)
+        NewKeyMenu.save(.twoWeeks, for: "airvpn", in: &original)
+        for keys in [false, true] {
+            let plain = Backup.export(original, app: "1.2.0", created: date, keys: keys)
+            let file = try BackupFile.seal(plain, passphrase: "fixture phrase", logN: 10, r: 8, p: 1)
+            let content = try Backup.read(BackupFile.open(file, passphrase: "fixture phrase"))
+            let restored = Backup.restored(onto: Setup(), from: content, keepPrevious: false, now: date)
+            XCTAssertEqual(restored.opts, original.opts)
+            XCTAssertEqual(restored.renewalInterval(for: "ivpn"), .never)
+            XCTAssertEqual(restored.renewalInterval(for: "airvpn"), .twoWeeks)
+        }
+        let reset = Backup.restored(onto: original, from: old, keepPrevious: false, now: date)
+        XCTAssertEqual(reset.renewalInterval(for: "ivpn"), .oneWeek)
+        XCTAssertEqual(reset.renewalInterval(for: "airvpn"), .never)
+    }
 
     func testRoundTripThroughASealedFile() throws {
         let s = full()
@@ -504,10 +561,14 @@ final class BackupTests: XCTestCase {
             "1 app and 1 website go from a VPN route to Direct.", "1 app that is blocked now won't be.", "1 website that is blocked now won't be.",
         ])
         XCTAssertEqual(Backup.weakens(weaker, here), [])
+        let adds = Backup.plan(onto: weaker, from: try read(here), keepPrevious: false, now: .now, judge: false)
+        XCTAssertTrue(BackupTexts.restoreNotes(adds, accounts: [:], tunnelUp: false).contains("This restore adds AdGuard DNS as your DNS filter."))
         XCTAssertEqual(Backup.weakens(here, here), [])
         var filter = here
         filter.prefs.filter = Filter(id: "quad9", routes: true)
-        XCTAssertEqual(Backup.weakens(here, filter), ["The DNS filter changes to another server."])
+        XCTAssertEqual(Backup.weakens(here, filter), [])
+        let changes = Backup.plan(onto: here, from: try read(filter), keepPrevious: false, now: .now, judge: false)
+        XCTAssertTrue(BackupTexts.restoreNotes(changes, accounts: [:], tunnelUp: false).contains("Your DNS filter changes to Quad9."))
         filter.prefs.filter = Filter(id: "adguard", routes: false, direct: true)
         XCTAssertEqual(Backup.weakens(here, filter), ["The default route, 3 apps and 1 website lose the DNS filter."])
         // App by app: a Direct app the filter covers now, and won't.
@@ -624,7 +685,7 @@ final class BackupTests: XCTestCase {
         let cases: [(String, (inout Setup) -> Void)] = [
             ("kill switch off", { $0.prefs.killLevel = .off }), ("kill switch home to internet", { $0.prefs.killLevel = .internet }),
             ("connect on demand off", { $0.prefs.alwaysOn = false }), ("filter off", { $0.prefs.filter = Filter() }),
-            ("filter another server", { $0.prefs.filter.id = "adguard" }), ("filter no longer on routes", { $0.prefs.filter.routes = false }),
+            ("filter no longer on routes", { $0.prefs.filter.routes = false }),
             ("filter no longer for Direct apps", { $0.prefs.filter.directApps = false }),
             ("filter no longer for one app", { $0.prefs.filter.apps = ["org.example.c": false] }),
             ("filter off for an app that inherited it", { $0.prefs.filter.apps["org.example.z"] = false }),
@@ -640,6 +701,9 @@ final class BackupTests: XCTestCase {
         ]
         let unsaid = cases.filter { name, change in Backup.weakens(here, here.with(change)).isEmpty }.map(\.0)
         XCTAssertEqual(unsaid, [])
+        let otherServer = try read(here.with { $0.prefs.filter.id = "adguard" })
+        let plan = Backup.plan(onto: here, from: otherServer, keepPrevious: false, now: .now, judge: false)
+        XCTAssertTrue(BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false).contains("Your DNS filter changes to AdGuard DNS."))
         // The filter's Direct switch covers the default route when that is Direct: no traffic here goes so, so turning it
         // off changes nothing; with a Direct default it is said.
         XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter.direct = false }), [])
@@ -698,6 +762,232 @@ final class BackupTests: XCTestCase {
         let start = ContinuousClock.now
         XCTAssertNoThrow(try Backup.valid(same))
         XCTAssertLessThan(ContinuousClock.now - start, .seconds(20))
+    }
+
+    func testTailnetDNSSnapshotNeverEntersBackup() throws {
+        let report = #"{"available":true,"controlURL":"https://controlplane.tailscale.com","tailnet":"lab","selfUser":"fixture","routes":[{"domain":"lab.example","resolvers":[]}]}"#
+        var setup = full()
+        setup.home.tsDns = try XCTUnwrap(TsDns.parse(report))
+        let date = Date(timeIntervalSince1970: 0)
+        for keys in [false, true] {
+            let plain = Backup.export(setup, app: "fixture", created: date, keys: keys)
+            XCTAssertFalse(String(decoding: plain, as: UTF8.self).contains("tsDns"))
+            XCTAssertNil(try Backup.read(plain).setup.home.tsDns)
+            XCTAssertEqual(plain, Backup.export(full(), app: "fixture", created: date, keys: keys))
+
+            let snapshot = try Setup.localRulesEncoder(trusted: false).encode(setup.home)
+            let home = try XCTUnwrap(JSONSerialization.jsonObject(with: snapshot) as? [String: Any])
+            let injected = try edited(full(), keys: keys) { mac in
+                mac["home"] = home
+                mac["version"] = 11
+            }
+            XCTAssertEqual(failure { try Backup.read(injected) }, .damaged)
+        }
+    }
+
+    func testSettingsBackupRoundTripsDNSPolicyWithoutTheDeviceCopy() throws {
+        let report = #"{"available":true,"controlURL":"https://controlplane.tailscale.com","routes":[]}"#
+        let rule = DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)
+        var setup = full()
+        setup.home.tsDns = try XCTUnwrap(TsDns.parse(report))
+        setup.prefs.dnsRules = [rule]
+        setup.prefs.tailnetDns = false
+
+        let url = FileManager.default.temporaryDirectory.appending(path: "unbraid-\(UUID().uuidString).unbraidbackup")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try BackupFile.save(setup, app: "1.4.9", keys: true, passphrase: "fixture", to: url, passwords: [:])
+        let file = try BackupFile.readChosen(url)
+        let content = try Backup.unlock(file, passphrase: "fixture").get()
+        XCTAssertEqual(content.setup.prefs.dnsRules, [rule])
+        XCTAssertFalse(content.setup.prefs.tailnetDns)
+        XCTAssertNil(content.setup.home.tsDns)
+        XCTAssertNil(Backup.plan(onto: Setup(), from: content, keepPrevious: false, now: .now).setup.home.tsDns)
+
+        setup.prefs.dnsRules = []
+        for keys in [false, true] {
+            let plain = Backup.export(setup, app: "1.4.9", created: .now, keys: keys)
+            let back = try Backup.read(plain)
+            XCTAssertFalse(back.setup.prefs.tailnetDns)
+            XCTAssertTrue(back.setup.prefs.dnsRules.isEmpty)
+            XCTAssertNil(back.setup.home.tsDns)
+            XCTAssertEqual(failure { try Backup.read(plain, localRules: false) }, .newer)
+        }
+    }
+
+    func testPendingTailnetDNSOffCannotBeDroppedFromABackup() throws {
+        var setup = full()
+        var before = setup.prefs
+        before.tailnetDns = false
+        setup.pendingSwitch = ProfileSwitch(id: UUID(), target: "Work", when: .now,
+                                            switched: Profile(name: "Work", defaultRoute: "nl"), beforePrefs: before)
+        XCTAssertTrue(Backup.export(setup, app: "1.4.9", created: .now, keys: false).isEmpty)
+
+        let pending: [String: Any] = ["id": "00000000-0000-4000-8000-000000000001", "target": "Work", "when": 0,
+                                      "switched": ["name": "Work", "defaultRoute": "nl"],
+                                      "beforePrefs": ["tailnetDns": false]]
+        let plain = try edited(full()) { mac in
+            mac["version"] = 11
+            mac["pendingSwitch"] = pending
+        }
+        XCTAssertEqual(failure { try Backup.read(plain, localRules: true) }, .damaged)
+    }
+
+    func testUnsupportedDNSRulesCannotBecomeRestoreContent() throws {
+        let rule = ["names": "lab", "server": "192.0.2.1", "via": "wg"]
+        let switchBase: [String: Any] = [
+            "id": "00000000-0000-4000-8000-000000000001", "target": "Lab", "when": 0,
+            "switched": ["name": "Lab", "defaultRoute": "DIRECT"],
+        ]
+        let cases: [[String: Any]] = [
+            ["prefs": ["dnsRules": [rule]]],
+            ["prefs": ["dnsRules": NSNull()]],
+            ["home": ["tsDns": ["routes": [["names": "tail.example", "servers": [] as [Any]]]]]],
+            ["home": ["tsDns": ["routes": NSNull()]]],
+            ["home": ["tsDns": ["routes": "malformed"]]],
+            ["pendingSwitch": switchBase.merging(["beforePrefs": ["dnsRules": [rule]]]) { _, proposed in proposed }],
+            ["pendingSwitch": switchBase.merging(["switchedPrefs": ["dnsRules": [rule]]]) { _, proposed in proposed }],
+        ]
+        func inject(_ fields: [String: Any], into mac: inout [String: Any]) {
+            for (name, value) in fields {
+                if let newKeys = value as? [String: Any], let original = mac[name] as? [String: Any] {
+                    mac[name] = original.merging(newKeys) { _, value in value }
+                } else {
+                    mac[name] = value
+                }
+            }
+        }
+        for keys in [false, true] {
+            for fields in cases {
+                for tag in [nil, 2, "broken", NSNull()] as [Any?] {
+                    let bytes = try edited(full(), keys: keys) { mac in
+                        mac["version"] = tag
+                        inject(fields, into: &mac)
+                    }
+                    XCTAssertEqual(failure { try Backup.read(bytes) }, .damaged)
+                }
+                // Compatibility errors for actual newer formats retain their established classification.
+                let newer = try edited(full(), keys: keys) { mac in
+                    mac["version"] = 11
+                    inject(fields, into: &mac)
+                }
+                XCTAssertEqual(failure { try Backup.read(newer, localRules: false) }, .newer)
+            }
+            let accepted = try edited(full(), keys: keys) { mac in
+                inject(["prefs": ["dnsRules": [] as [Any]], "home": ["tsDns": ["routes": [] as [Any]]]], into: &mac)
+            }
+            XCTAssertNoThrow(try Backup.read(accepted))
+        }
+    }
+
+    /// A backup never holds a pending profile switch: rules kept only there would be dropped, so neither projection
+    /// writes anything rather than an older-looking backup without them.
+    func testRulesKeptOnlyByAPendingSwitchAreNeverDroppedFromABackup() throws {
+        var prefs = full().prefs
+        prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)]
+        for place in ["before", "switched"] {
+            var s = full()
+            s.pendingSwitch = ProfileSwitch(id: UUID(), target: "Work", when: .now, switched: Profile(name: "Work", defaultRoute: "nl"),
+                                            beforePrefs: place == "before" ? prefs : nil, switchedPrefs: place == "switched" ? prefs : nil)
+            XCTAssertTrue(s.pendingHoldsFormat11DNS)
+            for keys in [false, true] {
+                for localRules in [false, true] {
+                    XCTAssertTrue(Backup.export(s, app: "1.2.0", created: .now, keys: keys, localRules: localRules).isEmpty, "\(place) \(keys) \(localRules)")
+                }
+            }
+        }
+    }
+
+    /// The reader mirrors the export: a format-11 backup with rules a pending switch keeps is refused, since a restore
+    /// never keeps a pending switch and would drop them without a word.
+    func testABackupWithRulesOnlyAPendingSwitchKeepsIsRefused() throws {
+        let rule: [String: Any] = ["names": "lab.example", "server": "192.168.178.53", "via": "wg"]
+        let base: [String: Any] = ["id": "00000000-0000-4000-8000-000000000001", "target": "Work", "when": 0,
+                                   "switched": ["name": "Work", "defaultRoute": "nl"]]
+        for keys in [false, true] {
+            for key in ["beforePrefs", "switchedPrefs"] {
+                for inPrefs in [false, true] {
+                    let bytes = try edited(full(), keys: keys) { mac in
+                        mac["version"] = 11
+                        mac["pendingSwitch"] = base.merging([key: ["dnsRules": [rule]]]) { _, new in new }
+                        if inPrefs {
+                            var prefs = mac["prefs"] as? [String: Any] ?? [:]
+                            prefs["dnsRules"] = [rule]
+                            mac["prefs"] = prefs
+                        }
+                    }
+                    XCTAssertEqual(failure { try Backup.read(bytes, localRules: true) }, .damaged, "\(keys) \(key) \(inPrefs)")
+                }
+            }
+        }
+    }
+
+    func testMalformedLocalRulesCannotDowngradeToOldSetup() throws {
+        let rule = DnsRule(names: "lab.example", server: "192.168.178.53", via: .wireGuard)
+        let ruleJSON: [String: Any] = ["names": "lab.example", "server": "192.168.178.53", "via": "wg"]
+        func withRules(_ rules: Any) -> (inout [String: Any]) -> Void {
+            { mac in
+                var prefs = mac["prefs"] as? [String: Any] ?? [:]
+                prefs["dnsRules"] = rules
+                mac["prefs"] = prefs
+            }
+        }
+        for keys in [false, true] {
+            var s = full()
+            s.prefs.dnsRules = [rule]
+            XCTAssertTrue(Backup.export(s, app: "1.2.0", created: .now, keys: keys, localRules: false).isEmpty)
+            let plain = Backup.export(s, app: "1.2.0", created: .now, keys: keys)
+            let mac = try XCTUnwrap((try JSONSerialization.jsonObject(with: plain) as? [String: Any])?["mac"] as? [String: Any])
+            XCTAssertEqual(mac["version"] as? Int, 11)
+            XCTAssertEqual(try Backup.read(plain).setup.prefs.dnsRules, [rule])
+            XCTAssertEqual(failure { try Backup.read(plain, localRules: false) }, .newer)
+            // Without rules both projections write the bytes the build at 4a59831 (before local rules) wrote, recorded
+            // from that build.
+            var plainPrefs = Prefs()
+            plainPrefs.testAllRoutes = false
+            var small = Setup()
+            small.apps = ["com.a": DIRECT]
+            small.prefs = plainPrefs
+            let golden = keys ? #"{"app":"1.2.0","created":1700000000000,"format":1,"keys":true,"mac":{"apps":{"com.a":"direct"},"defaultRoute":"nl","favorites":[{"country":"United States","countryCode":"US","countryId":228,"provider":"nord"},{"country":"Italy","countryCode":"IT","countryId":106,"provider":"nord"},{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}],"home":{"subnets":[],"tailscale":false,"tsSuffixConfirmed":false},"opts":{},"prefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"profiles":[],"routes":[{"hue":0,"id":"nl","loc":{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}}],"servers":[]},"platform":"mac"}"#
+                : #"{"app":"1.2.0","created":1700000000000,"format":1,"keys":false,"mac":{"apps":{"com.a":"direct"},"defaultRoute":"nl","favorites":[{"country":"United States","countryCode":"US","countryId":228,"provider":"nord"},{"country":"Italy","countryCode":"IT","countryId":106,"provider":"nord"},{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}],"home":{"subnets":[],"tailscale":false,"tsSuffixConfirmed":false},"opts":{},"prefs":{"alwaysOn":false,"customDns":[],"filter":{"apps":{},"direct":false,"directApps":false,"routes":false,"value":""},"killSwitch":false,"killSwitchHome":false,"lan":true,"stats":false,"testAllRoutes":false,"threatProtection":true},"profiles":[],"routes":[{"hue":0,"id":"nl","loc":{"country":"Netherlands","countryCode":"NL","countryId":153,"provider":"nord"}}],"servers":[]},"platform":"mac"}"#
+            for localRules in [false, true] {
+                let bytes = Backup.export(small, app: "1.2.0", created: Date(timeIntervalSince1970: 1_700_000_000), keys: keys, localRules: localRules)
+                XCTAssertEqual(String(decoding: bytes, as: UTF8.self), golden, "\(localRules)")
+            }
+
+            // Forged under a legacy tag, a broken one or none: refused whole.
+            for tag in [nil, 2, 8, "broken", NSNull()] as [Any?] {
+                let forged = try edited(full(), keys: keys) { mac in
+                    mac["version"] = tag
+                    withRules([ruleJSON])(&mac)
+                }
+                XCTAssertEqual(failure { try Backup.read(forged, localRules: true) }, .damaged, "\(String(describing: tag))")
+            }
+            // Stamped 11 but malformed: refused, never an empty list.
+            let many = (0...DnsRules.max).map { ["names": "n\($0).example", "server": "192.168.178.53", "via": "wg"] }
+            let malformed: [Any] = [
+                NSNull(), "lab.example", [NSNull()], [[String: Any]()],
+                [["names": "Lab.Example", "server": "192.168.178.53", "via": "wg"]],
+                [["names": "lab.example", "server": "127.0.0.1", "via": "wg"]],
+                [["names": "lab.example", "server": "100.100.100.100", "via": "ts"]],
+                [["names": "lab.example", "server": "192.168.178.53", "via": "exit"]],
+                [["names": "printer.ts.net", "server": "192.168.178.53", "via": "ts"]],
+                [ruleJSON, ruleJSON], many,
+            ]
+            for (n, value) in malformed.enumerated() {
+                let stamped = try edited(full(), keys: keys) { mac in
+                    mac["version"] = 11
+                    withRules(value)(&mac)
+                }
+                XCTAssertEqual(failure { try Backup.read(stamped, localRules: true) }, .damaged, "case \(n)")
+            }
+            for version in [9, 10, 12] {
+                let other = try edited(full(), keys: keys) { mac in
+                    mac["version"] = version
+                    withRules([ruleJSON])(&mac)
+                }
+                XCTAssertEqual(failure { try Backup.read(other, localRules: true) }, .newer, "\(version)")
+            }
+        }
     }
 
     func testNewerAndAndroidBackupsAreToldApart() throws {
@@ -1218,6 +1508,109 @@ final class BackupTests: XCTestCase {
         XCTAssertFalse(BackupTexts.isGood(BackupTexts.savedUnconfirmed))
     }
 
+    func testRestoreNotesPutCountedDNSChangesInTheExistingList() {
+        var setup = Setup()
+        setup.routes = []
+        let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup),
+                               weakens: ["The DNS filter is turned off."])
+        let changes: [RestoreComparison.RuleChange] = [
+            .added(["corp.lan", "office.lan", "test.lan"]),
+            .removed(["old.lan"]),
+            .changed(["lab.lan", "vpn.lan"]),
+        ]
+        var coverage = RestoreTraffic.Coverage()
+        coverage.unknownDefault = true
+        let comparison = RestoreComparison(losses: RestoreTraffic.Losses(), coverage: coverage, ruleChanges: changes)
+        XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: true, comparison: comparison), [
+            "The DNS filter is turned off.",
+            "3 DNS rules added for corp.lan, office.lan and test.lan.",
+            "1 DNS rule removed: old.lan.",
+            "2 DNS rules changed to another server or another tunnel: lab.lan and vpn.lan.",
+            "unbraid couldn't check every route. Some traffic may take a different route after restoring.",
+            "The VPN reconnects for a moment.",
+        ])
+
+        let complete = RestoreComparison(losses: RestoreTraffic.Losses(), coverage: RestoreTraffic.Coverage(),
+                                         ruleChanges: [.added(["corp.lan"])])
+        XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false, comparison: complete),
+                       ["The DNS filter is turned off.", "1 DNS rule added for corp.lan."])
+    }
+
+    /// a rule that changed says where it points now, in one sentence for one and for many, and
+    /// never says a server answered a name or that protection applied: nothing has seen either.
+    func testRestoreRuleChangeNotesNeverSayAServerAnswered() {
+        var setup = Setup()
+        setup.routes = []
+        let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup))
+        let changes: [RestoreComparison.RuleChange] = [.added(["corp.lan"]), .removed(["old.lan"]), .changed(["lab.lan"])]
+        let comparison = RestoreComparison(losses: RestoreTraffic.Losses(), coverage: RestoreTraffic.Coverage(),
+                                           ruleChanges: changes)
+        let notes = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false, comparison: comparison)
+        XCTAssertEqual(notes, ["1 DNS rule added for corp.lan.", "1 DNS rule removed: old.lan.",
+                               "1 DNS rule changed to another server or another tunnel: lab.lan."])
+        for note in notes {
+            XCTAssertFalse(note.lowercased().contains("answer"), "Nothing has seen a lookup answered. \(note)")
+            XCTAssertFalse(note.lowercased().contains("applied"), "No protection is claimed. \(note)")
+        }
+        let many = RestoreComparison(losses: RestoreTraffic.Losses(), coverage: RestoreTraffic.Coverage(),
+                                     ruleChanges: [.changed(["lab.lan", "vpn.lan", "work.lan"])])
+        XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false, comparison: many),
+                       ["3 DNS rules changed to another server or another tunnel: lab.lan, vpn.lan and work.lan."])
+    }
+
+    /// Today's bytes: the restore sheet builds no comparison, so no rule line is said at all.
+    func testRestoreNotesWithoutAComparisonSayNoDNSRule() {
+        var setup = Setup()
+        setup.routes = []
+        setup.prefs.dnsRules = [DnsRule(names: "lab.lan", server: "192.0.2.54", via: .wireGuard)]
+        let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup),
+                               weakens: ["The DNS filter is turned off."])
+        let notes = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false)
+        XCTAssertEqual(notes.map { Array($0.utf8) }, ["The DNS filter is turned off."].map { Array($0.utf8) })
+        XCTAssertFalse(notes.contains { $0.contains("DNS rule") }, "\(notes)")
+    }
+
+    func testRestoreListWithoutDNSRulesKeepsItsBytes() {
+        var setup = Setup()
+        setup.routes = []
+        let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup),
+                               summaryWarnings: ["This restore adds AdGuard DNS as your DNS filter."],
+                               weakens: ["The DNS filter is turned off."])
+        var coverage = RestoreTraffic.Coverage()
+        coverage.unknownDefault = true
+        let comparison = RestoreComparison(losses: RestoreTraffic.Losses(), coverage: coverage)
+        let expected = ["The DNS filter is turned off.", "The VPN reconnects for a moment."].map { Array($0.utf8) }
+        let current = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: true, includeSummaryWarnings: false)
+        let compared = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: true,
+                                                includeSummaryWarnings: false, comparison: comparison)
+        XCTAssertEqual(current.map { Array($0.utf8) }, expected)
+        XCTAssertEqual(compared.map { Array($0.utf8) }, expected)
+    }
+
+    func testRestoreSummaryWarnsAboutManualRulesAndTailnetDNS() throws {
+        var current = Setup()
+        current.prefs.dnsRules = [
+            .init(names: "old.lan", server: "192.168.178.53", via: .wireGuard),
+            .init(names: "changed.lan", server: "192.168.178.53", via: .wireGuard),
+        ]
+        var restored = current
+        restored.prefs.dnsRules = [
+            .init(names: "new.lan", server: "192.168.178.53", via: .wireGuard),
+            .init(names: "changed.lan", server: "192.168.178.54", via: .wireGuard),
+        ]
+        restored.prefs.tailnetDns = false
+        let now = Date()
+        let plan = Backup.plan(onto: current, from: try read(restored), keepPrevious: false, now: now, judge: false)
+        XCTAssertEqual(plan.summaryWarnings, [
+            "1 DNS rule added for new.lan.",
+            "1 DNS rule removed: old.lan.",
+            "1 DNS rule changed to another server or another tunnel: changed.lan.",
+            "This restore turns off Use your tailnet's rules.",
+        ])
+        XCTAssertTrue(Backup.plan(onto: restored, from: try read(restored), keepPrevious: false, now: now,
+                                  judge: false).summaryWarnings.isEmpty)
+    }
+
     func testTheRestoreNotesSayOnlyWhatIsTrue() throws {
         let mullvad = ["mullvad": "blob"]
         // The backup without keys, onto this Mac with nothing set up: three servers wait, the provider route waits for a
@@ -1225,13 +1618,14 @@ final class BackupTests: XCTestCase {
         let c = try read(full(), keys: false)
         let plan = Backup.plan(onto: Setup(), from: c, keepPrevious: true, now: .now)
         XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: true), [
+            "This restore adds AdGuard DNS as your DNS filter.",
             "\"Home box\", \"Office\" and \"Outline é\" need their config again before their apps can connect.",
             "Routes on a provider you aren't signed in to stay blocked until you sign in.",
             "The kill switch or Connect on Demand setting changes, so the VPN restarts.",
         ])
         // The "nl" route has no provider set: the default one, which has to be signed in to as well.
         let nlProvider = try XCTUnwrap(c.setup.route("nl")).loc.provider
-        XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [nlProvider: "a", "mullvad": "b"], tunnelUp: false).count, 1)
+        XCTAssertEqual(BackupTexts.restoreNotes(plan, accounts: [nlProvider: "a", "mullvad": "b"], tunnelUp: false).count, 2)
         // With keys and the same protection, connected: only the reconnect.
         var here = full()
         here.prefs = c.setup.prefs
@@ -1245,7 +1639,7 @@ final class BackupTests: XCTestCase {
         one.apps = one.apps.filter { $0.value != "x1" && $0.value != "o1" }; one.sites = [:]; one.profiles = []; one.profile = nil
         let single = Backup.plan(onto: Setup(), from: try read(one, keys: false), keepPrevious: false, now: .now)
         XCTAssertEqual(BackupTexts.restoreNotes(single, accounts: [nlProvider: "a", "mullvad": "b"], tunnelUp: false),
-                       ["\"Home box\" needs its config again before its apps can connect."])
+                       ["This restore adds AdGuard DNS as your DNS filter.", "\"Home box\" needs its config again before its apps can connect."])
         // A backup with keys and no Home WireGuard tunnel removes this Mac's: said by name. Without keys it stays.
         var noHome = full()
         noHome.home.wg = nil
@@ -1256,6 +1650,146 @@ final class BackupTests: XCTestCase {
                        ["The Home WireGuard tunnel on this Mac is removed: this backup has none."])
         XCTAssertFalse(Backup.plan(onto: withHome, from: try read(noHome, keys: false), keepPrevious: true, now: .now).dropsHome)
         XCTAssertFalse(Backup.plan(onto: withHome, from: try read(full()), keepPrevious: true, now: .now).dropsHome)
+    }
+
+    func testRestoreWarnsBeforeAllowingDirectPing() throws {
+        var on = Setup()
+        on.prefs = try JSONDecoder().decode(Prefs.self, from: Data(#"{"directPing":true}"#.utf8))
+        let off = Setup()
+        for keys in [false, true] {
+            for keep in [false, true] {
+                for (old, next, warn) in [(off, on, true), (on, on, false), (on, off, false)] {
+                    let plan = Backup.plan(onto: old, from: try read(next, keys: keys), keepPrevious: keep, now: .now, judge: false)
+                    XCTAssertEqual(plan.setup.prefs, next.prefs)
+                    let notes = plan.summaryWarnings.filter { $0.contains("ping") }
+                    XCTAssertEqual(notes.count, warn ? 1 : 0)
+                    if warn {
+                        XCTAssertTrue(notes.first?.contains("real address") == true)
+                        XCTAssertTrue(notes.first?.contains("outside the VPN") == true)
+                    }
+                }
+            }
+        }
+    }
+
+    func testRestoreNamesTheEffectiveDNSFilterItAddsOrChanges() throws {
+        func notes(_ old: Setup, _ new: Setup) throws -> [String] {
+            let plan = Backup.plan(onto: old, from: try read(new), keepPrevious: false, now: .now, judge: false)
+            return BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false)
+        }
+        var adguard = Setup(); adguard.prefs.filter = Filter(id: "adguard", routes: true)
+        XCTAssertTrue(try notes(Setup(), adguard).contains("This restore adds AdGuard DNS as your DNS filter."))
+        let next = adguard.with { $0.prefs.filter = Filter(id: "nextdns", value: "A1b2c3", routes: true) }
+        XCTAssertTrue(try notes(adguard, next).contains("Your DNS filter changes to NextDNS profile A1b2c3."))
+        let own = adguard.with { $0.prefs.filter = Filter(id: "own", value: "https://DNS.example/private-token", routes: true) }
+        let legacy = own.with { $0.prefs.filter = Filter(); $0.prefs.customDns = ["https://dns.example:443/private-token"] }
+        let restoringOwn = try notes(adguard, own)
+        XCTAssertTrue(restoringOwn.contains("Your DNS filter changes to dns.example."))
+        XCTAssertFalse(restoringOwn.joined().contains("private-token"))
+        XCTAssertFalse(try notes(legacy, own).joined().contains("DNS filter"))
+    }
+
+    func testRestoreNamesOnlyTheHomeTunnelItWillAdd() throws {
+        let server = full().with { $0.home.wg = nil }
+        let home = server.with { $0.home.wg = homeWg; $0.home.wg?.name = self.wg.name }
+        func notes(_ old: Setup, _ new: Setup, keys: Bool = true) throws -> [String] {
+            let plan = Backup.plan(onto: old, from: try read(new, keys: keys), keepPrevious: false, now: .now, judge: false)
+            return BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false).filter { $0.contains("Home WireGuard") }
+        }
+        let named = ["This restore adds a Home WireGuard tunnel at home.example.org:51820."]
+        XCTAssertEqual(try notes(Setup(), home), named)
+        let ipv6 = home.with { $0.home.wg?.endpoint = "[2001:db8::8]:51820" }
+        XCTAssertEqual(try notes(Setup(), ipv6), ["This restore adds a Home WireGuard tunnel at [2001:db8::8]:51820."])
+        XCTAssertEqual(try notes(server, home), named) // An own server with the same name is a different tunnel.
+        XCTAssertEqual(try notes(Setup(), server), [])
+        XCTAssertEqual(try notes(Setup(), home, keys: false), [])
+        XCTAssertEqual(try notes(home, home, keys: false), [])
+        XCTAssertEqual(try notes(home, home), [])
+    }
+
+    func testRestoreNamesMullvadDisguiseTurningOffForRetainedRoutes() throws {
+        let plain = full()
+        let disguised = plain.with { $0.opts["mullvad"] = ["disguise": "on"] }
+        let alternate = plain.with { $0.opts["mullvad"] = ["disguise": "shadowsocks"] }
+        let settingsOnly = plain.with { $0.routes.removeAll { $0.id == "m1" }; $0.apps["org.example.c"] = nil; $0.profiles[1].apps = [:] }
+        func warned(_ old: Setup, _ new: Setup, keep: Bool = false) throws -> Bool {
+            let plan = Backup.plan(onto: old, from: try read(new), keepPrevious: keep, now: .now, judge: false)
+            return BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false).contains { $0.contains("Mullvad Disguise turns off") }
+        }
+        XCTAssertTrue(try warned(disguised, plain))
+        XCTAssertFalse(try warned(disguised, alternate))
+        XCTAssertFalse(try warned(disguised, settingsOnly))
+        XCTAssertTrue(try warned(disguised, settingsOnly, keep: true))
+        let replacedId = settingsOnly.with { $0.routes.append(Route(id: "m1", loc: Location(provider: "nord", countryCode: "NL", country: "Netherlands"))) }
+        XCTAssertFalse(try warned(disguised, replacedId))
+        XCTAssertTrue(try warned(disguised, replacedId, keep: true))
+        XCTAssertFalse(try warned(settingsOnly.with { $0.opts = disguised.opts }, settingsOnly))
+    }
+
+    func testRestoreDropsSharedEndingsFromTheSetupAndEveryImportedProfile() throws {
+        var incoming = full()
+        incoming.sites = ["co.uk": BLOCK, "ordinary.example": DIRECT]
+        incoming.profiles[0].sites = ["co.uk": DIRECT, "github.io": BLOCK, "work.example": DIRECT]
+        incoming.profiles[1].sites = ["org.uk": BLOCK]
+        let now = Date.now
+        let file = Backup.export(incoming, app: "1.2.0", created: now, keys: true)
+        let url = FileManager.default.temporaryDirectory.appending(path: "unbraid-\(UUID().uuidString).unbraidbackup")
+        defer { try? FileManager.default.removeItem(at: url) }
+        try BackupFile.save(incoming, app: "1.2.0", keys: true, passphrase: "restore fixture", to: url, now: now, passwords: [:])
+        let inside = try BackupFile.open(Data(contentsOf: url), passphrase: "restore fixture")
+        XCTAssertEqual(inside, file)
+        XCTAssertTrue(String(decoding: inside, as: UTF8.self).contains("\"co.uk\""))
+        let content = try Backup.read(inside)
+        XCTAssertEqual(content.setup.sites, ["ordinary.example": DIRECT])
+        XCTAssertEqual(content.setup.profiles[0].sites, ["work.example": DIRECT])
+        XCTAssertEqual(content.setup.profiles[1].sites, [:])
+        XCTAssertEqual(content.summary.websites, 1)
+        let local = Setup(sites: ["co.uk": BLOCK])
+        let plan = Backup.plan(onto: local, from: content, keepPrevious: true, now: .now)
+        XCTAssertEqual(plan.setup.sites, ["ordinary.example": DIRECT])
+        XCTAssertEqual(plan.setup.profiles.last?.sites, ["co.uk": BLOCK])
+        XCTAssertEqual(try JSONDecoder().decode(Setup.self, from: JSONEncoder().encode(local)).sites, ["co.uk": BLOCK])
+    }
+
+    func testRestoreRejectsDamagedRulesEvenIfTheyWouldBeLeftOut() throws {
+        var incoming = full()
+        incoming.sites = ["co.uk": BLOCK]
+        incoming.profiles[0].sites = ["co.uk": BLOCK]
+        XCTAssertEqual(try read(incoming).setup.sites, [:])
+        let badActive = try edited(incoming) { $0["sites"] = ["co.uk": "missing"] }
+        XCTAssertThrowsError(try Backup.read(badActive))
+        let badProfile = try edited(incoming) {
+            var profiles = $0["profiles"] as? [[String: Any]] ?? []
+            profiles[0]["sites"] = ["co.uk": "missing"]
+            $0["profiles"] = profiles
+        }
+        XCTAssertThrowsError(try Backup.read(badProfile))
+    }
+
+    func testRestoreListsDistinctSkippedEndingsAndWarnsAboutBlock() throws {
+        var incoming = full()
+        incoming.sites = ["co.uk": DIRECT, "com.au": DIRECT]
+        incoming.profiles[0].sites = ["co.uk": BLOCK, "github.io": DIRECT, "org.uk": DIRECT]
+        let content = try read(incoming)
+        let here = Setup(routes: incoming.routes.filter { $0.id == "m1" }, opts: ["mullvad": ["disguise": "on"]])
+        var plan = Backup.plan(onto: here, from: content, keepPrevious: false, now: .now, judge: false)
+        plan.weakens = Backup.weakens(here, plan.setup)
+        let notes = BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false)
+        XCTAssertEqual(notes.first, "Restore will skip 5 website rules for 4 shared endings (co.uk, com.au, github.io and 1 more). An omitted rule blocked a shared ending in the backup. To block a specific site, add a Block rule for that site after restoring.")
+        XCTAssertEqual(notes.dropFirst().first, "This restore adds AdGuard DNS as your DNS filter.")
+        XCTAssertEqual(notes.dropFirst(2).first, "This restore adds a Home WireGuard tunnel at home.example.org:51820.")
+        XCTAssertEqual(notes.dropFirst(3).first, "Mullvad Disguise turns off.")
+        incoming.profiles[0].sites = [:]; incoming.sites = ["co.uk": DIRECT]
+        let single = Backup.plan(onto: Setup(), from: try read(incoming), keepPrevious: false, now: .now, judge: false)
+        XCTAssertEqual(BackupTexts.restoreNotes(single, accounts: [:], tunnelUp: false).first, "Restore will skip 1 website rule for a shared ending (co.uk).")
+    }
+
+    func testRestoreChecksRoutingAfterLeavingOutASharedEnding() throws {
+        let before = Setup(sites: ["co.uk": BLOCK, "kept.co.uk": BLOCK])
+        let content = try read(before)
+        let plan = Backup.plan(onto: before, from: content, keepPrevious: false, now: .now, judge: false)
+        XCTAssertEqual(plan.setup.sites, ["kept.co.uk": BLOCK])
+        XCTAssertTrue(Backup.weakens(before, plan.setup).contains("1 website that is blocked now won't be."))
     }
 
     func testUnlockTellsAWrongPassphraseFromTheRest() throws {

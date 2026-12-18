@@ -1,0 +1,1019 @@
+Changes to sing-box v1.14.7 (GNU GPL v3.0 or later), made by the unbraid authors, last on 2026-12-16:
+on macOS the engine's own name lookups go from its own sockets to the network's resolvers again, as in v1.14.4,
+instead of through mDNSResponder; only mDNS names (.local and the link-local reverse zones) still go there. With the
+kill switch on, macOS sends mDNSResponder's DNS packets into the tunnel, where the engine answers them with stand-in
+addresses, so every Direct connection failed. The network's resolvers are read from the system DNS configuration with
+the dnsinfo reader of sing-tun v0.9.7-0.20261023115432-040db71fcd33 (GNU GPL v3.0 or later, by nekohasekai), carried
+here without its change watcher: a read is trusted for 5 s, and only a read that found resolvers is kept. Its IPv4
+resolvers are asked before its IPv6 ones (formerly sing-box-darwin-local-dns-ipv4-first.patch).
+Limit, as in v1.14.4: when the default interface has no resolvers of its own (or none is known), the system-wide
+default ones are used, which are the tunnel's own while it runs.
+Applied by tools/build-libbox.sh; git apply skips these lines.
+
+diff --git a/dns/transport/local/local.go b/dns/transport/local/local.go
+index 86ff655..48b2509 100644
+--- a/dns/transport/local/local.go
++++ b/dns/transport/local/local.go
+@@ -138,6 +138,13 @@ func (t *Transport) PreferredDomain(domain string) bool {
+ }
+ 
+ func (t *Transport) useSystemResolver() bool {
++	// Unbraid: on macOS the engine's own lookups use its own sockets to the network's resolvers (systemconfig), as in
++	// 1.14.4. With the kill switch (includeAllNetworks) macOS forces mDNSResponder's DNS packets into the tunnel, where
++	// hijack-dns answers them with fake addresses; the extension's own sockets are exempt. mDNS names still go to
++	// mDNSResponder (ExchangeAsync).
++	if C.IsDarwin && !C.IsIos {
++		return false
++	}
+ 	return C.IsDarwin && (!t.preferGo || C.IsIos || (t.interfaceMonitor != nil && len(t.interfaceMonitor.MyInterfaces()) > 0))
+ }
+ 
+diff --git a/dns/transport/local/local_order_test.go b/dns/transport/local/local_order_test.go
+new file mode 100644
+index 0000000..21c8fd9
+--- /dev/null
++++ b/dns/transport/local/local_order_test.go
+@@ -0,0 +1,88 @@
++package local
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport"
++	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: why the order of the network's resolvers matters (systemconfig asks IPv4 ones first). They are asked one
++// after another, each for a whole attempt timeout, so one that never answers ahead of one that does uses up the lookup.
++func TestSilentFirstResolverUsesUpTheLookup(t *testing.T) {
++	silent, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer silent.Close()
++	answering, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer answering.Close()
++	go func() {
++		buffer := make([]byte, 2048)
++		for {
++			n, from, readErr := answering.ReadFromUDP(buffer)
++			if readErr != nil {
++				return
++			}
++			var query mDNS.Msg
++			if query.Unpack(buffer[:n]) != nil {
++				continue
++			}
++			response := new(mDNS.Msg)
++			response.SetReply(&query)
++			response.Answer = []mDNS.RR{&mDNS.A{Hdr: mDNS.RR_Header{Name: query.Question[0].Name, Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60}, A: net.IPv4(192, 0, 2, 1)}}
++			packed, _ := response.Pack()
++			answering.WriteToUDP(packed, from)
++		}
++	}()
++	address := func(conn *net.UDPConn) M.Socksaddr {
++		return M.SocksaddrFromNetIP(netip.MustParseAddrPort(conn.LocalAddr().String()))
++	}
++	lookup := func(servers ...M.Socksaddr) error {
++		config := &systemconfig.Config{Servers: servers, Timeout: 5 * time.Second, Attempts: 2, Ndots: 1}
++		scope := adapter.NewScope(context.Background(), logger.NOP())
++		defer scope.Close()
++		set := &localServerSet{config: config, serverScope: scope}
++		for _, server := range servers {
++			udp := transport.NewUDPRaw(logger.NOP(), dns.NewTransportAdapter(C.DNSTypeUDP, "", nil), N.SystemDialer, server)
++			if startErr := udp.Start(adapter.StartStateStart, scope); startErr != nil {
++				return startErr
++			}
++			set.transports = append(set.transports, udp)
++		}
++		message := new(mDNS.Msg)
++		message.SetQuestion("example.com.", mDNS.TypeA)
++		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++		defer cancel()
++		done := make(chan error, 1)
++		newNameExchanger(config, set, message, "example.com.")(ctx, func(response *mDNS.Msg, exchangeErr error) {
++			if exchangeErr == nil && len(response.Answer) == 0 {
++				exchangeErr = context.Canceled
++			}
++			done <- exchangeErr
++		})
++		return <-done
++	}
++	if err := lookup(address(silent), address(answering)); !errors.Is(err, context.DeadlineExceeded) {
++		t.Fatalf("a silent first resolver should use up the lookup, got %v", err)
++	}
++	if err := lookup(address(answering), address(silent)); err != nil {
++		t.Fatalf("an answering first resolver: %v", err)
++	}
++}
+diff --git a/dns/transport/local/local_own_dns_darwin_test.go b/dns/transport/local/local_own_dns_darwin_test.go
+new file mode 100644
+index 0000000..6969c89
+--- /dev/null
++++ b/dns/transport/local/local_own_dns_darwin_test.go
+@@ -0,0 +1,215 @@
++//go:build darwin
++
++package local
++
++import (
++	"context"
++	"errors"
++	"net"
++	"os"
++	"path/filepath"
++	"slices"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing-box/dns/transport/local/systemconfig"
++	"github.com/sagernet/sing-box/option"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/service"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: inside the Network Extension the tunnel interface is registered (libbox RegisterMyInterface). With the kill
++// switch (includeAllNetworks) macOS forces mDNSResponder's own DNS packets into the tunnel, where the hijack-dns rule
++// answers them with fake addresses, so the engine's own lookups must not go through mDNSResponder. They are sent from
++// the engine's own sockets to the network's resolvers (systemconfig), as in sing-box 1.14.4; only mDNS names (.local and
++// the link-local reverse zones) still go to mDNSResponder.
++
++type ownDNSMonitor struct {
++	tun.DefaultInterfaceMonitor
++	defaultInterface *control.Interface
++	myInterfaces     []string
++}
++
++func (m *ownDNSMonitor) DefaultInterface() *control.Interface { return m.defaultInterface }
++
++func (m *ownDNSMonitor) MyInterfaces() []string { return m.myInterfaces }
++
++type ownDNSNetworkManager struct {
++	adapter.NetworkManager
++	monitor tun.DefaultInterfaceMonitor
++}
++
++func (m *ownDNSNetworkManager) InterfaceMonitor() tun.DefaultInterfaceMonitor { return m.monitor }
++
++var errOwnDNSDialRefused = errors.New("dial refused by the test")
++
++// Records where the transport sends a lookup and refuses it, so no packet leaves the test.
++type ownDNSDialer struct {
++	access       sync.Mutex
++	destinations []M.Socksaddr
++}
++
++func (d *ownDNSDialer) record(destination M.Socksaddr) {
++	d.access.Lock()
++	d.destinations = append(d.destinations, destination)
++	d.access.Unlock()
++}
++
++func (d *ownDNSDialer) recorded() []M.Socksaddr {
++	d.access.Lock()
++	defer d.access.Unlock()
++	return slices.Clone(d.destinations)
++}
++
++func (d *ownDNSDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	d.record(destination)
++	return nil, errOwnDNSDialRefused
++}
++
++func (d *ownDNSDialer) ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error) {
++	d.record(destination)
++	return nil, errOwnDNSDialRefused
++}
++
++// A stand-in for mDNSResponder's socket (DNSSD_UDS_PATH): counts the connections the transport opens and closes them.
++func listenOwnDNSResponder(t *testing.T) *atomic.Int32 {
++	t.Helper()
++	directory, err := os.MkdirTemp("/tmp", "unbraid-own-dns-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(directory) })
++	socketPath := filepath.Join(directory, "s")
++	listener, err := net.Listen("unix", socketPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var connections atomic.Int32
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		for {
++			conn, acceptErr := listener.Accept()
++			if acceptErr != nil {
++				return
++			}
++			connections.Add(1)
++			conn.Close()
++		}
++	}()
++	t.Cleanup(func() {
++		listener.Close()
++		<-done
++	})
++	t.Setenv(mdnsResponderSocketEnv, socketPath)
++	return &connections
++}
++
++// The transport as the extension has it: en0 is the default interface and the tunnel interface is registered.
++func newOwnDNSTransport(t *testing.T, dialer *ownDNSDialer) *Transport {
++	t.Helper()
++	monitor := &ownDNSMonitor{defaultInterface: &control.Interface{Index: 11, Name: "en0"}, myInterfaces: []string{"utun4"}}
++	ctx := service.ContextWith[adapter.NetworkManager](context.Background(), &ownDNSNetworkManager{monitor: monitor})
++	preferredResolver, err := NewPreferredDomainResolver(ctx, logger.NOP(), option.LocalDNSServerOptions{})
++	if err != nil {
++		t.Fatal(err)
++	}
++	transport := &Transport{
++		TransportAdapter:  dns.NewTransportAdapter(C.DNSTypeLocal, "local", nil),
++		ctx:               ctx,
++		logger:            logger.NOP(),
++		preferredResolver: preferredResolver,
++		dialer:            dialer,
++		interfaceMonitor:  monitor,
++		configSource:      systemconfig.NewSource(ctx),
++	}
++	t.Cleanup(func() {
++		transport.system.close()
++		if serverSet := transport.serverSet.Swap(nil); serverSet != nil {
++			serverSet.serverScope.Close()
++		}
++		transport.configSource.Close()
++	})
++	return transport
++}
++
++func ownDNSExchange(transport *Transport, name string, qtype uint16) error {
++	message := new(mDNS.Msg)
++	message.SetQuestion(name, qtype)
++	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
++	defer cancel()
++	_, err := transport.Exchange(ctx, message)
++	return err
++}
++
++func TestTunnelInterfaceKeepsLookupsOffTheSystemResolver(t *testing.T) {
++	responder := listenOwnDNSResponder(t)
++	dialer := &ownDNSDialer{}
++	transport := newOwnDNSTransport(t, dialer)
++	for _, query := range []struct {
++		name  string
++		qtype uint16
++	}{
++		{"example.com.", mDNS.TypeA},
++		{"example.com.", mDNS.TypeAAAA},
++		{"1.2.0.192.in-addr.arpa.", mDNS.TypePTR},
++		// A local reverse zone the setup sends to "local": through mDNSResponder it came back hijacked, unanswered.
++		{"1.178.168.192.in-addr.arpa.", mDNS.TypePTR},
++	} {
++		before := len(dialer.recorded())
++		err := ownDNSExchange(transport, query.name, query.qtype)
++		if got := responder.Load(); got != 0 {
++			t.Fatalf("%s %s went to mDNSResponder (%d connections), which the kill switch loops back into the tunnel", query.name, mDNS.TypeToString[query.qtype], got)
++		}
++		if !errors.Is(err, errOwnDNSDialRefused) {
++			t.Fatalf("%s %s: want the refused dial to the network's resolver, got %v", query.name, mDNS.TypeToString[query.qtype], err)
++		}
++		servers := transport.configSource.Configuration().Servers
++		sent := dialer.recorded()[before:]
++		if len(sent) == 0 {
++			t.Fatalf("%s %s was not sent to the network's resolvers %v", query.name, mDNS.TypeToString[query.qtype], servers)
++		}
++		for _, destination := range sent {
++			if !slices.Contains(servers, destination) {
++				t.Fatalf("%s %s sent to %s, not one of the network's resolvers %v", query.name, mDNS.TypeToString[query.qtype], destination, servers)
++			}
++		}
++	}
++	if environment, want := transport.Environment(), transport.configSource.Configuration().Signature(); !slices.Equal(environment, want) {
++		t.Fatalf("environment %v, want the network's resolvers %v", environment, want)
++	}
++}
++
++func TestSourceWithoutANetworkManager(t *testing.T) {
++	source := systemconfig.NewSource(context.Background())
++	defer source.Close()
++	if len(source.Configuration().Servers) == 0 {
++		t.Fatal("no resolvers")
++	}
++}
++
++func TestLocalNamesStillGoToTheSystemResolver(t *testing.T) {
++	responder := listenOwnDNSResponder(t)
++	dialer := &ownDNSDialer{}
++	transport := newOwnDNSTransport(t, dialer)
++	for _, name := range []string{"printer.local.", "1.1.254.169.in-addr.arpa."} {
++		before := responder.Load()
++		ownDNSExchange(transport, name, mDNS.TypeA)
++		if responder.Load() == before {
++			t.Fatalf("%s did not go to mDNSResponder", name)
++		}
++	}
++	if sent := dialer.recorded(); len(sent) != 0 {
++		t.Fatalf("mDNS names were sent to %v", sent)
++	}
++}
+diff --git a/dns/transport/local/systemconfig/dnsinfo/dnsinfo.go b/dns/transport/local/systemconfig/dnsinfo/dnsinfo.go
+new file mode 100644
+index 0000000..c95f7a2
+--- /dev/null
++++ b/dns/transport/local/systemconfig/dnsinfo/dnsinfo.go
+@@ -0,0 +1,35 @@
++package dnsinfo
++
++import (
++	"net/netip"
++	"time"
++
++	"github.com/sagernet/sing/common"
++)
++
++type Resolver struct {
++	InterfaceIndex int
++	Domain         string
++	Servers        []netip.AddrPort
++	Search         []string
++	Timeout        time.Duration
++}
++
++type Configuration struct {
++	Resolvers       []Resolver
++	ScopedResolvers []Resolver
++}
++
++func (c *Configuration) Select(interfaceIndex int) Resolver {
++	if interfaceIndex != 0 {
++		resolver := common.Find(c.ScopedResolvers, func(it Resolver) bool {
++			return it.InterfaceIndex == interfaceIndex && len(it.Servers) > 0
++		})
++		if len(resolver.Servers) > 0 {
++			return resolver
++		}
++	}
++	return common.Find(c.Resolvers, func(it Resolver) bool {
++		return it.Domain == "" && len(it.Servers) > 0
++	})
++}
+diff --git a/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin.go b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin.go
+new file mode 100644
+index 0000000..761aab1
+--- /dev/null
++++ b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin.go
+@@ -0,0 +1,217 @@
++//go:build cgo
++
++package dnsinfo
++
++/*
++#include <dlfcn.h>
++#include <stdint.h>
++#include <string.h>
++#include <netinet/in.h>
++#include <sys/socket.h>
++
++// Unbraid: carried from sing-tun v0.9.7-0.20261023115432-040db71fcd33 (dropped upstream with sing-box 1.14.7's switch
++// to mDNSResponder), without its change watcher: Source re-reads the configuration after a network change (Reset).
++// dnsinfo.h is not shipped in any SDK. The layouts below are DNSINFO_VERSION
++// 20170629 from apple-oss-distributions/configd (#pragma pack(4)), the format
++// libsystem_configuration unpacks into at runtime. dns_configuration_copy
++// and dns_configuration_free are private libSystem exports. cgo silently drops packed struct fields that fall on
++// unaligned offsets.
++
++#pragma pack(4)
++typedef struct {
++	struct in_addr address;
++	struct in_addr mask;
++} box_dns_sortaddr_t;
++
++typedef struct {
++	char *domain;
++	int32_t n_nameserver;
++	struct sockaddr **nameserver;
++	uint16_t port;
++	int32_t n_search;
++	char **search;
++	int32_t n_sortaddr;
++	box_dns_sortaddr_t **sortaddr;
++	char *options;
++	uint32_t timeout;
++	uint32_t search_order;
++	uint32_t if_index;
++	uint32_t flags;
++	uint32_t reach_flags;
++	uint32_t service_identifier;
++	char *cid;
++	char *if_name;
++} box_dns_resolver_t;
++
++typedef struct {
++	int32_t n_resolver;
++	box_dns_resolver_t **resolver;
++	int32_t n_scoped_resolver;
++	box_dns_resolver_t **scoped_resolver;
++	uint64_t generation;
++	int32_t n_service_specific_resolver;
++	box_dns_resolver_t **service_specific_resolver;
++	uint32_t version;
++} box_dns_config_t;
++#pragma pack()
++
++static box_dns_config_t *(*box_dns_configuration_copy)(void);
++static void (*box_dns_configuration_free)(box_dns_config_t *);
++
++static void box_reverse_string(char *s) {
++	size_t length = strlen(s);
++	for (size_t i = 0; i < length / 2; i++) {
++		char tmp = s[i];
++		s[i] = s[length - 1 - i];
++		s[length - 1 - i] = tmp;
++	}
++}
++
++// Unbraid: called once only (loadOnce), so concurrent Copy calls never write these pointers together.
++static int box_dnsinfo_load(void) {
++	char copy_name[] = "ypoc_noitarugifnoc_snd";
++	char free_name[] = "eerf_noitarugifnoc_snd";
++	box_reverse_string(copy_name);
++	box_reverse_string(free_name);
++	box_dns_configuration_copy = (box_dns_config_t * (*)(void)) dlsym(RTLD_DEFAULT, copy_name);
++	box_dns_configuration_free = (void (*)(box_dns_config_t *))dlsym(RTLD_DEFAULT, free_name);
++	return box_dns_configuration_copy != NULL && box_dns_configuration_free != NULL;
++}
++
++static box_dns_config_t *box_dnsinfo_copy(void) {
++	return box_dns_configuration_copy();
++}
++
++static void box_dnsinfo_free(box_dns_config_t *config) {
++	box_dns_configuration_free(config);
++}
++
++static box_dns_resolver_t *box_dnsinfo_default_resolver(box_dns_config_t *config, int32_t index) {
++	return config->resolver != NULL ? config->resolver[index] : NULL;
++}
++
++static box_dns_resolver_t *box_dnsinfo_scoped_resolver(box_dns_config_t *config, int32_t index) {
++	return config->scoped_resolver != NULL ? config->scoped_resolver[index] : NULL;
++}
++
++static struct sockaddr *box_dnsinfo_nameserver(box_dns_resolver_t *resolver, int32_t index) {
++	return resolver->nameserver != NULL ? resolver->nameserver[index] : NULL;
++}
++
++static const char *box_dnsinfo_search_domain(box_dns_resolver_t *resolver, int32_t index) {
++	return resolver->search != NULL ? resolver->search[index] : NULL;
++}
++*/
++import "C"
++
++import (
++	"encoding/binary"
++	"net/netip"
++	"strconv"
++	"sync"
++	"time"
++	"unsafe"
++)
++
++var (
++	loadOnce sync.Once
++	loaded   bool
++)
++
++func Copy() *Configuration {
++	loadOnce.Do(func() { loaded = C.box_dnsinfo_load() != 0 })
++	if !loaded {
++		return nil
++	}
++	rawConfig := C.box_dnsinfo_copy()
++	if rawConfig == nil {
++		return nil
++	}
++	defer C.box_dnsinfo_free(rawConfig)
++	configuration := new(Configuration)
++	for i := C.int32_t(0); i < rawConfig.n_resolver; i++ {
++		rawResolver := C.box_dnsinfo_default_resolver(rawConfig, i)
++		if rawResolver == nil {
++			continue
++		}
++		configuration.Resolvers = append(configuration.Resolvers, parseResolver(rawResolver))
++	}
++	for i := C.int32_t(0); i < rawConfig.n_scoped_resolver; i++ {
++		rawResolver := C.box_dnsinfo_scoped_resolver(rawConfig, i)
++		if rawResolver == nil {
++			continue
++		}
++		configuration.ScopedResolvers = append(configuration.ScopedResolvers, parseResolver(rawResolver))
++	}
++	return configuration
++}
++
++func parseResolver(rawResolver *C.box_dns_resolver_t) Resolver {
++	resolver := Resolver{
++		InterfaceIndex: int(rawResolver.if_index),
++		Domain:         C.GoString(rawResolver.domain),
++		Timeout:        time.Duration(rawResolver.timeout) * time.Second,
++	}
++	interfaceName := C.GoString(rawResolver.if_name)
++	resolverPort := uint16(rawResolver.port)
++	if resolverPort == 0 {
++		resolverPort = 53
++	}
++	for i := C.int32_t(0); i < rawResolver.n_nameserver; i++ {
++		rawSockaddr := C.box_dnsinfo_nameserver(rawResolver, i)
++		if rawSockaddr == nil {
++			continue
++		}
++		serverAddr, loaded := parseSockaddr(rawSockaddr, resolverPort, interfaceName)
++		if !loaded {
++			continue
++		}
++		resolver.Servers = append(resolver.Servers, serverAddr)
++	}
++	for i := C.int32_t(0); i < rawResolver.n_search; i++ {
++		searchDomain := C.GoString(C.box_dnsinfo_search_domain(rawResolver, i))
++		if searchDomain == "" {
++			continue
++		}
++		resolver.Search = append(resolver.Search, searchDomain)
++	}
++	return resolver
++}
++
++func parseSockaddr(rawSockaddr *C.struct_sockaddr, fallbackPort uint16, zone string) (netip.AddrPort, bool) {
++	switch rawSockaddr.sa_family {
++	case C.AF_INET:
++		if rawSockaddr.sa_len < C.sizeof_struct_sockaddr_in {
++			return netip.AddrPort{}, false
++		}
++		sockaddrInet := (*C.struct_sockaddr_in)(unsafe.Pointer(rawSockaddr))
++		addr := netip.AddrFrom4(*(*[4]byte)(unsafe.Pointer(&sockaddrInet.sin_addr)))
++		return netip.AddrPortFrom(addr, sockaddrPort(unsafe.Pointer(&sockaddrInet.sin_port), fallbackPort)), true
++	case C.AF_INET6:
++		if rawSockaddr.sa_len < C.sizeof_struct_sockaddr_in6 {
++			return netip.AddrPort{}, false
++		}
++		sockaddrInet6 := (*C.struct_sockaddr_in6)(unsafe.Pointer(rawSockaddr))
++		addr := netip.AddrFrom16(*(*[16]byte)(unsafe.Pointer(&sockaddrInet6.sin6_addr)))
++		if addr.IsLinkLocalUnicast() {
++			scopeId := uint32(sockaddrInet6.sin6_scope_id)
++			if zone == "" && scopeId != 0 {
++				zone = strconv.FormatUint(uint64(scopeId), 10)
++			}
++			if zone != "" {
++				addr = addr.WithZone(zone)
++			}
++		}
++		return netip.AddrPortFrom(addr, sockaddrPort(unsafe.Pointer(&sockaddrInet6.sin6_port), fallbackPort)), true
++	default:
++		return netip.AddrPort{}, false
++	}
++}
++
++func sockaddrPort(rawPort unsafe.Pointer, fallbackPort uint16) uint16 {
++	port := binary.BigEndian.Uint16((*[2]byte)(rawPort)[:])
++	if port == 0 {
++		return fallbackPort
++	}
++	return port
++}
+diff --git a/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin_test.go b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin_test.go
+new file mode 100644
+index 0000000..e390cbf
+--- /dev/null
++++ b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_darwin_test.go
+@@ -0,0 +1,41 @@
++//go:build cgo
++
++package dnsinfo
++
++import (
++	"sync"
++	"testing"
++)
++
++// Unbraid: the private libSystem reader the engine's own lookups depend on on macOS still loads and parses.
++func TestCopyReadsTheSystemConfiguration(t *testing.T) {
++	configuration := Copy()
++	if configuration == nil {
++		t.Fatal("dns_configuration_copy is not available")
++	}
++	for _, resolver := range append(configuration.Resolvers, configuration.ScopedResolvers...) {
++		for _, server := range resolver.Servers {
++			if !server.IsValid() || server.Port() == 0 {
++				t.Fatalf("resolver %+v has an invalid server %v", resolver, server)
++			}
++		}
++	}
++}
++
++// Unbraid: lookups read the configuration from many goroutines at once; the first read loads the reader once.
++func TestCopyFromManyGoroutines(t *testing.T) {
++	var group sync.WaitGroup
++	for range 8 {
++		group.Add(1)
++		go func() {
++			defer group.Done()
++			for range 20 {
++				if Copy() == nil {
++					t.Error("dns_configuration_copy is not available")
++					return
++				}
++			}
++		}()
++	}
++	group.Wait()
++}
+diff --git a/dns/transport/local/systemconfig/dnsinfo/dnsinfo_test.go b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_test.go
+new file mode 100644
+index 0000000..5ef0722
+--- /dev/null
++++ b/dns/transport/local/systemconfig/dnsinfo/dnsinfo_test.go
+@@ -0,0 +1,29 @@
++package dnsinfo
++
++import (
++	"net/netip"
++	"slices"
++	"testing"
++)
++
++// Unbraid: the default interface's own (scoped) resolvers win; otherwise the network-wide default ones, never a
++// per-domain resolver (such as the one for .local).
++func TestSelectPrefersTheInterfaceResolvers(t *testing.T) {
++	network := []netip.AddrPort{netip.MustParseAddrPort("192.0.2.53:53")}
++	scoped := []netip.AddrPort{netip.MustParseAddrPort("198.51.100.53:53")}
++	configuration := &Configuration{
++		Resolvers: []Resolver{
++			{Domain: "local", Servers: []netip.AddrPort{netip.MustParseAddrPort("224.0.0.251:5353")}},
++			{Servers: network},
++		},
++		ScopedResolvers: []Resolver{{InterfaceIndex: 11, Servers: scoped}, {InterfaceIndex: 12}},
++	}
++	for _, testCase := range []struct {
++		index int
++		want  []netip.AddrPort
++	}{{11, scoped}, {12, network}, {0, network}, {99, network}} {
++		if got := configuration.Select(testCase.index).Servers; !slices.Equal(got, testCase.want) {
++			t.Fatalf("interface %d: servers %v, want %v", testCase.index, got, testCase.want)
++		}
++	}
++}
+diff --git a/dns/transport/local/systemconfig/source_darwin.go b/dns/transport/local/systemconfig/source_darwin.go
+new file mode 100644
+index 0000000..ad8b898
+--- /dev/null
++++ b/dns/transport/local/systemconfig/source_darwin.go
+@@ -0,0 +1,143 @@
++//go:build cgo
++
++package systemconfig
++
++import (
++	"context"
++	"slices"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/dns/transport/local/systemconfig/dnsinfo"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/service"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: what the source reads the system's DNS configuration with, and its clock (replaced in tests).
++var (
++	copyConfiguration = dnsinfo.Copy
++	now               = time.Now
++)
++
++type Source struct {
++	interfaceMonitor tun.DefaultInterfaceMonitor
++	access           sync.Mutex
++	stale            bool
++	interfaceIndex   int
++	readAt           time.Time
++	config           *Config
++}
++
++func NewSource(ctx context.Context) *Source {
++	source := &Source{}
++	// Unbraid: a context without a network manager (a test, a check) reads the system-wide resolvers.
++	if networkManager := service.FromContext[adapter.NetworkManager](ctx); networkManager != nil {
++		source.interfaceMonitor = networkManager.InterfaceMonitor()
++	}
++	return source
++}
++
++// Unbraid: macOS changes a network's resolvers without a change of default interface (System Settings, a DHCP
++// renewal, IPv4 resolvers arriving after IPv6 ones). Without the change watcher, a read is trusted for this long, checked
++// at lookup time (one read costs a call to configd, about 70 us, so not one per lookup).
++const configurationMaxAge = 5 * time.Second
++
++func (s *Source) Configuration() *Config {
++	s.access.Lock()
++	defer s.access.Unlock()
++	interfaceIndex := s.defaultInterfaceIndex()
++	if s.config != nil && !s.stale && s.interfaceIndex == interfaceIndex && now().Sub(s.readAt) < configurationMaxAge {
++		return s.config
++	}
++	// Unbraid: only a read that found resolvers is trusted; after a failed or empty one the next lookup reads again,
++	// keeping the last resolvers (or the loopback defaults) meanwhile.
++	var resolver dnsinfo.Resolver
++	if dnsConfiguration := copyConfiguration(); dnsConfiguration != nil {
++		resolver = dnsConfiguration.Select(interfaceIndex)
++	}
++	if len(resolver.Servers) == 0 {
++		if s.config == nil {
++			s.config = newConfig(resolver)
++		}
++		return s.config
++	}
++	s.stale = false
++	s.interfaceIndex = interfaceIndex
++	s.readAt = now()
++	config := newConfig(resolver)
++	if s.config == nil || !config.Equal(s.config) {
++		s.config = config
++	}
++	return s.config
++}
++
++func (s *Source) Reset() {
++	s.access.Lock()
++	s.stale = true
++	s.access.Unlock()
++}
++
++func (s *Source) Close() error {
++	return nil
++}
++
++func (s *Source) defaultInterfaceIndex() int {
++	if s.interfaceMonitor == nil {
++		return 0
++	}
++	defaultInterface := s.interfaceMonitor.DefaultInterface()
++	if defaultInterface == nil {
++		return 0
++	}
++	return defaultInterface.Index
++}
++
++func newConfig(resolver dnsinfo.Resolver) *Config {
++	config := &Config{
++		Ndots:    1,
++		Timeout:  5 * time.Second,
++		Attempts: 2,
++	}
++	if len(resolver.Servers) == 0 {
++		config.Servers = defaultServers
++		config.Search = defaultSearch()
++		return config
++	}
++	config.Servers = common.Map(resolver.Servers, M.SocksaddrFromNetIP)
++	// Unbraid: the network's IPv4 resolvers are asked before its IPv6 ones. They are tried one after another, each for
++	// a whole attempt timeout, so a first resolver that never answers uses up a lookup's time. Under a Network Extension
++	// with includeAllNetworks and the local network inside the tunnel, the extension's own IPv6 on the physical
++	// interface stopped being answered within a minute while its IPv4 kept working, and every lookup timed out on the
++	// network's IPv6 resolver. A silent IPv4 resolver ahead of working IPv6 ones would still use up a lookup, as any
++	// silent first resolver did before.
++	slices.SortStableFunc(config.Servers, func(a, b M.Socksaddr) int {
++		aIs4, bIs4 := a.Addr.Unmap().Is4(), b.Addr.Unmap().Is4()
++		switch {
++		case aIs4 == bIs4:
++			return 0
++		case aIs4:
++			return -1
++		default:
++			return 1
++		}
++	})
++	for _, searchDomain := range resolver.Search {
++		searchDomain = mDNS.Fqdn(searchDomain)
++		if searchDomain == "." {
++			continue
++		}
++		config.Search = append(config.Search, searchDomain)
++	}
++	if len(config.Search) == 0 {
++		config.Search = defaultSearch()
++	}
++	if resolver.Timeout > 0 {
++		config.Timeout = resolver.Timeout
++	}
++	return config
++}
+diff --git a/dns/transport/local/systemconfig/source_darwin_test.go b/dns/transport/local/systemconfig/source_darwin_test.go
+new file mode 100644
+index 0000000..80263a8
+--- /dev/null
++++ b/dns/transport/local/systemconfig/source_darwin_test.go
+@@ -0,0 +1,163 @@
++//go:build cgo && darwin
++
++package systemconfig
++
++import (
++	"net/netip"
++	"slices"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-box/dns/transport/local/systemconfig/dnsinfo"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/control"
++)
++
++func serverStrings(config *Config) []string {
++	var servers []string
++	for _, server := range config.Servers {
++		servers = append(servers, server.String())
++	}
++	return servers
++}
++
++func addrPorts(addresses ...string) []netip.AddrPort {
++	var ports []netip.AddrPort
++	for _, address := range addresses {
++		ports = append(ports, netip.MustParseAddrPort(address))
++	}
++	return ports
++}
++
++// A network's IPv4 resolvers are asked first, each family keeping its own order, ports and zones.
++func TestNewConfigAsksIPv4ResolversFirst(t *testing.T) {
++	for _, testCase := range []struct {
++		name    string
++		servers []string
++		want    []string
++	}{
++		{"ipv6 listed first", []string{"[2001:4860:4860::8888]:53", "[2001:4860:4860::8844]:53", "8.8.8.8:53", "8.8.4.4:53"},
++			[]string{"8.8.8.8:53", "8.8.4.4:53", "[2001:4860:4860::8888]:53", "[2001:4860:4860::8844]:53"}},
++		{"interleaved", []string{"[fe80::1%en0]:53", "192.168.178.1:53", "[2001:db8::53]:5353", "[::ffff:10.0.0.1]:53", "9.9.9.9:5353"},
++			[]string{"192.168.178.1:53", "[::ffff:10.0.0.1]:53", "9.9.9.9:5353", "[fe80::1%en0]:53", "[2001:db8::53]:5353"}},
++		{"ipv4 only", []string{"192.168.178.1:53", "1.1.1.1:53"}, []string{"192.168.178.1:53", "1.1.1.1:53"}},
++		{"ipv6 only", []string{"[2001:db8::2]:53", "[2001:db8::1]:53"}, []string{"[2001:db8::2]:53", "[2001:db8::1]:53"}},
++	} {
++		t.Run(testCase.name, func(t *testing.T) {
++			resolver := dnsinfo.Resolver{Servers: addrPorts(testCase.servers...), Search: []string{"example.com"}, Timeout: 3 * time.Second}
++			before := slices.Clone(resolver.Servers)
++			config := newConfig(resolver)
++			if got := serverStrings(config); !slices.Equal(got, testCase.want) {
++				t.Fatalf("servers %v, want %v", got, testCase.want)
++			}
++			if !slices.Equal(resolver.Servers, before) {
++				t.Fatal("the resolver's own list was reordered")
++			}
++			if !slices.Equal(config.Search, []string{"example.com."}) || config.Timeout != 3*time.Second || config.Attempts != 2 || config.Ndots != 1 {
++				t.Fatalf("other settings changed: %+v", config)
++			}
++		})
++	}
++}
++
++// A network with no resolvers keeps the loopback defaults, IPv4 first as before.
++func TestNewConfigWithoutResolvers(t *testing.T) {
++	config := newConfig(dnsinfo.Resolver{})
++	if got := serverStrings(config); !slices.Equal(got, []string{"127.0.0.1:53", "[::1]:53"}) {
++		t.Fatalf("servers %v", got)
++	}
++}
++
++type defaultInterfaceMonitor struct {
++	tun.DefaultInterfaceMonitor
++	defaultInterface *control.Interface
++}
++
++func (m *defaultInterfaceMonitor) DefaultInterface() *control.Interface { return m.defaultInterface }
++
++type fakeSystemDNS struct {
++	configuration *dnsinfo.Configuration
++	copies        int
++	clock         time.Time
++}
++
++// Serves the source a fixed configuration and clock instead of the system's.
++func useFakeSystemDNS(t *testing.T) *fakeSystemDNS {
++	fake := &fakeSystemDNS{clock: time.Unix(1_800_000_000, 0)}
++	oldCopy, oldNow := copyConfiguration, now
++	copyConfiguration = func() *dnsinfo.Configuration {
++		fake.copies++
++		return fake.configuration
++	}
++	now = func() time.Time { return fake.clock }
++	t.Cleanup(func() { copyConfiguration, now = oldCopy, oldNow })
++	return fake
++}
++
++func systemDNS(scoped map[int]string, network string) *dnsinfo.Configuration {
++	configuration := &dnsinfo.Configuration{Resolvers: []dnsinfo.Resolver{
++		{Domain: "local", Servers: addrPorts("224.0.0.251:5353")},
++		{Servers: addrPorts(network)},
++	}}
++	for index, server := range scoped {
++		configuration.ScopedResolvers = append(configuration.ScopedResolvers, dnsinfo.Resolver{InterfaceIndex: index, Servers: addrPorts(server)})
++	}
++	return configuration
++}
++
++func requireServers(t *testing.T, source *Source, want ...string) {
++	t.Helper()
++	if got := serverStrings(source.Configuration()); !slices.Equal(got, want) {
++		t.Fatalf("servers %v, want %v", got, want)
++	}
++}
++
++// Unbraid: the engine's own lookups use the resolvers macOS lists for the default interface, else the network-wide
++// ones, and follow a change of default interface at once.
++func TestSourceFollowsTheDefaultInterface(t *testing.T) {
++	fake := useFakeSystemDNS(t)
++	fake.configuration = systemDNS(map[int]string{11: "192.168.178.1:53", 12: "10.0.0.1:53"}, "192.0.2.53:53")
++	monitor := &defaultInterfaceMonitor{defaultInterface: &control.Interface{Index: 11, Name: "en0"}}
++	source := &Source{interfaceMonitor: monitor}
++	requireServers(t, source, "192.168.178.1:53")
++	requireServers(t, source, "192.168.178.1:53")
++	if fake.copies != 1 {
++		t.Fatalf("%d reads for two lookups within the age limit", fake.copies)
++	}
++	monitor.defaultInterface = &control.Interface{Index: 12, Name: "en1"}
++	requireServers(t, source, "10.0.0.1:53")
++	monitor.defaultInterface = nil
++	requireServers(t, source, "192.0.2.53:53")
++}
++
++// Unbraid: a change on the same interface (System Settings, a DHCP renewal) is read within the age limit, and at once
++// after a network change (Reset).
++func TestSourcePicksUpAChangeOnTheSameInterface(t *testing.T) {
++	fake := useFakeSystemDNS(t)
++	fake.configuration = systemDNS(map[int]string{11: "192.168.178.1:53"}, "192.0.2.53:53")
++	source := &Source{interfaceMonitor: &defaultInterfaceMonitor{defaultInterface: &control.Interface{Index: 11, Name: "en0"}}}
++	requireServers(t, source, "192.168.178.1:53")
++	fake.configuration = systemDNS(map[int]string{11: "192.168.178.2:53"}, "192.0.2.53:53")
++	fake.clock = fake.clock.Add(time.Second)
++	requireServers(t, source, "192.168.178.1:53")
++	fake.clock = fake.clock.Add(5 * time.Second)
++	requireServers(t, source, "192.168.178.2:53")
++	fake.configuration = systemDNS(map[int]string{11: "192.168.178.3:53"}, "192.0.2.53:53")
++	source.Reset()
++	requireServers(t, source, "192.168.178.3:53")
++}
++
++// Unbraid: a read that fails or finds no resolvers right after a network change is not kept: the next lookup reads again.
++func TestSourceRereadsAfterAFailedOrEmptyRead(t *testing.T) {
++	fake := useFakeSystemDNS(t)
++	fake.configuration = systemDNS(map[int]string{11: "192.168.178.1:53"}, "192.0.2.53:53")
++	source := &Source{interfaceMonitor: &defaultInterfaceMonitor{defaultInterface: &control.Interface{Index: 11, Name: "en0"}}}
++	requireServers(t, source, "192.168.178.1:53")
++	for _, missing := range []*dnsinfo.Configuration{nil, {}} {
++		source.Reset()
++		fake.configuration = missing
++		source.Configuration()
++		fake.configuration = systemDNS(map[int]string{11: "10.0.0.1:53"}, "192.0.2.53:53")
++		requireServers(t, source, "10.0.0.1:53")
++	}
++}
+diff --git a/dns/transport/local/systemconfig/source_resolv.go b/dns/transport/local/systemconfig/source_resolv.go
+index a7c0d12..bc18361 100644
+--- a/dns/transport/local/systemconfig/source_resolv.go
++++ b/dns/transport/local/systemconfig/source_resolv.go
+@@ -1,4 +1,4 @@
+-//go:build !windows
++//go:build !windows && !(darwin && cgo)
+ 
+ package systemconfig
+ 

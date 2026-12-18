@@ -1,3 +1,4 @@
+import CoreFoundation
 import CryptoKit
 import Foundation
 
@@ -102,7 +103,8 @@ nonisolated enum RestoreTraffic {
     /// `s` compiled with stand-in tunnels: a provider route gets a WireGuard tunnel of its own (provider routes can't be
     /// connected without a sign-in, which a restore doesn't touch), an own server's route its config, a route waiting for
     /// its config none (refused, as it is). Nil when the compiler refuses the setup.
-    static func compile(_ s: Setup, apps: [String: [String]]) -> Config? {
+    static func compile(_ s: Setup, apps: [String: [String]],
+                        tailnetDNSEnabled: Bool = ConfigVet.tailnetDNSEnabled) -> Config? {
         var links: [String: Link] = [:], blocked: Set<String> = []
         for (n, r) in s.routes.enumerated() {
             if LinkPicker.keyLeftOut(r, in: s) { blocked.insert(r.id) }
@@ -115,7 +117,8 @@ nonisolated enum RestoreTraffic {
             else if r.viaNative, case .wg(let sv, var p, let ports, let entries)? = links[r.id] { p.hopEntry = "192.0.2.1"; links[r.id] = .wg(sv, p, ports: ports, entries: entries) }
         }
         var input = Compiler.Input(setup: s, links: links, blocked: blocked, apps: apps, selfPattern: selfPattern,
-                                   tsSuffix: s.tailscale ? Compiler.trustedStoredSuffix(s.home) : nil, ownerless: .refusedWhileSplit)
+                                   tsSuffix: s.tailscale ? Compiler.trustedStoredSuffix(s.home) : nil, ownerless: .refusedWhileSplit,
+                                   tailnetDNSEnabled: tailnetDNSEnabled)
         // A proxy route with a login that doesn't wait for its password runs, as it will: a made-up password stands in
         // for each, only for this check. It is never stored, shown or sent anywhere.
         input.socks5 = Dictionary(s.routes.compactMap { r in r.socks5.flatMap { !r.keyless && $0.username != nil ? ($0.item, "x") : nil } }) { a, _ in a }
@@ -151,6 +154,108 @@ nonisolated enum RestoreTraffic {
         return .wg(Server(name: r.name, host: host, ip: host, publicKey: peer.publicKey, load: 0), peer)
     }
 
+    private enum ManualCheck {
+        case legacy
+        case scope([String: Any])
+        case unknown
+    }
+
+    private static func manualTrue(_ value: Any?) -> Bool {
+        guard let flag = value as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() else { return false }
+        return flag.boolValue
+    }
+
+    private static func manualServer(_ value: Any?, in c: Config) -> Bool {
+        guard let tag = value as? String, let server = c.servers[tag] else { return false }
+        if tag == "dns-tailnet" {
+            return server["type"] as? String == "tailscale" && server["endpoint"] as? String == Compiler.tsTag
+        }
+        guard server["type"] as? String == "udp", let detour = server["detour"] as? String,
+              let address = server["server"] as? String, DnsRules.server(address) == address else { return false }
+        return ["home-wg", Compiler.tsTag].contains(detour)
+            || tag.hasPrefix("dns-rule-") && detour == c.final && detour.hasPrefix("r-") && ConfigVet.previewOutsideResolver(address)
+    }
+
+    private static func carvedScope(_ decision: ManualCheck, excluding: String?) -> ManualCheck {
+        guard case .scope(let predicate) = decision, let excluding else { return decision }
+        return .scope(["type": "logical", "mode": "and", "rules": [
+            predicate, ["domain_suffix": [excluding], "invert": true],
+        ]])
+    }
+
+    /// The compiler puts one canonical suffix in each manual decision. Read only the name-side predicate.
+    private static func manualNameScope(_ rule: [String: Any], keys: Set<String>, addressQuery: Bool = false) -> ManualCheck {
+        let expected = addressQuery ? keys.union(["query_type", "domain_suffix"]) : keys.union(["domain_suffix"])
+        guard Set(rule.keys) == expected, let names = rule["domain_suffix"] as? [String],
+              names.count == 1, let name = names.first, DnsRules.canonical(name) == name
+        else { return .unknown }
+        var predicate: [String: Any] = ["domain_suffix": names]
+        if addressQuery {
+            guard let types = rule["query_type"] as? [String], types.count == 2, Set(types) == ["A", "AAAA"]
+            else { return .unknown }
+            predicate["query_type"] = types
+        }
+        return .scope(predicate)
+    }
+
+    private static func manualDNS(_ original: [String: Any], in c: Config) -> ManualCheck {
+        let (rule, excluding) = ConfigVet.previewCarve(original)
+        func scope(_ predicate: [String: Any], keys: Set<String>, addressQuery: Bool = false) -> ManualCheck {
+            carvedScope(manualNameScope(predicate, keys: keys, addressQuery: addressQuery), excluding: excluding)
+        }
+        let action = rule["action"] as? String
+        if action == "evaluate" {
+            guard manualServer(rule["server"], in: c) else { return .unknown }
+            var keys: Set<String> = ["action", "server"]
+            if let cache = rule["disable_optimistic_cache"] {
+                guard manualTrue(cache) else { return .unknown }
+                keys.insert("disable_optimistic_cache")
+            }
+            return scope(rule, keys: keys, addressQuery: true)
+        }
+        if action == "respond" {
+            guard manualTrue(rule["match_response"]) else { return .unknown }
+            return scope(rule, keys: ["action", "match_response"], addressQuery: true)
+        }
+        if rule["disable_cache"] != nil {
+            guard rule["action"] == nil, manualTrue(rule["disable_cache"]),
+                  manualServer(rule["server"], in: c) else { return .unknown }
+            return scope(rule, keys: ["server", "disable_cache"])
+        }
+        if let rules = rule["rules"] as? [[String: Any]],
+           rules.contains(where: { $0["match_response"] != nil || $0["ip_accept_any"] != nil }) {
+            let responseKeys: Set<String> = ["match_response", "ip_accept_any"]
+            guard Set(rule.keys) == ["type", "mode", "rules", "server", "rewrite_ttl"],
+                  rule["type"] as? String == "logical", rule["mode"] as? String == "and",
+                  rule["server"] as? String == "fake", let ttl = rule["rewrite_ttl"] as? NSNumber,
+                  CFGetTypeID(ttl) != CFBooleanGetTypeID(), ttl.doubleValue == 1,
+                  rules.count == 2, Set(rules[1].keys) == responseKeys,
+                  manualTrue(rules[1]["match_response"]), manualTrue(rules[1]["ip_accept_any"])
+            else { return .unknown }
+            return scope(rules[0], keys: [], addressQuery: true)
+        }
+        return .legacy
+    }
+
+    private static func manualResolve(_ original: [String: Any], in c: Config) -> ManualCheck {
+        let (rule, excluding) = ConfigVet.previewCarve(original)
+        guard rule["action"] as? String == "resolve",
+              rule["disable_optimistic_cache"] != nil || (rule["strategy"] != nil && manualServer(rule["server"], in: c))
+        else { return .legacy }
+        guard manualServer(rule["server"], in: c), rule["strategy"] as? String == "ipv4_only",
+              rule["inbound"] as? String == "tun" else { return .unknown }
+        var keys: Set<String> = ["action", "server", "strategy", "inbound"]
+        if let cache = rule["disable_optimistic_cache"] {
+            guard manualTrue(cache) else { return .unknown }
+            keys.insert("disable_optimistic_cache")
+        }
+        return carvedScope(manualNameScope(rule, keys: keys), excluding: excluding)
+    }
+
+    private static func strings(_ value: Any?) -> [String] {
+        (value as? [String]) ?? ((value as? String).map { [$0] } ?? [])
+    }
+
     /// A TCP connection to port 443 from `process` (nil: none found) to `name` or to `address`. The name is first looked
     /// up as the system resolver asks for every app (with no program to match): refused or not found, nothing connects
     /// (rejected); a stand-in address, and the connection carries the name to the website rules; a real one from a
@@ -160,7 +265,6 @@ nonisolated enum RestoreTraffic {
         var ip = looked == nil ? address : fakeAddress
         var resolver: String?
         var qtype: String?, process = given, name = looked
-        func strings(_ v: Any?) -> [String] { (v as? [String]) ?? ((v as? String).map { [$0] } ?? []) }
         /// Whether `r` matches; nil when it holds a condition this walk can't judge.
         func matches(_ r: [String: Any]) -> Bool? {
             var hit = true
@@ -203,6 +307,14 @@ nonisolated enum RestoreTraffic {
             var answer: String? = nil
             process = nil
             for r in c.dns {
+                switch manualDNS(r, in: c) {
+                case .unknown: return nil
+                case .scope(let predicate):
+                    // A disjoint rule has no effect; a matching one needs evidence this offline walk lacks.
+                    guard matches(predicate) == false else { return nil }
+                    continue
+                case .legacy: break
+                }
                 guard let hit = matches(r) else { return nil }
                 guard hit else { continue }
                 answer = r["action"] as? String == "predefined" ? "" : r["server"] as? String ?? ""
@@ -217,6 +329,14 @@ nonisolated enum RestoreTraffic {
             }
         }
         for r in c.rules {
+            switch manualResolve(r, in: c) {
+            case .unknown: return nil
+            case .scope(let predicate):
+                // Do not substitute the generic public address for a query through a specific Home resolver.
+                guard matches(predicate) == false else { return nil }
+                continue
+            case .legacy: break
+            }
             guard let hit = matches(r) else { return nil }
             guard hit else { continue }
             if let o = r["outbound"] as? String { return outcome(o) }
@@ -290,6 +410,36 @@ nonisolated enum RestoreTraffic {
         var partly: Set<String> = []
     }
 
+    /// What could not be established for the sampled scopes. An incomplete row may still have a confirmed loss.
+    struct Coverage: Equatable, Sendable {
+        var unknownDefault = false
+        var unknownApps: Set<String> = []
+        var unsampledAppPatterns: Set<String> = []
+        var unknownSites: Set<String> = []
+        /// A site loses protection, but an unknown ordinary outcome prevents telling whether the loss is site-specific.
+        var uncertainSiteAttribution: Set<String> = []
+        var unknownHome: Set<String> = []
+        var limitedSiteSampling = false
+        var omittedManualSuffixes: Set<String> = []
+        var unsampledHomeRanges: Set<String> = []
+
+        var isComplete: Bool { incomplete.isEmpty }
+
+        var incomplete: [RestoreComparison.Reason] {
+            var reasons: [RestoreComparison.Reason] = []
+            if unknownDefault { reasons.append(.defaultRoute) }
+            reasons += unknownApps.sorted().map(RestoreComparison.Reason.app)
+            reasons += unsampledAppPatterns.sorted().map(RestoreComparison.Reason.unsampledAppPattern)
+            reasons += unknownSites.sorted().map(RestoreComparison.Reason.site)
+            reasons += uncertainSiteAttribution.sorted().map(RestoreComparison.Reason.siteAttribution)
+            if limitedSiteSampling { reasons.append(.limitedSiteSampling) }
+            reasons += omittedManualSuffixes.sorted().map(RestoreComparison.Reason.manualSuffix)
+            reasons += unknownHome.sorted().map(RestoreComparison.Reason.homeAddress)
+            reasons += unsampledHomeRanges.sorted().map(RestoreComparison.Reason.unsampledHomeRange)
+            return reasons
+        }
+    }
+
     /// How bad a loss is, so the worst of several (an app's copies, a website seen from several apps) is the one kept.
     private static func rank(_ l: Loss?) -> Int { switch l { case .unblocked: 5; case .toDirect, .homeDirect: 4; case .filter: 3; case .providerBlocking: 2; case nil: 0 } }
 
@@ -297,8 +447,12 @@ nonisolated enum RestoreTraffic {
     /// says; websites are walked from every kind of app only while this allows.
     static let maxWalks = 20_000
 
+    private static func appKeys(_ current: Setup, _ next: Setup) -> Set<String> {
+        Set(current.apps.keys).union(next.apps.keys).union(current.prefs.effectiveFilter.apps.keys).union(next.prefs.effectiveFilter.apps.keys)
+    }
+
     static func losses(_ current: Setup, _ next: Setup, apps given: [String: [String]]? = nil) -> Losses? {
-        let keys = Set(current.apps.keys).union(next.apps.keys).union(current.prefs.effectiveFilter.apps.keys).union(next.prefs.effectiveFilter.apps.keys)
+        let keys = appKeys(current, next)
         let proxyPrograms = Set((current.routes + next.routes).compactMap { $0.socks5?.proxyApp })
         // When the catalog was consulted, a proxy companion with no match is absent.
         let fallback = given == nil ? keys.union(proxyPrograms) : keys.subtracting(proxyPrograms)
@@ -317,38 +471,159 @@ nonisolated enum RestoreTraffic {
         }
         let apps = all.filter { stands[$0.key] == $0.key }
         guard let was = compile(current.keeping(apps.keys), apps: apps), let now = compile(next.keeping(apps.keys), apps: apps) else { return nil }
+        let compared = compare(current, next, before: was, after: now, apps: apps, mode: .legacy)
+        guard !compared.coverage.unknownDefault else { return nil }
+        var out = compared.losses
+        for (key, stand) in stands where stand != key { out.apps[key] = out.apps[stand] }
+        return out
+    }
+
+    /// Compare already compiled fixture inputs. Coverage and confirmed effects are independent, and neither
+    /// establishes a result for traffic outside these probes.
+    static func comparison(_ current: Setup, _ next: Setup, before was: Config, after now: Config,
+                           apps: [String: [String]]) -> RestoreComparison {
+        let result = compare(current, next, before: was, after: now, apps: apps, mode: .detailed)
+        return RestoreComparison(losses: result.losses, coverage: result.coverage,
+                                 ruleChanges: ruleChanges(from: current.prefs.dnsRules, to: next.prefs.dnsRules))
+    }
+
+    /// The saved endings for each restore line, in the same order as the Android preview.
+    static func ruleChanges(from before: [DnsRule], to after: [DnsRule]) -> [RestoreComparison.RuleChange] {
+        let beforeEndings = Set(before.map(\.names))
+        let afterEndings = Set(after.map(\.names))
+        let added = after.map(\.names).filter { !beforeEndings.contains($0) }
+        let removed = before.map(\.names).filter { !afterEndings.contains($0) }
+        let changed = after.compactMap { rule -> String? in
+            guard let old = before.first(where: { $0.names == rule.names }), old != rule else { return nil }
+            return rule.names
+        }
+        var changes: [RestoreComparison.RuleChange] = []
+        if !added.isEmpty { changes.append(.added(added)) }
+        if !removed.isEmpty { changes.append(.removed(removed)) }
+        if !changed.isEmpty { changes.append(.changed(changed)) }
+        return changes
+    }
+
+    private enum ComparisonMode { case legacy, detailed }
+
+    private static func processPatterns(in rules: [[String: Any]]) -> Set<String> {
+        var patterns: Set<String> = []
+        for rule in rules {
+            patterns.formUnion(strings(rule["process_path_regex"]))
+            if let children = rule["rules"] as? [[String: Any]] {
+                patterns.formUnion(processPatterns(in: children))
+            }
+        }
+        return patterns
+    }
+
+    /// Fixture builders can pass manual rules straight to the compiler, outside the saved setup.
+    private static func manualSuffixes(in config: Config) -> Set<String> {
+        let decisions = config.dns.map { manualDNS($0, in: config) } + config.rules.map { manualResolve($0, in: config) }
+        func endings(_ predicate: [String: Any]) -> [String] {
+            strings(predicate["domain_suffix"]) + ((predicate["rules"] as? [[String: Any]]) ?? []).flatMap(endings)
+        }
+        var names = Set(decisions.flatMap { decision in
+            guard case .scope(let predicate) = decision else { return [String]() }
+            return endings(predicate)
+        })
+        for original in config.dns {
+            // Local names without a resolver, and names held by the restrictive previews.
+            let (rule, excluding) = ConfigVet.previewCarve(original)
+            let unplaced = Set(rule.keys) == ["domain_suffix", "action"] && rule["action"] as? String == "reject"
+            let held = Set(rule.keys) == ["domain_suffix", "action", "rcode"]
+                && rule["action"] as? String == "predefined" && rule["rcode"] as? String == "REFUSED"
+            guard unplaced || held, let suffixes = rule["domain_suffix"] as? [String] else { continue }
+            names.formUnion((suffixes + [excluding].compactMap { $0 }).filter { DnsRules.canonical($0) == $0 })
+        }
+        return names
+    }
+
+    private static func compare(_ current: Setup, _ next: Setup, before was: Config, after now: Config,
+                                apps: [String: [String]], mode: ComparisonMode) -> (losses: Losses, coverage: Coverage) {
         func pair(_ process: String?, _ name: String?, _ address: String = publicAddress) -> (Outcome, Outcome)? {
             guard let a = connect(was, process: process, name: name, address: address), let b = connect(now, process: process, name: name, address: address) else { return nil }
             return (a, b)
         }
         var out = Losses()
+        var coverage = Coverage()
+        let appPatterns = apps.values.flatMap { $0 } + [selfPattern]
+        if mode == .detailed {
+            let companions = (current.routes + next.routes).compactMap { $0.socks5?.proxyApp }
+            coverage.unknownApps = appKeys(current, next).union(companions).subtracting(apps.keys)
+            // Compiled rules can group copies or several apps without preserving the app keys.
+            // The compiler also uses "." to check for any process, so it needs no separate sample.
+            let compiled = processPatterns(in: was.rules + was.dns + now.rules + now.dns)
+            coverage.unsampledAppPatterns = compiled.subtracting(appPatterns + ["."])
+        }
         let other = outsideName([current, next])
-        let program = outsideProgram(apps.values.flatMap { $0 } + [selfPattern], in: was)
-        guard let d = pair(program, other) else { return nil }
-        out.defaultRoute = loss(d.0, d.1)
+        let program = outsideProgram(appPatterns, in: was)
+        var kinds: [String: String] = [:]
+        var unknownOrdinary: Set<String> = []
+        let hasOrdinaryProgram = mode == .legacy || !was.matches(appPatterns, program)
+        if hasOrdinaryProgram, let d = pair(program, other) {
+            out.defaultRoute = loss(d.0, d.1)
+            kinds["\(d.0)|\(d.1)"] = program
+        } else {
+            coverage.unknownDefault = true
+            if mode == .legacy { return (out, coverage) }
+            unknownOrdinary.insert(program)
+        }
         // Every copy of every app (a bundle can be installed in more than one place, or inside another), the worst kept.
         // Copies that go the same way before and after are one kind of app, for the websites below.
-        var kinds: [String: String] = ["\(d.0)|\(d.1)": program]
+        var paths: Set<String> = []
         // What each walked program loses on its own: a website seen from it says only what is the website's.
         var own: [String: Loss] = [:]
         own[program] = out.defaultRoute
         for (key, patterns) in apps.sorted(by: { $0.key < $1.key }) {
             var worst: Loss?
-            for path in Set(patterns.compactMap(samplePath)).sorted() {
-                guard let o = pair(path, other) else { continue }
+            let samples = patterns.compactMap { pattern -> String? in
+                guard let path = samplePath(pattern), mode == .legacy || was.matches([pattern], path) else { return nil }
+                return path
+            }
+            if samples.isEmpty || samples.count != patterns.count { coverage.unknownApps.insert(key) }
+            for path in Set(samples).sorted() {
+                if mode == .detailed { paths.insert(path) }
+                guard let o = pair(path, other) else {
+                    coverage.unknownApps.insert(key)
+                    if mode == .detailed { unknownOrdinary.insert(path) }
+                    continue
+                }
                 let l = loss(o.0, o.1)
                 if rank(l) > rank(worst) { worst = l }
-                if kinds["\(o.0)|\(o.1)"] == nil { kinds["\(o.0)|\(o.1)"] = path; own[path] = l }
+                let kind = "\(o.0)|\(o.1)"
+                if mode == .detailed || kinds[kind] == nil {
+                    // A name-specific rule in a precompiled input may distinguish otherwise equal programs.
+                    own[path] = l
+                }
+                if kinds[kind] == nil { kinds[kind] = path }
             }
             out.apps[key] = worst
         }
-        for (key, stand) in stands where stand != key { out.apps[key] = out.apps[stand] }
         // Every name with a website rule on either side, and one under it, from every kind of app: a website rule
         // comes before its app's route, so a name given Direct takes an app on a VPN there too.
         // Every saved one, applied or not: whether its name's own resolver comes first is the walk's to find.
         let names = Set(current.sites.keys).union(next.sites.keys).filter(Sites.isClean).sorted()
-        let programs = [program] + kinds.values.filter { $0 != program }.sorted()
-        let fromApps = names.count * 2 * programs.count <= maxWalks ? programs : [program]
+        if mode == .detailed {
+            for (setup, config) in [(current, was), (next, now)] {
+                let emitted = manualSuffixes(in: config)
+                // A probe for a parent website can miss a narrower manual suffix altogether.
+                coverage.omittedManualSuffixes.formUnion(emitted.subtracting(names))
+                coverage.omittedManualSuffixes.formUnion(Set(setup.prefs.dnsRules.map(\.names)).subtracting(emitted))
+            }
+        }
+        let representatives = [program] + kinds.values.filter { $0 != program }.sorted()
+        let programs = mode == .legacy ? representatives : [program] + paths.filter { $0 != program }.sorted()
+        func fitsSiteBudget(_ programs: [String]) -> Bool { names.count * 2 * programs.count <= maxWalks }
+        coverage.limitedSiteSampling = !fitsSiteBudget(programs)
+        let fromApps: [String]
+        if !coverage.limitedSiteSampling {
+            fromApps = programs
+        } else if mode == .detailed, fitsSiteBudget(representatives) {
+            fromApps = representatives
+        } else {
+            fromApps = [program]
+        }
         // A tailnet's own domain under a saved website (example.org above corp.example.org) is probed too: whether its
         // names get an answer of their own can change with the restore while the website doesn't. Its apex and a name in
         // it no saved website covers, said once, for the closest website above it.
@@ -369,10 +644,11 @@ nonisolated enum RestoreTraffic {
                 var worst: Loss?
                 for probe in probes {
                     for from in fromApps {
-                        guard let o = pair(from, probe) else { continue }
+                        guard let o = pair(from, probe) else { coverage.unknownSites.insert(name); continue }
                         let l = loss(o.0, o.1)
                         // The app's own change (unblocked, say) is said for the app, not again for each website it opens.
                         if l == own[from] ?? nil { continue }
+                        if l != nil, unknownOrdinary.contains(from) { coverage.uncertainSiteAttribution.insert(name) }
                         if rank(l) > rank(worst) { worst = l }
                     }
                 }
@@ -385,12 +661,27 @@ nonisolated enum RestoreTraffic {
         // The edges of every home range either setup reaches through a tunnel (its first and last address: a range
         // narrowed at either end shows there), and one on the local network.
         let ranges = [current, next].flatMap { s in (s.home.tailscale ? s.home.subnets : []) + (s.home.wg.map(Compiler.homeCidrs) ?? []) }
-        for address in Set(ranges.flatMap(edges) + ["192.168.1.20"]).sorted() {
+        let addresses = Set(ranges.flatMap(edges) + ["192.168.1.20"])
+        if mode == .detailed {
+            let routedHomeRanges = (was.rules + now.rules).flatMap { rule -> [String] in
+                guard let exit = rule["outbound"] as? String, exit == "home-wg" || exit == Compiler.tsTag else { return [] }
+                return strings(rule["ip_cidr"])
+            }
+            coverage.unsampledHomeRanges = Set((ranges + routedHomeRanges).compactMap { range in
+                guard let network = Compiler.canonical(range), let bits = network.split(separator: "/").last.flatMap({ Int($0) })
+                else { return range }
+                let size = UInt64(1) << (32 - bits)
+                if size > addresses.count { return network }
+                return addresses.lazy.filter { contains(network, $0) }.count < size ? network : nil
+            })
+        }
+        for address in addresses.sorted() {
             // Through the home tunnel (or the tailnet) before, Direct after.
-            guard let o = pair(program, nil, address), o.0.exit == .home || o.0.exit == .tunnel(Compiler.tsTag), o.1.exit == .direct else { continue }
+            guard let o = pair(program, nil, address) else { coverage.unknownHome.insert(address); continue }
+            guard o.0.exit == .home || o.0.exit == .tunnel(Compiler.tsTag), o.1.exit == .direct else { continue }
             out.home[address] = .homeDirect
         }
-        return out
+        return (out, coverage)
     }
 
     /// The apps whose patterns lie inside another's bundle, or hold another's: found by walking up each path, not by
@@ -426,6 +717,42 @@ nonisolated enum RestoreTraffic {
         return Set(ends).sorted().map { v in [v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255].map(String.init).joined(separator: ".") }
     }
 
+}
+
+/// Saved rule changes, confirmed weakening and the limits of the same offline restore comparison.
+nonisolated struct RestoreComparison: Equatable, Sendable {
+    enum Reason: Equatable, Sendable {
+        case defaultRoute
+        case app(String)
+        case unsampledAppPattern(String)
+        case site(String)
+        case siteAttribution(String)
+        case limitedSiteSampling
+        case manualSuffix(String)
+        case homeAddress(String)
+        case unsampledHomeRange(String)
+    }
+
+    /// Each case carries the full endings for one counted line in a restore preview.
+    enum RuleChange: Equatable, Sendable {
+        case added([String])
+        case removed([String])
+        case changed([String])
+    }
+
+    let losses: RestoreTraffic.Losses
+    let coverage: RestoreTraffic.Coverage
+    let ruleChanges: [RuleChange]
+
+    init(losses: RestoreTraffic.Losses, coverage: RestoreTraffic.Coverage, ruleChanges: [RuleChange] = []) {
+        self.losses = losses
+        self.coverage = coverage
+        self.ruleChanges = ruleChanges
+    }
+
+    var incomplete: [Reason] { coverage.incomplete }
+    /// No weakening found and no coverage gaps in the scopes this comparison models.
+    var isUnchanged: Bool { incomplete.isEmpty && losses == RestoreTraffic.Losses() }
 }
 
 nonisolated private extension Setup {

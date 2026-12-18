@@ -16,6 +16,311 @@ nonisolated enum TsLogin {
         }
     }
 
+    /// One pending-key issuance in this app process, copied into a fresh compiler input and never encoded.
+    struct PendingKeyProof: Equatable, Sendable {
+        private let generation = UUID()
+        private let key: String
+        private let controller: Data?
+
+        init?(_ home: Home) {
+            guard home.tsEnrolled == nil, let key = home.tsAuthKey, !key.isEmpty else { return nil }
+            self.key = Running.fingerprint(key)
+            self.controller = home.tsControlUrl.map { Data($0.utf8) }
+        }
+
+        func matches(_ home: Home) -> Bool {
+            home.tsEnrolled == nil && home.tsAuthKey.map(Running.fingerprint) == key &&
+                home.tsControlUrl.map { Data($0.utf8) } == controller
+        }
+    }
+
+    /// A presentation-only record of a key admitted by a confirmed live apply.
+    struct KeyWait {
+        struct Owner: Equatable {
+            let identity: Int
+            let controller: Data?
+            var keyFingerprint: String? = nil
+
+            func matches(_ home: Home) -> Bool {
+                guard let keyFingerprint, let key = home.tsAuthKey, home.tsEnrolled == nil else { return false }
+                return keyFingerprint == Running.fingerprint(key) && controller == home.tsControlUrl.map { Data($0.utf8) }
+            }
+        }
+
+        struct Submission: Equatable {
+            let id = UUID()
+            let owner: Owner
+        }
+
+        struct Session: Equatable {
+            let owner: Owner
+            let operation: Int
+            let engine: String
+            let watch: Int
+        }
+
+        struct Handoff: Equatable {
+            fileprivate let id = UUID()
+            fileprivate let predecessor: Session
+            fileprivate let transaction: UUID
+        }
+
+        /// One request produced by a browser URL changing the routing of an admitted key attempt.
+        struct RoutingReload<Revision: Equatable> {
+            let event = UUID()
+            let session: Session
+            let issuance: UUID
+            let previous: Revision
+            let target: Revision
+            private(set) var flight: UUID?
+            private var installing = false
+            private var finished = false
+
+            init(session: Session, issuance: UUID, previous: Revision, target: Revision) {
+                self.session = session; self.issuance = issuance; self.previous = previous; self.target = target
+            }
+
+            /// Only the current reload flight can claim; a racing reconciliation may prepare the same event.
+            mutating func prepare(_ flight: UUID, in session: Session?, issuance: UUID?, previous: Revision, target: Revision) {
+                guard !installing, !finished, session == self.session, issuance == self.issuance,
+                      previous == self.previous, target == self.target else { return }
+                self.flight = flight
+            }
+
+            mutating func claim(_ flight: UUID, in session: Session?, issuance: UUID?) -> UUID? {
+                guard !installing, !finished, self.flight == flight, session == self.session, issuance == self.issuance else { return nil }
+                installing = true
+                return event
+            }
+
+            mutating func confirm(_ flight: UUID, event: UUID, owner: Owner?, operation: Int, issuance: UUID?, revision: Revision) -> Bool {
+                guard installing, !finished, self.flight == flight, self.event == event else { return false }
+                finished = true
+                return owner == session.owner && operation == session.operation && issuance == self.issuance && revision == target
+            }
+        }
+
+        struct Offer: Equatable, Identifiable {
+            let id: UUID
+            let submission: UUID
+        }
+
+        private struct Window {
+            let id = UUID()
+            let deadline: ContinuousClock.Instant
+        }
+
+        private var pending: Submission?
+        private var submission: Submission?
+        private var session: Session?
+        private var handoff: Handoff?
+        private var window: Window?
+        private var dismissed = false
+
+        /// A local app action selected a concrete candidate. It will still need a confirmed, effective apply.
+        mutating func select(owner: Owner) -> Submission {
+            clear()
+            let requested = Submission(owner: owner)
+            pending = requested
+            return requested
+        }
+
+        func selected(_ submitted: Submission) -> Bool { pending == submitted }
+
+        static func observesSavedReconnect(identity: Int?, current: Int, erased: Bool) -> Bool {
+            erased && identity == current
+        }
+
+        mutating func abandon(_ submitted: Submission) {
+            if pending == submitted { pending = nil }
+        }
+
+        /// The caller has just confirmed this exact submission in the engine, associated with this watch.
+        mutating func admit(_ submitted: Submission, in confirmed: Session) {
+            guard pending == submitted, submitted.owner == confirmed.owner, !confirmed.engine.isEmpty else { return }
+            pending = nil
+            submission = submitted
+            session = confirmed
+        }
+
+        /// A known app-owned reconfiguration or watch restart. Previous timestamps and actions expire here.
+        mutating func suspend(in confirmed: Session, transaction: UUID) -> Handoff? {
+            guard session == confirmed else { return nil }
+            let next = Handoff(predecessor: confirmed, transaction: transaction)
+            handoff = next
+            session = nil
+            window = nil
+            return next
+        }
+
+        /// Resume only when the caller can prove what took over. An old callback cannot clear a successor.
+        mutating func resume(_ ticket: Handoff, transaction: UUID, in confirmed: Session) {
+            guard handoff == ticket, ticket.transaction == transaction else { return }
+            handoff = nil
+            guard confirmed.owner == ticket.predecessor.owner, confirmed.operation == ticket.predecessor.operation,
+                  confirmed.watch != ticket.predecessor.watch, !confirmed.engine.isEmpty else { clear(); return }
+            session = confirmed
+        }
+
+        /// An old callback has no effect, even when it reports success or approval.
+        mutating func observe(_ status: TailscaleStatus?, in confirmed: Session, at now: ContinuousClock.Instant) -> ContinuousClock.Instant? {
+            guard confirmed == session else { return nil }
+            switch status {
+            case .connected, .stopped:
+                clear()
+            case .signInNeeded:
+                guard window == nil, !dismissed else { return nil }
+                let deadline = now + .seconds(20)
+                window = Window(deadline: deadline)
+                return deadline
+            default:
+                window = nil
+            }
+            return nil
+        }
+
+        func offer(in confirmed: Session, at now: ContinuousClock.Instant) -> Offer? {
+            guard confirmed == session, let submission, let window, !dismissed, window.deadline <= now else { return nil }
+            return Offer(id: window.id, submission: submission.id)
+        }
+
+        mutating func keepWaiting(_ shown: Offer, in confirmed: Session, at now: ContinuousClock.Instant) {
+            guard offer(in: confirmed, at: now) == shown else { return }
+            dismissed = true
+            window = nil
+        }
+
+        /// Called at the exact explicit browser action, since a reported URL alone has no authority.
+        mutating func chooseBrowser(in confirmed: Session) {
+            if session == confirmed || handoff?.predecessor == confirmed { clear() }
+        }
+
+        func tracks(_ confirmed: Session) -> Bool { session == confirmed }
+        var issuance: UUID? { submission?.id }
+
+        mutating func cancelHandoff(transaction: UUID) {
+            if handoff?.transaction == transaction { closeObservation() }
+        }
+
+        mutating func closeObservation() {
+            submission = nil; session = nil; handoff = nil; window = nil; dismissed = false
+        }
+
+        mutating func clear() { self = KeyWait() }
+    }
+
+    /// The credential context shown before a user independently opens the key editor.
+    struct KeyEditorContext: Equatable {
+        let server: String?
+        let identity: Int
+        let operation: Int
+    }
+
+    /// Dormant. Keep one editor per owner, call it within the owner's isolation, and pass the live context at each fence.
+    /// Invalidate when an identity operation starts, so returning to the same server and name cannot revive an earlier edit.
+    final class DeviceNameEditor {
+        struct Token: Equatable {
+            fileprivate let id = UUID()
+            fileprivate let owner: KeyEditorContext
+
+            fileprivate func matches(_ current: KeyEditorContext?) -> Bool {
+                guard let current else { return false }
+                return owner.identity == current.identity && owner.operation == current.operation &&
+                    TsLogin.sameServer(owner.server, current.server)
+            }
+        }
+
+        enum Change { case rename(String), reset }
+
+        struct Save: Equatable {
+            fileprivate let token: Token
+            fileprivate let previous: String
+            let hostname: String
+
+            fileprivate init(token: Token, previous: String, hostname: String) {
+                self.token = token; self.previous = previous; self.hostname = hostname
+            }
+        }
+
+        private enum State {
+            case offered(Token), opened(Token, String), saving(Save)
+        }
+
+        private var state: State?
+
+        func offer(for owner: KeyEditorContext) -> Token {
+            let token = Token(owner: owner)
+            state = .offered(token)
+            return token
+        }
+
+        func open(_ token: Token, current: KeyEditorContext?, hostname: String) -> Bool {
+            guard case .offered(token) = state else { return false }
+            state = nil
+            guard token.matches(current) else { return false }
+            state = .opened(token, hostname)
+            return true
+        }
+
+        func beginSave(_ token: Token, change: Change, current: KeyEditorContext?, hostname: String) -> Save? {
+            guard case .opened(token, let previous) = state else { return nil }
+            state = nil
+            guard token.matches(current), previous == hostname else { return nil }
+            let proposed: String? = switch change {
+            case .rename(let raw): TsLogin.deviceName(raw)
+            case .reset: "unbraid"
+            }
+            guard let proposed, proposed != previous else { return nil }
+            let save = Save(token: token, previous: previous, hostname: proposed)
+            state = .saving(save)
+            return save
+        }
+
+        /// The caller must establish compatibility and obtain confirmation separately. The local write is synchronous.
+        func completeSave(_ save: Save, confirmed: Bool, current: KeyEditorContext?, hostname: String,
+                          write: (String?) -> Void) -> Bool {
+            guard case .saving(save) = state else { return false }
+            state = nil
+            guard confirmed, save.token.matches(current), save.previous == hostname else { return false }
+            write(save.hostname == "unbraid" ? nil : save.hostname)
+            return true
+        }
+
+        func invalidate() { state = nil }
+    }
+
+    /// One actual offer from the current status watch; identical link text can be offered again later.
+    struct BrowserOpen: Equatable {
+        let challenge: UUID
+        let identity: Int
+        let operation: Int
+        let watch: Int
+    }
+
+    static func canShowKeySettings(_ offer: KeyWait.Offer, current: KeyWait.Offer?, canNavigate: Bool) -> Bool {
+        canNavigate && current == offer
+    }
+
+    static func browserTarget(_ accepted: Result, raw: String, openedFor context: BrowserOpen,
+                              current: BrowserOpen?, control: String?) -> URL? {
+        guard current == context, accepted.verdict != .refuse, check(raw, controlUrl: control) == accepted else { return nil }
+        return accepted.url.flatMap(URL.init(string:))
+    }
+
+    enum SignInChoice {
+        case keepSavedKey, browser
+    }
+
+    static func prepareSignIn(_ choice: SignInChoice, in setup: inout Setup) {
+        if !setup.tailscale { setup.home.tailscale = true }
+        if choice == .browser { setup.home.tsAuthKey = nil }
+    }
+
+    /// Once the key is forgotten, wait for the engine to offer a link without it.
+    static func canOpenBrowserLink(saved: Home, running: Home?) -> Bool {
+        saved.tsAuthKey == nil && (running?.tsAuthKey == nil || running?.tsEnrolled != nil)
+    }
+
     enum BrowserAction: Equatable {
         case turnOn, resume, enable, wait, open, invalidLink
     }
@@ -126,6 +431,37 @@ nonisolated enum TsLogin {
         return TsEnrolment.sameControl(saved(a), saved(b))
     }
 
+    /// Predicts the existing server edit's effect on a saved, never-enrolled key. This has no save authority.
+    static func pendingKeyLossWarning(_ raw: String, setup: Setup, currentSheet: Bool, setupSaved: Bool,
+                                      phase: Snapshot.Phase, routesTailscale: Bool?, runningHome: Home?,
+                                      latest: TailscaleStatus?, shown: TailscaleStatus?) -> String? {
+        let home = setup.home
+        guard currentSheet, setupSaved, home.tsMethod == nil, home.tsEnrolled == nil,
+              let key = home.tsAuthKey, !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              home.tsControlUrl.map({ controlUrl($0) != nil }) ?? true,
+              latest != .connected, latest != .awaitingApproval,
+              shown != .connected, shown != .awaitingApproval else { return nil }
+
+        switch phase {
+        case .paused, .connecting: return nil
+        case .off: break
+        case .on:
+            guard let routesTailscale else { return nil }
+            if routesTailscale {
+                guard latest == .signInNeeded, shown == .signInNeeded, let runningHome,
+                      runningHome.tsEnrolled == nil, runningHome.tsMethod == nil,
+                      runningHome.tsAuthKey?.utf8.elementsEqual(key.utf8) == true,
+                      sameServer(home.tsControlUrl, runningHome.tsControlUrl) else { return nil }
+            }
+        }
+
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let url = controlUrl(trimmed)
+        guard canSaveControlUrl(trimmed), !setup.refusesTailscaleServerChange(to: url),
+              let updated = change(url: home.tsControlUrl, key: key, to: url, authKey: nil), updated.key == nil else { return nil }
+        return "Changing the server forgets the key you saved."
+    }
+
     static func authKeyServerError(openedFor: String?, current: String?) -> String? {
         sameServer(openedFor, current) ? nil : "The server changed; open this again."
     }
@@ -141,6 +477,11 @@ nonisolated enum TsLogin {
         return (url, key)
     }
 
+    static func deviceName(_ raw: String) -> String? {
+        let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return name.wholeMatch(of: /[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?/) == nil ? nil : name
+    }
+
     static func normalized(_ host: String?) -> String? {
         host.map { h in
             var h = h.lowercased()
@@ -150,4 +491,165 @@ nonisolated enum TsLogin {
     }
 
     private static func isTailscale(_ host: String) -> Bool { host == "tailscale.com" || host.hasSuffix(".tailscale.com") }
+}
+
+/// Settings-only browser setup. Keep off until it is accepted for release.
+nonisolated struct TailscaleBrowserSetup {
+    /// Off by design (owner, 17 Dec 2026): Open Sign-In Page covers browser sign-in; no silent VPN start. Dormant.
+    static let production = false
+    static let buttonTitle = "Sign In with Browser"
+    static let warning = "Forgets the saved auth key."
+    static let waitingText = "Getting the sign-in page…"
+
+    let enabled: Bool
+
+    enum Presentation: Equatable {
+        case legacy(TsLogin.BrowserAction?)
+        case offer(keepKey: TsLogin.BrowserAction?)
+        case waiting
+    }
+
+    func presentation(_ action: TsLogin.BrowserAction?, hasSavedKey: Bool, waiting: Bool) -> Presentation {
+        guard enabled, let action else { return .legacy(action) }
+        if waiting { return .waiting }
+        guard hasSavedKey else { return .legacy(action) }
+        switch action {
+        case .turnOn, .resume, .enable: return .offer(keepKey: action)
+        case .wait, .open, .invalidLink: return .offer(keepKey: nil)
+        }
+    }
+
+    func choice(hasSavedKey: Bool, phase: Snapshot.Phase, held: Bool = false, standIn: Bool = false,
+                wipePending: Bool = false, signingOut: Bool = false) -> TsLogin.SignInChoice? {
+        // Resuming can clear a pause and its traffic blocks. Leave that to the explicit Resume action.
+        guard enabled, hasSavedKey, !held, !standIn, !wipePending, !signingOut,
+              phase == .off || phase == .on else { return nil }
+        return .browser
+    }
+
+    static func prepare(in setup: inout Setup) {
+        setup.home.tailscale = true
+        TsLogin.prepareSignIn(.browser, in: &setup)
+    }
+
+    struct Rollback {
+        let stopVPN: Bool
+        let enabledHomeAccess: Bool
+
+        init(phase: Snapshot.Phase, hadHomeAccess: Bool) {
+            stopVPN = phase == .off
+            enabledHomeAccess = !hadHomeAccess
+        }
+
+        func restoreAccess(in setup: inout Setup) {
+            if enabledHomeAccess { setup.home.tailscale = false }
+        }
+    }
+
+    /// Tracks which sign-in is still current and which effects it owns if cancelled.
+    struct Attempt {
+        let id = UUID()
+        let identity: Int
+        let operation: Int
+        let rollback: Rollback
+        private let previous: Data?
+        private(set) var claimed = false
+        private var vpnGeneration: Int?
+
+        init(previous: String?, identity: Int, operation: Int, rollback: Rollback) {
+            self.previous = previous.map { Data($0.utf8) }
+            self.identity = identity
+            self.operation = operation
+            self.rollback = rollback
+        }
+
+        static func take(from pending: inout Attempt?, matching id: UUID?) -> Attempt? {
+            guard let attempt = pending, id == nil || attempt.id == id else { return nil }
+            pending = nil
+            return attempt
+        }
+
+        mutating func beginVPNStart(after generation: Int) -> Bool {
+            guard rollback.stopVPN, vpnGeneration == nil else { return false }
+            vpnGeneration = generation + 1
+            return true
+        }
+
+        func isCurrent(identity: Int, operation: Int, enabled: Bool, hasSavedKey: Bool, status: TailscaleStatus?,
+                       signingOut: Bool = false, pausePending: Bool = false, claimed: Bool = false) -> Bool {
+            guard !signingOut, !pausePending, identity == self.identity, enabled, !hasSavedKey,
+                  status != .connected, status != .awaitingApproval else { return false }
+            return claimed ? canOpenClaim(operation: operation) : !self.claimed && operation == self.operation
+        }
+
+        func shouldFinish(operation: Int, enabled: Bool, hasSavedKey: Bool, storeReady: Bool,
+                          status: TailscaleStatus?) -> Bool {
+            // Enrollment can replace the saved identity. The operation must still be the one that began sign-in.
+            operation == self.operation && enabled && !hasSavedKey && storeReady &&
+                (status == .connected || status == .awaitingApproval)
+        }
+
+        func shouldRestoreAccess(identity: Int, enabled: Bool) -> Bool {
+            rollback.enabledHomeAccess && enabled && identity == self.identity
+        }
+
+        func shouldStopVPN(generation: Int, phase: Snapshot.Phase, pausePending: Bool) -> Bool {
+            vpnGeneration == generation && phase != .paused && !pausePending
+        }
+
+        func isFresh(_ link: String) -> Bool {
+            Data(link.utf8) != previous
+        }
+
+        mutating func claim(_ link: String, ready: Bool, operation: Int) -> String? {
+            guard !claimed, ready, operation == self.operation, isFresh(link) else { return nil }
+            claimed = true
+            return link
+        }
+
+        func canOpenClaim(operation: Int) -> Bool {
+            claimed && operation == self.operation
+        }
+    }
+}
+
+// A browser sign-in link, bound to the sign-in session that produced it. Dormant: no caller yet.
+nonisolated extension TsLogin {
+    /// A link a browser sign-in handed out, with the session it belongs to. Opening it later is allowed only while that
+    /// same session is still the current one; a link from an earlier session is never opened. It carries no request to
+    /// erase a saved key or the enrolled identity: whoever opens it can only open it.
+    struct BrowserSignInGrant: Equatable, Sendable {
+        /// What the grant is checked against: the sign-in session now in force.
+        struct Session: Equatable, Sendable {
+            let id: UUID
+            let tsGeneration: Int
+            let enrollmentLabel: String?
+            /// The user chose "resume" for this very session, so a changed enrollment label no longer matters.
+            let explicitResume: Bool
+
+            init(id: UUID, tsGeneration: Int, enrollmentLabel: String?, explicitResume: Bool = false) {
+                self.id = id; self.tsGeneration = tsGeneration
+                self.enrollmentLabel = enrollmentLabel; self.explicitResume = explicitResume
+            }
+        }
+
+        let sessionID: UUID
+        let tsGeneration: Int
+        let enrollmentLabel: String?
+        let link: String
+
+        init(session: Session, link: String) {
+            sessionID = session.id; tsGeneration = session.tsGeneration
+            enrollmentLabel = session.enrollmentLabel; self.link = link
+        }
+
+        /// Same session and same Tailscale generation, and either the same enrollment label or an explicit resume.
+        func isCurrent(for session: Session) -> Bool {
+            guard sessionID == session.id, tsGeneration == session.tsGeneration else { return false }
+            return session.explicitResume || enrollmentLabel == session.enrollmentLabel
+        }
+
+        /// Never: a grant opens a link and nothing else.
+        var requestsKeyErase: Bool { false }
+    }
 }

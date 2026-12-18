@@ -127,7 +127,7 @@ nonisolated struct Mullvad: Provider {
         var usable: [Relay] { listed.filter { validWgKey($0.publicKey) } }
     }
 
-    struct SsIngress {
+    struct SsIngress: Hashable, Sendable {
         let ip: String
         let port: Int
     }
@@ -170,8 +170,11 @@ nonisolated struct Mullvad: Provider {
     }
 
     static func ssIngress(_ relay: Relay, _ list: RelayList) -> [SsIngress] {
+        ssIngress(relay, ranges: ssPortRanges(list))
+    }
+
+    private static func ssIngress(_ relay: Relay, ranges: [ClosedRange<Int>]) -> [SsIngress] {
         let dedicated = dedicatedIngress(relay)
-        let ranges = ssPortRanges(list)
         // A primary address requires an advertised port. Dedicated addresses also accept UDP 443 without one.
         guard !ranges.isEmpty else { return dedicated.map { SsIngress(ip: $0, port: 443) } }
         let addresses = dedicated.isEmpty && ssAddress(relay.ip) ? [relay.ip] : dedicated
@@ -182,6 +185,48 @@ nonisolated struct Mullvad: Provider {
             index -= range.count
         }
         return []
+    }
+
+    /// Resolve a candidate row for the already installed relay. If the catalogue no longer identifies
+    /// that exact relay unambiguously, there is no same-relay retry.
+    static func ssRetryCandidates(for server: Server, in list: RelayList) -> [SsIngress] {
+        let matches = list.wireguard.relays.filter {
+            $0.hostname == server.host && $0.ip == server.ip && $0.publicKey == server.publicKey
+        }
+        guard matches.count == 1, let relay = matches.first else { return [] }
+        return ssRetryCandidates(relay, list)
+    }
+
+    /// Possible alternate ingresses for the exact selected catalogue relay, starting with today's primary.
+    static func ssRetryCandidates(_ relay: Relay, _ list: RelayList) -> [SsIngress] {
+        guard list.usable.contains(relay) else { return [] }
+        let limit = 8
+        let ranges = ssPortRanges(list)
+        let ingress = ssIngress(relay, ranges: ranges)
+        guard let first = ingress.first else { return [] }
+        var ports = [first.port]
+        if ranges.isEmpty {
+            ports += tunnelPorts.filter { $0 != first.port }
+        } else {
+            // Advertised ports above the primary first, then wrap to the start.
+            collect: for window in [(first.port + 1)..<65536, 1..<first.port] {
+                for range in ranges {
+                    let start = max(range.lowerBound, window.lowerBound)
+                    let end = min(range.upperBound + 1, window.upperBound)
+                    guard start < end else { continue }
+                    ports.append(contentsOf: (start..<end).prefix(limit - ports.count))
+                    if ports.count == limit { break collect }
+                }
+            }
+        }
+
+        // Address and port choices are unique. Each pass over addresses shifts the port by one.
+        let count = min(limit, min(limit, ingress.count) * ports.count)
+        return (0..<count).map { attempt in
+            let address = attempt % ingress.count
+            let round = attempt / ingress.count
+            return SsIngress(ip: ingress[address].ip, port: ports[(address + round) % ports.count])
+        }
     }
 
     /// A malformed optional array member leaves the other members decodable.
@@ -199,6 +244,7 @@ nonisolated struct Mullvad: Provider {
     private static let apiAddress = "45.83.223.196"
     private static let dns = "10.64.0.1"
     private static let port = 51820
+    private static let tunnelPorts = [port, 53, 123, 4500]
 
     let id = "mullvad"
     let disguiseMode: DisguiseMode? = .shadowsocks
@@ -745,7 +791,7 @@ nonisolated struct Mullvad: Provider {
             }
             peer.ss = SsHop(server: first.ip, port: first.port, method: ssMethod, password: ssPassword)
         }
-        return .wg(sv, peer, ports: [51820, 53, 123, 4500])
+        return .wg(sv, peer, ports: tunnelPorts)
     }
 
     /// Mullvad's Shadowsocks hop: the cipher and password its ingress servers take, as its own apps use.

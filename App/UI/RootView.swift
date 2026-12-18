@@ -32,25 +32,124 @@ struct SiteTarget: Identifiable {
 /// Shared by the main window and the menu bar scene, including when the window is closed.
 @Observable final class Presentation {
     static let shared = Presentation()
-    var picker: PickerTarget?
+    var picker: PickerTarget? { didSet { if picker != nil { cancelWidgetRoute() } } }
     /// The protection reminder is showing above the pages: nothing else that only asks (the support band) joins it.
     var safetyShowing = false
     /// The page on show, or to show when the window next appears (a route clicked in the menu bar panel). Kept here and
     /// not in the window's state, so only the sidebar's selection and the page itself redraw when it changes.
-    var page: Page? = .apps(nil)
+    var page: Page? = .apps(nil) {
+        didSet { if page != oldValue { cancelWidgetRoute() } }
+    }
+    private(set) var widgetRoute: WidgetRouteNavigation.Request?
+    private(set) var widgetAppsReset = 0
+    @ObservationIgnored private var widgetRouteTimeout: Task<Void, Never>?
+    @ObservationIgnored private var widgetRouteInput: Any?
+
+    func offerWidgetRoute(_ target: Snapshot.WidgetDestination, generation: String, coldDeadline: ContinuousClock.Instant) {
+        let now = ContinuousClock.now
+        if let pending = widgetRoute, now < pending.deadline {
+            if pending.target != target || pending.generation != generation { cancelWidgetRoute() }
+            return
+        }
+        cancelWidgetRoute()
+        let mayWait = now < coldDeadline
+        let deadline = mayWait ? coldDeadline : now.advanced(by: .seconds(6))
+        let request = WidgetRouteNavigation.Request(target: target, generation: generation, deadline: deadline, mayWait: mayWait)
+        widgetRoute = request
+        // A click or key in any app window may open and close a draft before SwiftUI sees its intermediate state.
+        widgetRouteInput = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown]) { [weak self] event in
+            MainActor.assumeIsolated { self?.cancelWidgetRoute() }
+            return event
+        }
+        widgetRouteTimeout = Task { [weak self] in
+            do { try await ContinuousClock().sleep(until: request.deadline) } catch { return }
+            if self?.widgetRoute?.arrival == request.arrival { self?.cancelWidgetRoute() }
+        }
+    }
+
+    func cancelWidgetRoute() {
+        guard widgetRoute != nil else { return }
+        widgetRoute = nil
+        widgetRouteTimeout?.cancel()
+        widgetRouteTimeout = nil
+        if let widgetRouteInput { NSEvent.removeMonitor(widgetRouteInput) }
+        widgetRouteInput = nil
+    }
+
+    func showWidgetRoute(_ target: Snapshot.WidgetDestination) {
+        cancelWidgetRoute()
+        switch target {
+        case .allApps:
+            widgetAppsReset &+= 1
+            if page != .apps(nil) { page = .apps(nil) }
+        case .route(let id):
+            if page != .apps(id) { page = .apps(id) }
+        }
+    }
     /// The route being renamed. Its alert lives in the window, since menus drop the modifiers that would host it.
-    var renaming: String?
+    var renaming: String? { didSet { if renaming != nil { cancelWidgetRoute() } } }
+    var newRouteName = ""
+
+    func beginRename(_ route: Route) {
+        newRouteName = route.imported ? route.name : route.customName ?? ""
+        renaming = route.id
+    }
+
     /// The route about to be removed: its apps go back to the default and it can't be brought back, so it is confirmed first.
-    var removing: String?
+    var removing: String? { didSet { if removing != nil { cancelWidgetRoute() } } }
     /// "Which app runs this proxy?" for a route: before Make Default, or from Change Proxy App….
-    var proxyApp: ProxyAppAsk?
+    var proxyApp: ProxyAppAsk? { didSet { if proxyApp != nil { cancelWidgetRoute() } } }
     /// The default route was just given a proxy on this Mac without its app: asked once the picker has closed.
-    var proxyAppNext: String?
-    var addSite: SiteTarget?
+    var proxyAppNext: String? { didSet { if proxyAppNext != nil { cancelWidgetRoute() } } }
+    var addSite: SiteTarget? { didSet { if addSite != nil { cancelWidgetRoute() } } }
     /// The first app was just blocked: ask whether Block covers the home network too.
-    var blockScope = false
+    var blockScope = false { didSet { if blockScope { cancelWidgetRoute() } } }
+    var widgetDraftOpen: Bool {
+        picker != nil || renaming != nil || removing != nil || proxyApp != nil || proxyAppNext != nil ||
+            addSite != nil || blockScope || tourStep != nil || BackupFlow.shared.step != nil || LoginItem.shared.offer ||
+            NSApp.modalWindow != nil || NSApp.windows.contains { $0.isVisible && $0.attachedSheet != nil }
+    }
+
     var settingsTab: Int?
-    var tourStep: Int?
+    var settingsProtectionDraft = false
+    struct SlowKeySettingsOpening: Equatable {
+        let offer: TsLogin.KeyWait.Offer
+        let deadline: ContinuousClock.Instant
+    }
+
+    private(set) var slowKeySettings: SlowKeySettingsOpening?
+    @ObservationIgnored private var slowKeySettingsExpiry: Task<Void, Never>?
+
+    func showSlowKeySettings(_ offer: TsLogin.KeyWait.Offer) {
+        if let opening = slowKeySettings, opening.deadline <= .now { clearSlowKeySettings() }
+        guard slowKeySettings == nil, mayShowSlowKeySettings(offer), AppDelegate.openSettings != nil else { return }
+        let opening = SlowKeySettingsOpening(offer: offer, deadline: .now + .seconds(1))
+        slowKeySettings = opening
+        // A cold scene takes a turn to mount. Expiry only drops the hint; it never opens or changes a pane.
+        slowKeySettingsExpiry = Task { [weak self] in
+            do { try await Task.sleep(until: opening.deadline, clock: .continuous) } catch { return }
+            guard self?.slowKeySettings == opening else { return }
+            self?.clearSlowKeySettings()
+        }
+        AppDelegate.openSettingsWindow()
+    }
+
+    func takeSlowKeySettings(_ opening: SlowKeySettingsOpening) -> Bool {
+        guard slowKeySettings == opening else { return false }
+        clearSlowKeySettings()
+        return .now < opening.deadline && mayShowSlowKeySettings(opening.offer)
+    }
+
+    func clearSlowKeySettings() {
+        slowKeySettingsExpiry?.cancel(); slowKeySettingsExpiry = nil
+        if slowKeySettings != nil { slowKeySettings = nil }
+    }
+
+    private func mayShowSlowKeySettings(_ offer: TsLogin.KeyWait.Offer) -> Bool {
+        TsLogin.canShowKeySettings(offer, current: AppModel.shared.vpn.tsSlowKeyOffer,
+                                  canNavigate: settingsTab == nil && !widgetDraftOpen && !settingsProtectionDraft)
+    }
+    var tourStep: Int? { didSet { if tourStep != nil { cancelWidgetRoute() } } }
     func startTour() { page = .apps(nil); tourStep = 0; AppDelegate.openMain() }
     func nextTour() {
         guard let step = tourStep else { return }
@@ -112,7 +211,9 @@ struct RootView: View {
     @State private var addAfterPicker = false
     /// The picker's target while "Add a Provider" is open, so the picker comes back for it afterwards.
     @State private var resumePicker: String?
-    @State private var newName = ""
+    @State private var attentionClockStart = Date.now
+    @State private var dnsConfirmation = DNSConflict.Confirmation()
+    @State private var dnsConflict = DNSConflict.none
     @Environment(\.undoManager) private var undo
 
     /// The narrowest a page gets, and the bands above it with it.
@@ -126,9 +227,84 @@ struct RootView: View {
             || presentation.picker != nil || presentation.addSite != nil || adding || addAfterPicker
     }
 
+    // A restore or app-owned draft must survive even if the request arrived while a window was still mounting.
+    private var widgetRouteBlocked: Bool {
+        adding || addAfterPicker || resumePicker != nil || presentation.widgetDraftOpen || model.widgetRouteUnavailable
+    }
+
+    private var widgetRouteReadiness: WidgetRouteNavigation.Readiness {
+        let vpn = model.vpn, tunnel = vpn.tunnel
+        let status: Lifecycle.Status?
+        if !tunnel.statusLoaded { status = nil }
+        else {
+            status = switch tunnel.status {
+            case .connected: .connected
+            case .disconnected, .invalid: .stopped
+            case .disconnecting: .stopping
+            default: .connecting
+            }
+        }
+        return WidgetRouteNavigation.readiness(phase: vpn.state.phase, status: status, standIn: vpn.state.runState.standIn,
+                                               storedSetupReady: model.store.widgetSetupReady,
+                                               confirmedRunning: vpn.profileSwitchEngine != nil && vpn.routing != nil,
+                                               runningMatches: vpn.running == model.setup, confirmedPause: tunnel.applied != nil)
+    }
+
+    private struct WidgetRouteDecision: Equatable {
+        let arrival: UUID
+        let outcome: WidgetRouteNavigation.Outcome
+    }
+
+    private var widgetRouteDecision: WidgetRouteDecision? {
+        guard let request = presentation.widgetRoute else { return nil }
+        let outcome = request.resolve(now: .now, generation: model.profileGeneration,
+                                      readiness: widgetRouteReadiness, busy: widgetRouteBlocked,
+                                      routes: model.setup.routes.map(\.id))
+        return WidgetRouteDecision(arrival: request.arrival, outcome: outcome)
+    }
+
+    private func settleWidgetRoute() {
+        switch widgetRouteDecision?.outcome {
+        case .show(let target): presentation.showWidgetRoute(target)
+        case .discard: presentation.cancelWidgetRoute()
+        case .wait, nil: break
+        }
+    }
+
     /// The update question waits while another question, sheet or the tour (or its offer) is up.
     private var holdUpdateAsk: Bool {
         busy || model.limitAsk != nil || loginItem.offer || model.store.tourPending || presentation.tourStep != nil
+    }
+
+    private struct DNSCheckContext: Equatable {
+        let connectedSince: Date?
+        let networkMark: String?
+        let online: Bool
+    }
+
+    private var dnsCheckContext: DNSCheckContext {
+        let state = model.vpn.state
+        let connected = model.signedIn && state.phase == .on && state.runState.standIn == .none
+            && state.runState.appliedSetup != nil
+        return DNSCheckContext(connectedSince: connected ? state.since : nil,
+                               networkMark: model.autoSwitch.mark, online: model.autoSwitch.online)
+    }
+
+    private var dnsWarning: String? {
+        dnsCheckContext.connectedSince == nil ? nil : dnsConflict.text
+    }
+
+    private func checkDNSConflict() async {
+        let context = dnsCheckContext
+        guard context.connectedSince != nil else { return }
+        let reading = await SystemDNSResolvers.read()
+        guard !Task.isCancelled, context == dnsCheckContext else { return }
+        dnsConflict = dnsConfirmation.observe(reading, connected: true, now: .now)
+    }
+
+    private func clearDNSConflict() {
+        dnsConfirmation = DNSConflict.Confirmation()
+        dnsConflict = .none
     }
 
     /// Whether the window is quiet enough for the support card to ask.
@@ -139,6 +315,7 @@ struct RootView: View {
         let notice = store.newerSetup || model.notice != nil || (store.unsaved && !store.unsavedDismissed) || !state.blocked.isEmpty
             || !state.silent.isEmpty || presentation.safetyShowing || BackupFlow.shared.step != nil
             || model.switchingProfile != nil || model.refusedProfile != nil || !Attention().keySetupNames(now: .now).isEmpty
+            || dnsWarning != nil
         return WindowCalm(termsAccepted: store.termsAccepted, signedIn: model.signedIn, updateShowing: updates.askPending || updates.showNotice,
                           noticeShowing: notice, asking: holdUpdateAsk, phase: state.phase, error: state.error != nil)
     }
@@ -178,11 +355,20 @@ struct RootView: View {
                         // narrower than the page: the window's smallest size is measured at no width, where a band's
                         // wrapping text is one letter a line and thousands of points tall, and the window grows to it.
                         .safeAreaInset(edge: .top, spacing: 0) {
-                            VStack(spacing: 0) { Attention(); SafetyNotice(); UpdateAsk(hold: holdUpdateAsk); UpdateNotice(); SupportCard(calm: supportCalm.isCalm) }
+                            TimelineView(.periodic(from: attentionClockStart, by: 5)) { context in
+                                VStack(spacing: 0) {
+                                    Attention(now: context.date, dnsWarning: dnsWarning)
+                                    SafetyNotice()
+                                    UpdateAsk(hold: holdUpdateAsk)
+                                    UpdateNotice()
+                                    SupportCard(calm: supportCalm.isCalm)
+                                }
                                 .frame(minWidth: Self.pageMinWidth)
+                                .task(id: context.date) { await checkDNSConflict() }
                                 #if DEBUG
                                 .onGeometryChange(for: CGRect.self) { $0.frame(in: .global) } action: { BandProbe.frame = $0 }
                                 #endif
+                            }
                         }
                         // The smallest height holds the bands and the page together: a band that appears takes its room
                         // from the page, which scrolls, and never makes the window grow by itself.
@@ -201,26 +387,33 @@ struct RootView: View {
             }
         }
         .focusedSceneValue(\.goTo, goTo)
+        .onChange(of: widgetRouteDecision, initial: true) { _, _ in settleWidgetRoute() }
+        .onChange(of: dnsCheckContext) { clearDNSConflict() }
+        .onChange(of: dnsWarning) { _, message in
+            if let message { AccessibilityNotification.Announcement(message).post() }
+        }
+        .onDisappear {
+            presentation.cancelWidgetRoute()
+            clearDNSConflict()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if (note.object as? NSWindow)?.canBecomeMain == true { presentation.cancelWidgetRoute() }
+        }
         // A route removed while its page is open or kept for later: back to All Apps rather than an empty page.
         .onChange(of: model.setup.sidebarRoutes, initial: true) { _, ids in
             if case .apps(let id?) = presentation.page, !ids.contains(id) { presentation.page = .apps(nil) }
         }
-        .alert("Over your plan's limit", isPresented: Binding(get: { model.limitAsk != nil }, set: { if !$0 { model.limitAsk = nil } })) {
-            if let ask = model.limitAsk {
-                if let server = ask.server, let share = ask.share {
-                    Button("Use \(server) for Both Routes") { model.limitAsk = nil; share() }
-                }
-                Button("Change Anyway") { model.limitAsk = nil; ask.confirm() }
-                Button("Cancel", role: .cancel) { model.limitAsk = nil }
-            }
-        } message: { Text(model.limitAsk?.text ?? "") }
-        .alert("Rename Route", isPresented: Binding(get: { presentation.renaming != nil }, set: { if !$0 { presentation.renaming = nil } })) {
-            TextField("Name", text: $newName, prompt: Text("e.g. Home VPS"))
-            Button("Save") { if let id = presentation.renaming { model.renameRoute(id, newName) } }
-                .disabled(newName.trimmingCharacters(in: .whitespaces).isEmpty)
+        // While the location picker is open it asks itself: a window shows no alert behind its sheet.
+        .limitAlert(shown: presentation.picker == nil)
+        .alert("Rename Route", isPresented: Binding(get: { presentation.renaming != nil }, set: { if !$0 { presentation.renaming = nil } }),
+               presenting: model.setup.route(presentation.renaming)) { route in
+            TextField("Name", text: $presentation.newRouteName, prompt: Text(route.imported ? "e.g. Home VPS" : route.originalName))
+            Button("Save") { model.renameRoute(route.id, presentation.newRouteName) }
+                .disabled(route.imported && presentation.newRouteName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             Button("Cancel", role: .cancel) {}
+        } message: { route in
+            if !route.imported { Text("Leave the name empty to use the original name.") }
         }
-        .onChange(of: presentation.renaming) { _, id in newName = id.flatMap { model.setup.route($0)?.name } ?? "" }
         .alert("Block from your home network too?", isPresented: $presentation.blockScope) {
             Button("Block Home Network Too") { model.chooseBlockScope(.home) }
             Button("Internet Only") { model.chooseBlockScope(.internet) }
@@ -286,6 +479,7 @@ struct RootView: View {
 private struct DetailPage: View {
     var body: some View {
         switch Presentation.shared.page ?? .apps(nil) {
+        case .apps(nil): AllAppsContent()
         case .apps(let route): AppsView(route: route)
         case .websites: WebsitesView()
         case .traffic: TrafficView()
@@ -385,7 +579,14 @@ private struct RouteSidebarRow: View {
 
     var body: some View {
         let s = model.setup
-        let apps = model.apps.count(on: id), sites = SiteEdits.applied(id, in: s).count
+        let isDefault = id == s.defaultRoute
+        let sites = SiteEdits.applied(id, in: s).count
+        let appCount = isDefault ? DefaultRouteAppCount(model.apps.apps, in: s, loaded: model.apps.loaded) : nil
+        let apps = isDefault ? nil : model.apps.count(on: id)
+        let badge = apps.map { sites == 0 ? "\($0)" : "\($0) · \(sites)" }
+            ?? DefaultRouteAppCount.badge(appCount, sites: sites)
+        let details: [String] = if let apps { sites == 0 ? [] : [Snapshot.count(apps: apps, sites: sites)] }
+            else { DefaultRouteAppCount.detail(appCount, sites: sites) }
         let silent = model.vpn.state.health(id) == .silent
         Label {
             HStack(spacing: 8) {
@@ -403,11 +604,11 @@ private struct RouteSidebarRow: View {
                     StatusDot(color: Ink.failed).help(RouteHealth.status)
                 }
             }
-        } icon: { Slash(color: s.color(id)).frame(width: Measure.slashColumn) }
-        .badge(silent ? nil : sites == 0 ? Text("\(apps)") : Text("\(apps) · \(sites)"))
+        } icon: { Slash(color: s.color(id), via: s.route(id)?.viaMark == true).frame(width: Measure.slashColumn) }
+        .badge(silent ? nil : badge.map { Text($0) })
         .help((silent ? RouteHealth.status + " · " : "") + (s.route(id).map { place($0, model.vpn.state.servers, tcp: model.vpn.state.autoTcp, routes: s.routes, shadowsocks: model.vpn.state.shadowsocksRoutes) } ?? (id == DIRECT ? "Apps here skip the VPN" : s.blockedReach))
-              + (sites == 0 ? "" : " · " + Snapshot.count(apps: apps, sites: sites)))
-        .accessibilityLabel((id == s.defaultRoute ? "\(s.label(id)), default route" : s.label(id)) + (sites == 0 ? "" : ", " + Snapshot.count(apps: apps, sites: sites))
+              + details.map { " · " + $0 }.joined())
+        .accessibilityLabel((isDefault ? "\(s.label(id)), default route" : s.label(id)) + details.map { ", " + $0 }.joined()
                             + (silent ? ", " + RouteHealth.status : ""))
     }
 }
@@ -422,7 +623,7 @@ struct RouteActions: View {
         let s = model.setup
         let r = s.route(id)
         if r != nil { Button("Change Location…") { openPicker(id) } }
-        if r?.imported == true { Button("Rename…") { Presentation.shared.renaming = id } }
+        if let r, id != DIRECT, id != BLOCK { Button("Rename…") { Presentation.shared.beginRename(r) } }
         if id != s.defaultRoute && id != BLOCK {
             Button("Make Default") {
                 if s.asksProxyApp(id) { Presentation.shared.proxyApp = ProxyAppAsk(id: id, makeDefault: true) } else { model.setDefault(id) }
@@ -484,15 +685,18 @@ extension FocusedValues {
 /// Notices, a connection error and unsaved changes, above whichever page is open.
 private struct Attention: View {
     private let model = AppModel.shared
+    var now = Date.now
+    var dnsWarning: String? = nil
 
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 5)) { context in
-            let newer = model.store.newerSetup
-            // The newer-settings row says it all: not said twice by a refused Connect.
-            let error = model.vpn.state.error.flatMap { newer && $0 == Connection.newer ? nil : $0 }
-            let unsaved = model.store.unsaved && !model.store.unsavedDismissed
-            let names = keySetupNames(now: context.date)
-            if newer || model.notice != nil || error != nil || unsaved || !model.vpn.state.blocked.isEmpty || model.switchingProfile != nil || model.refusedProfile != nil || !names.isEmpty {
+        let newer = model.store.newerSetup
+        // Hide only the exact Connect refusal already represented by the current settings warning.
+        let settingsError = model.store.setupReadBlock == .unsupportedDNSRules ? UnsupportedSetupTexts.title : Connection.newer
+        let error = model.vpn.state.error.flatMap { newer && $0 == settingsError ? nil : $0 }
+        let unsaved = model.store.unsaved && !model.store.unsavedDismissed
+        let names = keySetupNames(now: now)
+        Group {
+            if newer || model.notice != nil || error != nil || unsaved || !model.vpn.state.blocked.isEmpty || model.switchingProfile != nil || model.refusedProfile != nil || !names.isEmpty || dnsWarning != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     if newer { NewerSetupRow().contentButton() }
                     if let name = model.switchingProfile { Text("Switching to \(name) · apps reconnect for a moment") }
@@ -502,6 +706,9 @@ private struct Attention: View {
                     if let n = model.notice { NoticeRow(text: n).contentButton() }
                     if !names.isEmpty { Text("\(names.joined(separator: " and ")) is setting up your key. Its routes can take a minute to work.") }
                     if let e = error { Label(e, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText) }
+                    if let dnsWarning {
+                        Label(dnsWarning, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.warningText)
+                    }
                     ForEach(model.vpn.state.blocked.keys.sorted(), id: \.self) { id in
                         if let reason = model.vpn.state.blocked[id] {
                             Label("Apps on \((model.vpn.state.runState.appliedSetup ?? model.setup).label(id)) are blocked: \(reason)" + (model.vpn.state.retryAt[id].map { ". Next try at \($0.formatted(date: .omitted, time: .standard))." } ?? ""), systemImage: "exclamationmark.triangle.fill")
@@ -663,5 +870,29 @@ private struct UpdateNotice: View {
             .overlay(alignment: .bottom) { Hairline() }
             .fadesIn()
         }
+    }
+}
+
+
+extension View {
+    /// The question when a change would go over the provider's connection limit (`AppModel.limitAsk`). [shown]: this
+    /// window presents it (the location picker does while open, the main window otherwise).
+    func limitAlert(shown: Bool) -> some View { modifier(LimitAlert(shown: shown)) }
+}
+
+private struct LimitAlert: ViewModifier {
+    let shown: Bool
+    private let model = AppModel.shared
+
+    func body(content: Content) -> some View {
+        content.alert("Over your plan's limit", isPresented: Binding(get: { shown && model.limitAsk != nil }, set: { if !$0 { model.limitAsk = nil } })) {
+            if let ask = model.limitAsk {
+                if let server = ask.server, let share = ask.share {
+                    Button("Use \(server) for Both Routes") { model.limitAsk = nil; share() }
+                }
+                Button("Change Anyway") { model.limitAsk = nil; ask.confirm() }
+                Button("Cancel", role: .cancel) { model.limitAsk = nil }
+            }
+        } message: { Text(model.limitAsk?.text ?? "") }
     }
 }

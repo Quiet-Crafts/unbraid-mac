@@ -1,3 +1,4 @@
+import WidgetKit
 import XCTest
 import SwiftUI
 
@@ -33,13 +34,15 @@ final class WidgetActionTests: XCTestCase {
     @MainActor
     func testMediumWidgetReservesDirectAndBlockedRowsAndShowsFailingVia() throws {
         var s = Snapshot(phase: .on, direct: 2, blocked: 1, defaultRoute: DIRECT)
-        s.routes = ["London", "Oslo", "Berlin", "Paris", "Relay"].enumerated().map { index, name in
-            Snapshot.Route(id: name, name: name, code: "WG", hue: index, apps: name == "Relay" ? 0 : 1,
-                           isDefault: false, ok: name != "Relay")
+        let places = [("GB", "United Kingdom"), ("NO", "Norway"), ("DE", "Germany"), ("FR", "France"), ("IE", "Ireland")]
+        s.routes = places.enumerated().map { index, place in
+            let (code, country) = place
+            return Snapshot.Route(id: code, name: country, code: code, hue: index, apps: code == "IE" ? 0 : 1,
+                                  isDefault: false, country: code, ok: code != "IE")
         }
         let current = try widgetRows(s)
         XCTAssertEqual(current.values.map { Mirror(reflecting: $0).descendant("name") as? String },
-                       ["Direct", "Relay", "London", "Oslo", "Blocked"])
+                       ["Direct", "Ireland", "United Kingdom", "Norway", "Blocked"])
         XCTAssertEqual(current.values.map { Mirror(reflecting: $0).descendant("ok") as? Bool },
                        [nil, false, true, true, nil])
         XCTAssertTrue(current.views.contains { find(Circle.self, in: $0) != nil })
@@ -58,9 +61,84 @@ final class WidgetActionTests: XCTestCase {
     }
 
     @MainActor
+    func testWidgetMarksUnusedSharedRoutesSavedWithProfiles() throws {
+        let active = Route(id: "active", loc: .init(countryCode: "NL"))
+        let spare = Route(id: "spare", loc: .init(countryCode: "SE"))
+        let desk = Profile(name: "Desk", defaultRoute: active.id)
+        let setup = Setup(routes: [active, spare], defaultRoute: active.id, profiles: [desk], profile: desk.name)
+        let snapshot = Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false, edited: setup, running: setup,
+                                     exits: 1, week: [], answering: [active.id, spare.id], savedSetupReady: true)
+
+        let rows = try widgetRows(snapshot)
+        XCTAssertEqual(rows.values.map { Mirror(reflecting: $0).descendant("name") as? String }, ["Netherlands", "Sweden"])
+        XCTAssertEqual(rows.values.map { Mirror(reflecting: $0).descendant("note") as? String }, ["Default", "Saved"])
+        XCTAssertEqual(rows.values.map { Mirror(reflecting: $0).descendant("ok") as? Bool }, [true, nil])
+    }
+
+    @MainActor
+    func testMediumWidgetShowsOnlyPublicLabelsInSavedRows() throws {
+        var s = Snapshot(phase: .off, direct: 2, defaultRoute: DIRECT)
+        s.savedRoutes = Snapshot.SavedRoutes(rows: [
+            .init(source: .wireGuard, hue: 0), .init(source: .wireGuard, hue: 1), .init(source: .tailscale, hue: 2),
+        ])
+        let rows = try widgetRows(s)
+        XCTAssertEqual(rows.values.map { Mirror(reflecting: $0).descendant("name") as? String },
+                       ["Direct", "WireGuard", "WireGuard", "Tailscale"])
+        XCTAssertEqual(rows.values.map { Mirror(reflecting: $0).descendant("note") as? String }, ["Default", "Saved", "Saved", "Saved"])
+        XCTAssertFalse(rows.views.contains { find(Circle.self, in: $0) != nil })
+    }
+
+    @MainActor
+    func testWidgetRouteListHasAnActualLinkOnlyInLivePopulatedMediumAndLargeWidgets() throws {
+        let routesURL = "unbraid://routes"
+        var active = Snapshot(phase: .on, exits: 1)
+        active.routes = [Snapshot.Route(id: "synthetic", name: "WireGuard", code: "WG", hue: 0, apps: 1,
+                                        isDefault: true, ok: true)]
+        var savedOnly = Snapshot(phase: .off)
+        savedOnly.savedRoutes = .init(rows: [.init(source: .wireGuard, hue: 0)])
+        var held = savedOnly
+        held.held = true
+
+        for size in [WidgetFamily.systemMedium, .systemLarge] {
+            for snapshot in [active, savedOnly] {
+                let widget = WidgetView(s: snapshot, live: true, size: size)
+                let panel = try XCTUnwrap(find(WidgetView.RoutePanel.self, in: widget.body), "\(size)")
+                XCTAssertEqual(try firstWidgetLink(in: panel.body), routesURL)
+            }
+            let empty = WidgetView(s: Snapshot(phase: .off), live: true, size: size)
+            let emptyPanel = try XCTUnwrap(find(WidgetView.RoutePanel.self, in: empty.body))
+            XCTAssertNil(try firstWidgetLink(in: emptyPanel.body))
+            let stale = WidgetView(s: active, live: false, size: size)
+            let stalePanel = try XCTUnwrap(find(WidgetView.RoutePanel.self, in: stale.body))
+            XCTAssertFalse(stalePanel.list.isEmpty)
+            XCTAssertNil(try firstWidgetLink(in: stalePanel.body))
+            XCTAssertNil(find(WidgetView.RoutePanel.self, in: WidgetView(s: held, live: true, size: size).body))
+        }
+        let small = WidgetView(s: active, live: true, size: .systemSmall)
+        XCTAssertNil(find(WidgetView.RoutePanel.self, in: small.body))
+    }
+
+    @MainActor
+    private func firstWidgetLink(in value: Any, depth: Int = 16) throws -> String? {
+        // Inspect the concrete Link through SwiftUI's style and layout wrappers.
+        if String(reflecting: Swift.type(of: value)).hasPrefix("SwiftUI.Link<") {
+            let url = Mirror(reflecting: value).descendant("destination", "configuration", "url") as? URL
+            return try XCTUnwrap(url, "The concrete SwiftUI Link must contain its destination").absoluteString
+        }
+        guard depth > 0 else { return nil }
+        let mirror = Mirror(reflecting: value)
+        guard mirror.displayStyle != .class else { return nil }
+        for child in mirror.children {
+            if let url = try firstWidgetLink(in: child.value, depth: depth - 1) { return url }
+        }
+        return nil
+    }
+
+    @MainActor
     private func widgetRows(_ snapshot: Snapshot) throws -> any WidgetRowCollection {
         let widget = WidgetView(s: snapshot, live: true, size: .systemMedium)
-        return try XCTUnwrap(find((any WidgetRowCollection).self, in: widget.body))
+        // Link retains its label as an opaque closure. Inspect the same list the widget uses as its label.
+        return try XCTUnwrap(find((any WidgetRowCollection).self, in: widget.routeList.body))
     }
 
     private func find<Value>(_ type: Value.Type, in view: Any, depth: Int = 20) -> Value? {

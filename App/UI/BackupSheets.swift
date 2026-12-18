@@ -41,9 +41,15 @@ final class BackupFlow {
         windows[ObjectIdentifier(w)] = (Weak(window: w), main)
     }
 
+    private var setupRefusal: String? {
+        let store = AppModel.shared.store
+        guard store.setupStandIn else { return nil }
+        return store.setupReadBlock == .unsupportedDNSRules ? BackupTexts.unsupportedStandIn : BackupTexts.refusedForStandIn
+    }
+
     /// Nothing may change the setup while it is a stand-in, nor before the terms are accepted.
     private var refusal: String? {
-        if AppModel.shared.store.setupStandIn { return BackupTexts.refusedForStandIn }
+        if let setupRefusal { return setupRefusal }
         if AppModel.shared.disclosure { return BackupTexts.refusedForTerms }
         return nil
     }
@@ -55,7 +61,7 @@ final class BackupFlow {
     }
 
     func startSave() {
-        if AppModel.shared.store.setupStandIn { Self.notice(BackupTexts.refusedForStandIn); return }
+        if let setupRefusal { Self.notice(setupRefusal); return }
         _ = begin(.save, refuse: Self.notice)
     }
 
@@ -396,7 +402,7 @@ private struct RestoreSheet: View {
             return p
         }()
         let phase = model.vpn.state.phase
-        let notes = BackupTexts.restoreNotes(plan, accounts: model.accounts, tunnelUp: phase == .on || phase == .paused)
+        let notes = BackupTexts.restoreNotes(plan, accounts: model.accounts, tunnelUp: phase == .on || phase == .paused, includeSummaryWarnings: false)
         SheetFrame(title: "Restore Settings", subtitle: BackupTexts.restoreFacts(file: flow.fileName, content)) {
             // As tall as it needs, and scrolling when that is taller than the window: a restore can have a lot to say.
             ViewThatFits(in: .vertical) {
@@ -436,6 +442,12 @@ private struct RestoreSheet: View {
                 Text(Backup.inBackup(content.summary)).fixedSize(horizontal: false, vertical: true)
                 Text("It replaces").overline().padding(.top, 4)
                 Text(Backup.replaces(plan.replaces, keptAs: plan.keptAs)).fixedSize(horizontal: false, vertical: true)
+                ForEach(plan.summaryWarnings, id: \.self) { warning in
+                    Label { Text(warning).fixedSize(horizontal: false, vertical: true) } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Ink.warningText)
+                    }
+                    .font(.system(size: 12)).foregroundStyle(Ink.dim)
+                }
             }
             .padding(.horizontal, 14).padding(.vertical, 12)
             .frame(maxWidth: .infinity, alignment: .leading)

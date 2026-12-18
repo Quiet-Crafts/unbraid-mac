@@ -12,7 +12,7 @@ import Foundation
 
     /// What a record keeps of [s]: an auth key the configuration no longer holds (the node is enrolled) isn't kept either.
     nonisolated static func recorded(_ s: Setup) -> Setup {
-        var s = s
+        var s = s.operationalTailscaleName
         if s.home.tsEnrolled != nil { s.home.tsAuthKey = nil }
         return s
     }
@@ -28,7 +28,7 @@ import Foundation
         let epoch = taintGeneration
         FileWork.shared.submit {
             let data: Data?
-            do { data = try s.map { try JSONEncoder().encode($0) } }
+            do { data = try s.map { try Setup.trustedEncoder().encode($0) } }
             catch { done(false); return }
             let written = vault.write("running.bin", data)
             // A record written since replaces one a pause must not seal from (`taint`).
@@ -56,9 +56,9 @@ import Foundation
         let pruned = await FileWork.shared.read {
             guard FileManager.default.fileExists(atPath: vault.dir.appending(path: "running.bin").path) else { return true }
             guard !blocked, !FileManager.default.fileExists(atPath: vault.dir.appending(path: "running-tainted").path) else { return false }
-            guard let data = vault.read("running.bin"), let record = try? JSONDecoder().decode(State.self, from: data) else { return false }
+            guard let data = vault.read("running.bin"), let record = try? Setup.trustedDecoder().decode(State.self, from: data) else { return false }
             let clean = pruning(record, provider: provider, account: account, current: accounts)
-            guard let encoded = try? JSONEncoder().encode(clean) else { return false }
+            guard let encoded = try? Setup.trustedEncoder().encode(clean) else { return false }
             let written = vault.write("running.bin", encoded)
             done(written)
             return written
@@ -86,7 +86,7 @@ import Foundation
 
     static func load(store: Store = .shared, vault: Sealed = vault) async -> State? {
         if store.awaitsDeletion("running.bin") { return nil }
-        return await FileWork.shared.read { vault.read("running.bin").flatMap { try? JSONDecoder().decode(State.self, from: $0) } }
+        return await FileWork.shared.read { vault.read("running.bin").flatMap { try? Setup.trustedDecoder().decode(State.self, from: $0) } }
     }
 
     /// The record as a takeover needs it: `locked` while it exists but the keychain key can't be read yet (it may be
@@ -100,7 +100,7 @@ import Foundation
             guard vault.keyAvailable else {
                 return FileManager.default.fileExists(atPath: vault.dir.appending(path: "running.bin").path) ? .locked : .none
             }
-            guard let data = try? vault.open("running.bin"), let s = try? JSONDecoder().decode(State.self, from: data) else { return .none }
+            guard let data = try? vault.open("running.bin"), let s = try? Setup.trustedDecoder().decode(State.self, from: data) else { return .none }
             return .record(s)
         }
     }
@@ -111,7 +111,11 @@ import Foundation
     static func sealed(_ s: Setup?, linked: Set<String>? = nil, store: Store = .shared, vault: Sealed = vault, build: String = build) {
         let done = store.writing("sealed.bin"), s = s.map(recorded)
         FileWork.shared.submit {
-            let written = vault.write("sealed.bin", s.flatMap { try? JSONEncoder().encode(SealedState(setup: $0, linked: linked)) })
+            // A record that won't encode is a failed write: nil would delete the one there.
+            let data: Data?
+            do { data = try s.map { try Setup.trustedEncoder().encode(SealedState(setup: $0, linked: linked)) } }
+            catch { done(false); return }
+            let written = vault.write("sealed.bin", data)
             mark("sealed-build", written && s != nil ? build : nil, vault)
             done(written && s != nil)
         }
@@ -192,8 +196,9 @@ import Foundation
         await sealedState(store: store, vault: vault)?.setup
     }
 
+    /// Only call with bytes opened from the sealed connection record.
     nonisolated static func decodeSealed(_ data: Data) -> SealedState? {
-        let decoder = JSONDecoder()
+        let decoder = Setup.trustedDecoder()
         if let state = try? decoder.decode(SealedState.self, from: data) { return state }
         // A record (with a setup or link list) that won't read is unknown, never an older bare setup (read as defaults).
         if let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any], o["setup"] != nil || o["linked"] != nil { return nil }
@@ -211,6 +216,64 @@ import Foundation
     }
 
     nonisolated static func fingerprints(_ accounts: [String: String]) -> [String: String] { accounts.mapValues(fingerprint) }
+
+    /// The same Proton login whatever Proton's bookkeeping in it says: two Proton key accounts that differ only in their
+    /// Gluetun-list choice and in a server-list session ID one of them doesn't have yet (`ProtonCatalogueFlag`) keep the
+    /// WireGuard key and everything else that runs. Compared by contents: an account's text isn't stable (a dictionary
+    /// in it encodes in another order in another launch). Any other provider's account only as saved.
+    nonisolated static func sameLogin(_ provider: String, _ a: String, _ b: String) -> Bool {
+        if a == b { return true }
+        guard provider == "proton" || provider == "proton-free" else { return false }
+        func decoded(_ blob: String) -> KeyAccount? { try? JSONDecoder().decode(KeyAccount.self, from: Data(blob.utf8)) }
+        guard var x = decoded(a), var y = decoded(b) else { return false }
+        if let one = x.protonSessionID, let other = y.protonSessionID, one != other { return false }
+        (x.protonCatalogue, x.protonSessionID, y.protonCatalogue, y.protonSessionID) = (nil, nil, nil, nil)
+        return x == y
+    }
+
+    /// Turning Gluetun's list on, and nothing else: the same login and server-list session, the list off (or never set)
+    /// before and on now. That withdraws no server, so what runs can keep running.
+    nonisolated static func listTurnedOn(_ provider: String, _ was: String, _ now: String) -> Bool {
+        guard was != now, sameLogin(provider, was, now) else { return false }
+        func decoded(_ blob: String) -> KeyAccount? { try? JSONDecoder().decode(KeyAccount.self, from: Data(blob.utf8)) }
+        guard let x = decoded(was), let y = decoded(now) else { return false }
+        return x.protonSessionID == y.protonSessionID && x.protonCatalogue != true && y.protonCatalogue == true
+    }
+
+    /// Proton's bookkeeping in two accounts differs: the Gluetun-list choice or the server-list session ID (not only
+    /// the order the text happens to have).
+    nonisolated static func bookkeepingChanged(_ a: String, _ b: String) -> Bool {
+        func decoded(_ blob: String) -> KeyAccount? { try? JSONDecoder().decode(KeyAccount.self, from: Data(blob.utf8)) }
+        guard let x = decoded(a), let y = decoded(b) else { return false }
+        return x.protonCatalogue != y.protonCatalogue || x.protonSessionID != y.protonSessionID
+    }
+
+    /// The record of what runs names the account by the fingerprint of its text: when the app rewrites an account
+    /// without changing the login (`sameLogin`) at launch, before anything saves a record (`AppModel.prepareProton`: the
+    /// first launch that adds Proton's bookkeeping to an older account while a VPN from before still runs), the record
+    /// follows, in the file queue's order, so the takeover reading it later still finds the account it ran with. Nothing
+    /// changes for another login, a tainted record or one awaiting deletion (a takeover then revokes as before). Not for
+    /// a rewrite while connected: a reload in flight would save its older fingerprint after it.
+    static func relabel(_ provider: String, from old: String, to new: String, store: Store = .shared, vault: Sealed = vault) {
+        guard old != new, sameLogin(provider, old, new), !tainted, !store.awaitsDeletion("running.bin") else { return }
+        let (from, to) = (fingerprint(old), fingerprint(new))
+        let done = store.writing("running.bin")
+        FileWork.shared.submit {
+            guard !FileManager.default.fileExists(atPath: vault.dir.appending(path: "running-tainted").path),
+                  let data = vault.read("running.bin"), let record = try? Setup.trustedDecoder().decode(State.self, from: data),
+                  let relabeled = relabeling(record, provider: provider, from: from, to: to),
+                  let encoded = try? Setup.trustedEncoder().encode(relabeled) else { done(false); return }
+            done(vault.write("running.bin", encoded))
+        }
+    }
+
+    /// [record] with [provider]'s account fingerprint [from] replaced by [to]; nil when it names another (or none).
+    nonisolated static func relabeling(_ record: State, provider: String, from: String, to: String) -> State? {
+        guard record.accounts?[provider] == from else { return nil }
+        var relabeled = record
+        relabeled.accounts?[provider] = to
+        return relabeled
+    }
 
     /// The revision (as the extension reports it running) of a deny-all configuration that stands in for a failed change
     /// (`Connection.recover`); nil when none runs. Not secret: a hash. A takeover never stops what runs under it: it holds
@@ -250,13 +313,16 @@ import Foundation
 
     /// What a pause began from (`Connection.sealPause`): a digest of the setup that ran, so a record left from an older
     /// configuration (one whose replacement failed to be written) is never sealed for it, after a relaunch either. Not
-    /// secret. Nil clears it.
-    static func pauseBaseline(_ s: Setup?, vault: Sealed = vault) {
-        let file = vault.dir.appending(path: "pause-baseline"), value = s.map { Self.digest(recorded($0)) }
+    /// secret. Nil clears it. A setup without a digest (one that won't encode) leaves the baseline as it is: false.
+    @discardableResult
+    static func pauseBaseline(_ s: Setup?, vault: Sealed = vault) -> Bool {
+        let file = vault.dir.appending(path: "pause-baseline"), value = s.flatMap { Self.digest(recorded($0)) }
+        if s != nil, value == nil { return false }
         FileWork.shared.submit {
             if let value { try? Data(value.utf8).write(to: file, options: .atomic) }
             else if FileManager.default.fileExists(atPath: file.path) { try? FileManager.default.removeItem(at: file) }
         }
+        return true
     }
 
     static func pauseBaseline(vault: Sealed = vault) async -> String? {
@@ -264,12 +330,21 @@ import Foundation
         return await FileWork.shared.read { (try? Data(contentsOf: file)).map { String(decoding: $0, as: UTF8.self) } }
     }
 
-    /// Of the setup as a record reads it back (decoding fills in what an encoding leaves out), so the two compare.
-    nonisolated static func digest(_ s: Setup) -> String {
-        let e = JSONEncoder()
+    /// A pause keeps its running protection. Never give an older Tailscale hostname the stamp of a new request.
+    nonisolated static func maySealPausedHostname(_ recorded: Setup, desired: Setup) -> Bool {
+        !recorded.tailscale || recorded.tailscaleHostname == desired.tailscaleHostname
+    }
+
+    /// Of the setup as a record reads it back (decoding fills in what an encoding leaves out), so the two compare. Nil
+    /// for a setup that won't encode (local DNS rules, for now): never the fingerprint of nothing, which every such
+    /// setup would share.
+    nonisolated static func digest(_ s: Setup) -> String? {
+        let e = Setup.trustedEncoder()
         e.outputFormatting = .sortedKeys
-        let read = (try? e.encode(s)).flatMap { try? JSONDecoder().decode(Setup.self, from: $0) } ?? s
-        return fingerprint(String(decoding: (try? e.encode(read)) ?? Data(), as: UTF8.self))
+        let operational = s.operationalTailscaleName
+        guard let first = try? e.encode(operational) else { return nil }
+        let read = (try? Setup.trustedDecoder().decode(Setup.self, from: first)) ?? operational
+        return (try? e.encode(read)).map { fingerprint(String(decoding: $0, as: UTF8.self)) }
     }
 
     /// Providers whose sign-out still owes a drop of the extension's sealed copy (see `Connection.forgetSealed`), each with

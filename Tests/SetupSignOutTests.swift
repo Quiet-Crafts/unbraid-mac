@@ -23,6 +23,48 @@ final class SetupSignOutTests: XCTestCase {
         XCTAssertFalse(Setup(routes: [], defaultRoute: DIRECT).hasExit(signedIn: false))
     }
 
+    func testLocalTailscaleNameFollowsItsIdentity() {
+        func named(enrolled: String? = "node", url: String? = "https://hs.example") -> Setup {
+            var s = Setup(routes: [provider("main")], defaultRoute: "main")
+            s.home.tailscale = true; s.home.tsControlUrl = url; s.home.tsEnrolled = enrolled
+            s.localTailscaleName = "synthetic-node"
+            return s
+        }
+        // Cleared: Tailscale sign-out, start fresh, an accepted change to a different enrolled server.
+        var out = named(); out.dropTailscale()
+        XCTAssertNil(out.localTailscaleName, "sign-out")
+        // Start fresh: StoreTests.testStartFreshForgetsTheLocalTailscaleName runs the real path.
+        var moved = named()
+        XCTAssertTrue(moved.applyTailscaleCredentials(url: "https://other.example", key: nil, pastedKey: false))
+        XCTAssertNil(moved.localTailscaleName, "different enrolled server")
+        // Kept: refused change, equivalent server, first login on the default server, profile switch.
+        var refused = named()
+        refused.routes.append(Route(id: "t", tsExit: "100.64.0.9"))
+        XCTAssertFalse(refused.applyTailscaleCredentials(url: "https://other.example", key: nil, pastedKey: false))
+        XCTAssertEqual(refused.localTailscaleName, "synthetic-node", "refused change")
+        var same = named()
+        XCTAssertTrue(same.applyTailscaleCredentials(url: "https://hs.example/", key: nil, pastedKey: false))
+        XCTAssertEqual(same.localTailscaleName, "synthetic-node", "equivalent server")
+        var first = named(enrolled: nil, url: nil)
+        XCTAssertTrue(first.applyTailscaleCredentials(url: nil, key: "synthetic-key", pastedKey: true))
+        XCTAssertEqual(first.localTailscaleName, "synthetic-node", "first login staying on the default server")
+        var lost = named(enrolled: nil)
+        XCTAssertTrue(lost.applyTailscaleCredentials(url: "https://other.example", key: nil, pastedKey: false))
+        XCTAssertNil(lost.localTailscaleName, "enrollment marker lost after a login loss, but a server was configured")
+        var defaultServer = named(enrolled: "node", url: nil)
+        XCTAssertTrue(defaultServer.applyTailscaleCredentials(url: "https://other.example", key: nil, pastedKey: false))
+        XCTAssertNil(defaultServer.localTailscaleName, "enrolled on the default server")
+        var beforeLogin = named(enrolled: nil, url: nil)
+        XCTAssertTrue(beforeLogin.applyTailscaleCredentials(url: "https://other.example", key: nil, pastedKey: false))
+        XCTAssertNil(beforeLogin.localTailscaleName, "first login to a custom server")
+        var profiles = named()
+        profiles.profiles = [Profile(name: "A", defaultRoute: "main", apps: [:], sites: [:]), Profile(name: "B", defaultRoute: "main", apps: [:], sites: [:])]
+        profiles.profile = "A"
+        XCTAssertTrue(profiles.beginProfileSwitch("B", id: UUID(), running: nil, engine: nil))
+        XCTAssertEqual(profiles.localTailscaleName, "synthetic-node", "profile switch")
+        // Backup restore keeps the current name: BackupTests covers every restore path.
+    }
+
     func testTailscaleMethodRoundTripsAndClearsOnSignOut() throws {
         for method in ["key", "browser"] {
             let data = Data(#"{"tailscale":true,"tsEnrolled":"node","tsMethod":"\#(method)"}"#.utf8)
@@ -108,6 +150,105 @@ final class SetupSignOutTests: XCTestCase {
         let beforeCommit = s
         XCTAssertFalse(s.applyTailscaleCredentials(url: next, key: nil, pastedKey: false))
         XCTAssertEqual(s, beforeCommit)
+    }
+
+    @MainActor
+    func testInactiveServerChangeLeavesTheVPNRunning() async {
+        var setup = Setup(routes: [provider("main")], defaultRoute: "main")
+        setup.home.tsControlUrl = "https://old.example"
+        setup.home.tsAuthKey = "old-key"
+        setup.home.tsSuffix = "old.example"
+        setup.home.tsSuffixConfirmed = true
+        let next = "https://new.example"
+        var events: [String] = []
+        let result = await TailscaleServerChange.whileUnused(
+            phase: { .on }, usesTailscale: { false },
+            isCurrent: { true }, refuses: { setup.refusesTailscaleServerChange(to: next) },
+            erase: { events.append("identity"); return .erased },
+            apply: {
+                events.append("save")
+                return setup.applyTailscaleCredentials(url: next, key: nil, pastedKey: false)
+            })
+        if result == nil { events.append("full reset") }
+        XCTAssertEqual(result, .applied)
+        XCTAssertEqual(events, ["identity", "save"])
+        XCTAssertEqual(setup.home.tsControlUrl, next)
+        XCTAssertNil(setup.home.tsAuthKey)
+        XCTAssertNil(setup.home.tsSuffix)
+        XCTAssertFalse(setup.tailscale)
+        XCTAssertEqual(setup.defaultRoute, "main")
+    }
+
+    @MainActor
+    func testInactiveServerChangeWithNoEraseReplyRequestsFullReset() async {
+        let result = await TailscaleServerChange.whileUnused(
+            phase: { .on }, usesTailscale: { false },
+            isCurrent: { true }, refuses: { false }, erase: { .init(reply: nil) },
+            apply: { XCTFail("The new server must not use the old identity"); return true })
+        XCTAssertNil(result)
+    }
+
+    @MainActor
+    func testActiveTailscaleServerChangeRequestsFullResetEvenIfHomeChanged() async {
+        let result = await TailscaleServerChange.whileUnused(
+            phase: { .on }, usesTailscale: { true },
+            isCurrent: { false }, refuses: { false },
+            erase: { XCTFail("The running engine uses Tailscale"); return .refused },
+            apply: { XCTFail("The server change needs a full reset"); return true })
+        XCTAssertNil(result)
+    }
+
+    @MainActor
+    func testConnectingOrUnknownEngineRequestsFullReset() async {
+        let cases: [(Snapshot.Phase, Bool?)] = [(.connecting, false), (.on, nil)]
+        for (phase, usesTailscale) in cases {
+            let result = await TailscaleServerChange.whileUnused(
+                phase: { phase }, usesTailscale: { usesTailscale },
+                isCurrent: { true }, refuses: { false },
+                erase: { XCTFail("Only a known unused identity can be erased in place"); return .refused },
+                apply: { XCTFail("The server change needs a full reset"); return true })
+            XCTAssertNil(result)
+        }
+    }
+
+    @MainActor
+    func testExplicitEraseRefusalWarnsOnlyWhileVPNIsStillOn() async {
+        for phaseAfterErase in [Snapshot.Phase.on, .off] {
+            var phase = Snapshot.Phase.on
+            let result = await TailscaleServerChange.whileUnused(
+                phase: { phase }, usesTailscale: { false },
+                isCurrent: { phase == .on }, refuses: { false },
+                erase: { phase = phaseAfterErase; return .init(reply: ["result": "refused"]) },
+                apply: { XCTFail("A refused erase cannot save the new server in place"); return true })
+            XCTAssertEqual(result, phaseAfterErase == .on ? .identityUnavailable : nil)
+        }
+    }
+
+    @MainActor
+    func testUnusedIdentityChangeWaitsForProofAndRechecksTheSetup() async {
+        for scenario in ["unsupported", "newer edit", "exit before", "exit during", "reload"] {
+            var current = true
+            var refused = scenario == "exit before"
+            var erased = false
+            var saved = false
+            let result = await TailscaleServerChange.whileUnused(
+                phase: { .on }, usesTailscale: { false },
+                isCurrent: { current }, refuses: { refused },
+                erase: {
+                    erased = true
+                    if scenario == "newer edit" { current = false }
+                    if scenario == "exit during" { refused = true }
+                    return scenario == "unsupported" ? .unavailable : .erased
+                },
+                apply: { saved = scenario != "reload"; return saved })
+            XCTAssertEqual(erased, scenario != "exit before", scenario)
+            XCTAssertFalse(saved, scenario)
+            switch scenario {
+            case "unsupported": XCTAssertNil(result)
+            case "newer edit", "reload": XCTAssertEqual(result, .superseded)
+            default: XCTAssertEqual(result, .refused)
+            }
+        }
     }
 
     /// Re-saving the same server is never refused, however it is spelled: one trailing "/" and the case are no change.

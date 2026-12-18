@@ -619,6 +619,109 @@ final class MullvadTests: XCTestCase {
         XCTAssertTrue(Mullvad.ssIngress(noDedicated, Mullvad.RelayList()).isEmpty)
     }
 
+    private func retryFixtureRelay(_ hostname: String, ip: String = "192.0.1.40", active: Bool = true,
+                                   key: String = Data(repeating: 1, count: 32).base64EncodedString(),
+                                   extras: [String] = []) -> Mullvad.Relay {
+        .init(hostname: hostname, location: "fixture-region", active: active, ip: ip, publicKey: key, ssExtra: extras)
+    }
+
+    private func retryFixtureList(_ relays: [Mullvad.Relay], ranges: [[Int]] = []) -> Mullvad.RelayList {
+        .init(locations: ["fixture-region": .init(country: "Test", city: "Fixture")],
+              wireguard: .init(relays: relays, ssRanges: ranges))
+    }
+
+    func testShadowsocksRetryCandidatesKeepPrimaryAndTaggedOrder() throws {
+        let a = "192.0.1.41", b = "192.0.1.42"
+        let relay = retryFixtureRelay("g", extras: [a, a, "10.0.0.1", b, "192.0.1.40"])
+        let ranges = [[65535, 65535], [3, 4], [1, 2], [4, 6], [12, 12], [1, 2], [0, 9], [65535, 65536]]
+        let list = retryFixtureList([relay], ranges: ranges)
+        let choices = Mullvad.ssRetryCandidates(relay, list)
+        XCTAssertEqual(choices.first, try XCTUnwrap(Mullvad.ssIngress(relay, list).first))
+        XCTAssertEqual(choices.map(\.ip), [a, b, a, b, a, b, a, b])
+        XCTAssertEqual(choices.map(\.port), [12, 65535, 65535, 1, 1, 2, 2, 3])
+        XCTAssertEqual(Set(choices).count, 8)
+
+        let plain = retryFixtureRelay("c")
+        let traversable = retryFixtureList([plain], ranges: ranges)
+        let wrapped = Mullvad.ssRetryCandidates(plain, traversable)
+        XCTAssertEqual(wrapped.first, try XCTUnwrap(Mullvad.ssIngress(plain, traversable).first))
+        XCTAssertEqual(wrapped.map(\.ip), Array(repeating: plain.ip, count: 8))
+        XCTAssertEqual(wrapped.map(\.port), [65535, 1, 2, 3, 4, 5, 6, 12])
+        XCTAssertEqual(Mullvad.ssRetryCandidates(plain, retryFixtureList([plain], ranges: [[1, 1]])),
+                       [.init(ip: plain.ip, port: 1)])
+    }
+
+    func testShadowsocksRetryCandidatesUseOnlySelectedRelayUsableAddressTier() {
+        let addresses = (41...52).map { "192.0.1.\($0)" }
+        let relay = retryFixtureRelay("fixture-a", extras: addresses)
+        let other = retryFixtureRelay("fixture-b", ip: "192.0.1.61", extras: ["192.0.1.62"])
+        let staleRow = retryFixtureRelay("fixture-a", extras: Array(addresses.reversed()))
+        let inactive = retryFixtureRelay("inactive", active: false, extras: addresses)
+        let badKey = retryFixtureRelay("wrong-key", key: "invalid", extras: addresses)
+        let privateAddress = retryFixtureRelay("private", ip: "10.0.0.1", extras: addresses)
+        let list = retryFixtureList([relay, other, inactive, badKey, privateAddress], ranges: [[9, 9]])
+        let choices = Mullvad.ssRetryCandidates(relay, list)
+        XCTAssertEqual(choices.map(\.ip), Array(addresses.prefix(8)))
+        XCTAssertEqual(choices.map(\.port), Array(repeating: 9, count: 8))
+        XCTAssertEqual(Set(choices).count, 8)
+        XCTAssertEqual(Mullvad.ssRetryCandidates(other, list), [.init(ip: "192.0.1.62", port: 9)])
+        for unusable in [staleRow, inactive, badKey, privateAddress] {
+            XCTAssertTrue(Mullvad.ssRetryCandidates(unusable, list).isEmpty, unusable.hostname)
+        }
+        XCTAssertTrue(Mullvad.ssRetryCandidates(relay, .init(wireguard: .init(relays: [relay]))).isEmpty)
+        XCTAssertTrue(Mullvad.ssRetryCandidates(relay, retryFixtureList([other], ranges: [[9, 9]])).isEmpty)
+
+        let noDedicated = retryFixtureRelay("fixture-c")
+        XCTAssertTrue(Mullvad.ssRetryCandidates(noDedicated, retryFixtureList([noDedicated, other])).isEmpty)
+    }
+
+    func testShadowsocksRetryCandidatesRespectMalformedOptionalCatalogueMembers() throws {
+        let a = "192.0.1.41", b = "192.0.1.42"
+        let key = Data(repeating: 1, count: 32).base64EncodedString()
+        let list = try Mullvad.parse(D(#"""
+        {"locations":{"fixture-region":{"country":"Test","city":"Fixture"}},"wireguard":{"relays":[
+          {"hostname":"fixture-a","location":"fixture-region","ipv4_addr_in":"192.0.1.40",
+           "public_key":"\#(key)","shadowsocks_extra_addr_in":[null,"\#(a)",7,"\#(a)","198.51.100.1","\#(b)"]}],
+          "shadowsocks_port_ranges":[[],[1,0],[1,65536],[1,"2"],[1,2.5],null]}}
+        """#))
+        let relay = try XCTUnwrap(list.usable.first)
+        let choices = Mullvad.ssRetryCandidates(relay, list)
+        XCTAssertEqual(choices.first, try XCTUnwrap(Mullvad.ssIngress(relay, list).first))
+        XCTAssertEqual(choices.map(\.ip), [a, b, a, b, a, b, a, b])
+        XCTAssertEqual(choices.map(\.port), [443, 51820, 51820, 53, 53, 123, 123, 4500])
+        XCTAssertEqual(Set(choices).count, 8)
+
+        let single = retryFixtureRelay("fixture-one", extras: [a])
+        let defaults = Mullvad.ssRetryCandidates(single, retryFixtureList([single]))
+        XCTAssertEqual(defaults, [443, 51820, 53, 123, 4500].map { .init(ip: a, port: $0) })
+    }
+
+    func testShadowsocksRetryCandidatesRequireOneInstalledRelay() {
+        let relay = retryFixtureRelay("fixture-a", extras: ["192.0.1.41", "192.0.1.42"])
+        let other = retryFixtureRelay("fixture-b", ip: "192.0.1.60", extras: ["192.0.1.61"])
+        let installed = Server(name: relay.hostname, host: relay.hostname, ip: relay.ip,
+                               publicKey: relay.publicKey, load: 0)
+        let list = retryFixtureList([relay, other], ranges: [[8, 11]])
+        let pairs = Mullvad.ssRetryCandidates(for: installed, in: list)
+        XCTAssertEqual(pairs, Mullvad.ssRetryCandidates(relay, list))
+        XCTAssertEqual(pairs.count, 8)
+
+        var mismatched = installed
+        mismatched.publicKey = Data(repeating: 2, count: 32).base64EncodedString()
+        XCTAssertTrue(Mullvad.ssRetryCandidates(for: mismatched, in: list).isEmpty)
+        mismatched = installed
+        mismatched.ip = other.ip
+        XCTAssertTrue(Mullvad.ssRetryCandidates(for: mismatched, in: list).isEmpty)
+        mismatched = installed
+        mismatched.host = other.hostname
+        XCTAssertTrue(Mullvad.ssRetryCandidates(for: mismatched, in: list).isEmpty)
+
+        var ambiguous = relay
+        ambiguous.ssExtra = other.ssExtra
+        let duplicates = retryFixtureList([relay, ambiguous], ranges: [[8, 11]])
+        XCTAssertTrue(Mullvad.ssRetryCandidates(for: installed, in: duplicates).isEmpty)
+    }
+
     func testRateLimitReachesSignInMessage() {
         for error in [thrown { try Mullvad.token((429, Data())) }, thrown { try Mullvad.device((429, Data()), "a", "p") }] {
             XCTAssertEqual(signInFailure(error!, "Mullvad"), "Mullvad is limiting sign-in attempts. Wait a few minutes, then try again.")

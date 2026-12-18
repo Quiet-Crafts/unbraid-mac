@@ -18,7 +18,7 @@ esac
 [ -z "${XCODE_XCCONFIG_FILE+set}" ] || { echo "Unset XCODE_XCCONFIG_FILE first: it would override the release's build settings"; exit 1; }
 cd "$(dirname "$0")/.."
 ROOT=$PWD
-WORK=${WORK:-$HOME/Development/unbraid-mac-deps}
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
 # A release is built from a commit, so it can be traced back to its source. Untracked files count: XcodeGen builds whole
 # source folders, so a stray file would ship under a commit without it.
 clean() {
@@ -106,14 +106,14 @@ echo "  tunnel   $TUNNEL_ID, profile \"$TUNNEL_PROFILE\""
 echo "  widgets  $WIDGET_ID"
 # Never the DEBUG code in a release: it trusts development-signed copies and keeps keys in a file (AppGroup, Sealed).
 # OTHER_SWIFT_FLAGS must be empty, since a flag (or a response file) can define DEBUG in more ways than a pattern sees.
-debug='(^|[[:space:]])DEBUG([[:space:]]|$)' conditions='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]*)*$'
+debug='(^|[[:space:]])(DEBUG|UNBRAID_TESTS)([[:space:]]|$)' conditions='^[[:space:]]*([A-Za-z_][A-Za-z0-9_]*[[:space:]]*)*$'
 for t in unbraid UnbraidTunnel UnbraidWidgets; do
   [ "$(setting "$t" DEVELOPMENT_TEAM)" = "$TEAM" ] || { echo "$t is signed for another team"; exit 1; }
   [ "$(setting "$t" BUNDLE_PREFIX)" = "$APP_ID" ] || { echo "$t has another BUNDLE_PREFIX than $APP_ID"; exit 1; }
   c=$(setting "$t" SWIFT_ACTIVE_COMPILATION_CONDITIONS optional)
   f=$(setting "$t" OTHER_SWIFT_FLAGS optional)
   [[ $c =~ $conditions ]] && ! [[ $c =~ $debug ]] && [ -z "${f//[[:space:]]/}" ] \
-    || { echo "$t's Release build would compile the DEBUG code or flags this can't check (SWIFT_ACTIVE_COMPILATION_CONDITIONS: \"$c\", OTHER_SWIFT_FLAGS: \"$f\")"; exit 1; }
+    || { echo "$t's Release build would compile the DEBUG or test-only code, or flags this can't check (SWIFT_ACTIVE_COMPILATION_CONDITIONS: \"$c\", OTHER_SWIFT_FLAGS: \"$f\")"; exit 1; }
 done
 TAG="v$VERSION-$BUILD" FINAL="dist/unbraid-$VERSION-$BUILD.dmg" SOURCE="dist/unbraid-$VERSION-$BUILD-source.tar.gz"
 ! git rev-parse -q --verify "refs/tags/$TAG" >/dev/null || { echo "Tag $TAG exists already"; exit 1; }

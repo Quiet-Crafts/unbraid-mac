@@ -22,6 +22,11 @@ final class ProxyFormTests: XCTestCase {
         XCTAssertTrue(bare.fill(link: "socks5://10.0.0.2"))
         XCTAssertEqual(bare.address, "10.0.0.2")
         XCTAssertEqual(bare.port, "1080", "no port in the link keeps the default")
+        // A link without a port after one with a port: SOCKS5's standard port, not the earlier server's.
+        var again = ProxyForm()
+        XCTAssertTrue(again.fill(link: "socks5://proxy.example.net:1081"))
+        XCTAssertTrue(again.fill(link: "socks5://other.example.net"))
+        XCTAssertEqual(again.port, "1080")
     }
 
     func testTextThatIsNotASocks5LinkChangesNothing() {

@@ -1,11 +1,11 @@
 #!/bin/bash
-# Reproducible build of Frameworks/Libbox.xcframework (sing-box v1.14.4, macOS arm64 + x86_64, unbraid patches): the
+# Reproducible build of Frameworks/Libbox.xcframework (sing-box v1.14.7, macOS arm64 + x86_64, unbraid patches): the
 # same hash whoever builds it, wherever WORK is, given the same Xcode: the binary names the clang and SDK version it was
 # built with, so another Xcode builds an equivalent engine with another hash.
 set -euo pipefail
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORK=${WORK:-$HOME/Development/unbraid-mac-deps}
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
 # Absolute: the build changes folders, and the check below looks for "$WORK/" in the binary.
 case "$WORK" in /*) ;; *) echo "WORK must be an absolute path"; exit 1 ;; esac
 # The patched sing-openvpn (and sing-tun and gVisor, when tools/ holds patches for them) is built from a fixed path: Go
@@ -19,7 +19,7 @@ mkdir -p "$WORK"
 WORK=$(cd "$WORK" && pwd)
 cd "$WORK"
 WORK_REAL=$(pwd -P)
-[ -d sing-box ] || git clone -q --depth 1 --branch v1.14.4 https://github.com/SagerNet/sing-box.git
+[ -d sing-box ] || git clone -q --depth 1 --branch v1.14.7 https://github.com/SagerNet/sing-box.git
 cd sing-box
 # Reset and cleaned only when it is a checkout of its own, not a folder inside some other repository.
 [ "$(git rev-parse --show-toplevel)" = "$(pwd -P)" ] || { echo "$PWD is not a git checkout of its own"; exit 1; }
@@ -30,9 +30,9 @@ check_module_layout() {
     || { echo "sing-box checkout contains vendor or go.work"; exit 1; }
 }
 check_module_layout
-# Pinned (tools/build-cli.sh and the tests read this line): v1.14.4
-PIN=c005f35300ce76427dc285481ec5695f5b179cd2
-[ "$(git rev-parse HEAD)" = "$PIN" ] || { echo "sing-box checkout is not v1.14.4"; exit 1; }
+# Pinned (tools/build-cli.sh and the tests read this line): v1.14.7
+PIN=36c518d82febfc36a2ce65ab5557ab14948e9afa
+[ "$(git rev-parse HEAD)" = "$PIN" ] || { echo "sing-box checkout is not v1.14.7"; exit 1; }
 # The patches are read once, into this build's own folder: that copy is both what is applied and what is recorded, so
 # a patch edited while this runs can't be recorded as one the engine came from.
 PATCHES="$OVPN_ROOT/patches"
@@ -44,7 +44,7 @@ FROM=$("$ROOT/tools/engine-manifest.sh" --provenance "$PATCHES")
 git apply "$PATCHES"/sing-box-*.patch
 check_module_layout
 # ZERO_AR_DATE: libtool would stamp the archive's symbol table with the time of the build.
-export GOTOOLCHAIN=go1.26.11 GOFLAGS=-mod=readonly GOWORK=off GOSUMDB=sum.golang.org \
+export GOTOOLCHAIN=go1.26.12 GOFLAGS=-mod=readonly GOWORK=off GOSUMDB=sum.golang.org \
   GOPROXY=https://proxy.golang.org,direct GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY= ZERO_AR_DATE=1
 # The pinned gomobile and gobind are installed into a folder of this build's own, first on PATH: whatever GOBIN or an older
 # copy in GOPATH/bin says, neither can stand in for them (gomobile finds gobind by PATH).
@@ -77,7 +77,7 @@ go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13 github.com/sagernet
   || { echo "gomobile or gobind is not the one just installed"; exit 1; }
 rm -rf Libbox.xcframework
 gomobile bind -o Libbox.xcframework -target macos -macosversion=26.0 -libname=box -trimpath -buildvcs=false \
-  -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.4 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
+  -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.7 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
   -tags with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,grpcnotrace,badlinkname,tfogo_checklinkname0 \
   ./experimental/libbox
 # Nothing in the engine may depend on who built it or where: the committed hash must come out of any checkout.
@@ -93,7 +93,15 @@ for a in $ARCHS; do
   MEMBERS=$(ar -t "$T/$a.a" | grep -v '^__\.SYMDEF')
   [ -z "$(sort <<< "$MEMBERS" | uniq -d)" ] || { echo "$a: archive members with the same name"; exit 1; }
   mkdir "$T/$a"
-  (cd "$T/$a" && ar -x "../$a.a" && libtool -static -D -no_warning_for_no_symbols -o "../$a.norm.a" $MEMBERS)
+  (
+    cd "$T/$a"
+    ar -x "../$a.a"
+    [ -f go.o ] || { echo "$a: archive is missing go.o" >&2; exit 1; }
+    # ar extraction can leave object modes masked. Keep Go's executable object mode.
+    chmod -- 0644 $MEMBERS
+    chmod 0755 go.o
+    libtool -static -D -no_warning_for_no_symbols -o "../$a.norm.a" $MEMBERS
+  )
   SLICES+=("$T/$a.norm.a")
 done
 lipo -create "${SLICES[@]}" -output "$B"

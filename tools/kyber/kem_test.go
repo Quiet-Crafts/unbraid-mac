@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"strings"
@@ -34,5 +35,15 @@ func TestKyberRoundTrip(t *testing.T) {
 	}
 	if _, err := psk("AAAA", base64.StdEncoding.EncodeToString(ct)); err == nil {
 		t.Fatal("bad private key accepted")
+	}
+}
+
+func TestProtonSignInProofRejectsUnsignedModulus(t *testing.T) {
+	password := []byte("synthetic test input")
+	if _, err := ProtonSignInProof(4, "", password, "c2FsdA==", "unsigned modulus", "YQ=="); err == nil {
+		t.Fatal("an unsigned modulus was accepted")
+	}
+	if !bytes.Equal(password, make([]byte, len(password))) {
+		t.Fatal("proof input was not cleared after rejection")
 	}
 }

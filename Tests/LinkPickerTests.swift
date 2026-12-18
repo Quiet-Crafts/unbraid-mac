@@ -987,6 +987,179 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertFalse(LinkPicker.needsInterim(from: changed, to: old))
     }
 
+    func testAddingALocalDNSRuleNeedsInterimAndRestricts() {
+        let old = Setup()
+        var new = old
+        new.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+
+        XCTAssertTrue(LinkPicker.needsInterim(from: old, to: new))
+        XCTAssertTrue(LinkPicker.restricts(from: old, to: new))
+        XCTAssertFalse(LinkPicker.needsInterim(from: nil, to: new))
+    }
+
+    func testTheTailnetDNSSwitchNeedsInterimAndRestrictsBothWays() {
+        // Review 3 (A4): only the switch changed must still retire the old resolver path on a failed provider pick.
+        var old = Setup()
+        old.prefs.tailnetDns = false
+        var new = old
+        new.prefs.tailnetDns = true
+        XCTAssertTrue(LinkPicker.needsInterim(from: old, to: new))
+        XCTAssertTrue(LinkPicker.restricts(from: old, to: new))
+        XCTAssertTrue(LinkPicker.needsInterim(from: new, to: old))
+        XCTAssertTrue(LinkPicker.restricts(from: new, to: old))
+        XCTAssertFalse(LinkPicker.needsInterim(from: new, to: new))
+    }
+
+    func testTailnetDerivedRulesNeedTheSameTailscaleServerToReplay() throws {
+        // no manual rule, tailnet DNS on with routes, and the same saved copy on both sides.
+        var old = Setup()
+        old.home.tailscale = true
+        old.home.tsControlUrl = "https://old.example"
+        old.home.tsDns = try XCTUnwrap(TsDns.parse(
+            #"{"available":true,"controlURL":"https://old.example","routes":[{"domain":"lab.example","resolvers":[]}]}"#))
+        var moved = old
+        moved.home.tsControlUrl = "https://new.example"
+        XCTAssertFalse(LinkPicker.canReplayLocalDNS([], replaying: old, saved: moved))
+        XCTAssertEqual(LinkPicker.recoverySteps([.previous], from: old, to: moved), [])
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([], replaying: old, saved: old))
+        // Without tailnet rules in effect, a server change leaves replay to the other checks.
+        var off = old
+        off.prefs.tailnetDns = false
+        var offMoved = off
+        offMoved.home.tsControlUrl = "https://new.example"
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([], replaying: off, saved: offMoved))
+    }
+
+    func testRemovingALocalDNSRuleRetiresTheOldResolverPath() {
+        let new = Setup()
+        var old = new
+        old.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+
+        XCTAssertTrue(LinkPicker.needsInterim(from: old, to: new))
+        XCTAssertTrue(LinkPicker.restricts(from: old, to: new))
+    }
+
+    func testChangingALocalDNSResolverOrTunnelNeedsInterimAndRestricts() {
+        let rule = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        var old = Setup()
+        old.prefs.dnsRules = [rule]
+
+        for replacement in [DnsRule(names: rule.names, server: "192.0.2.54", via: rule.via),
+                            DnsRule(names: rule.names, server: rule.server, via: .tailscale)] {
+            var new = old
+            new.prefs.dnsRules = [replacement]
+            XCTAssertTrue(LinkPicker.needsInterim(from: old, to: new), "\(replacement)")
+            XCTAssertTrue(LinkPicker.restricts(from: old, to: new), "\(replacement)")
+        }
+    }
+
+    func testFailedReloadCannotReplayChangedLocalDNSRules() {
+        let rule = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        let old = Setup()
+        var new = old
+        new.prefs.dnsRules = [rule]
+        var resolverEdited = new
+        resolverEdited.prefs.dnsRules = [DnsRule(names: rule.names, server: "192.0.2.54", via: rule.via)]
+        var tunnelEdited = new
+        tunnelEdited.prefs.dnsRules = [DnsRule(names: rule.names, server: rule.server, via: .tailscale)]
+
+        for (previous, saved) in [(old, new), (new, old), (new, resolverEdited), (new, tunnelEdited)] {
+            let restricts = LinkPicker.restricts(from: previous, to: saved)
+            let steps = Lifecycle.recovery(blocking: false, restricts: restricts, testChange: false)
+            XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: saved), [.denyAll])
+
+            let afterDenyAllFails = Lifecycle.recovery(blocking: false, restricts: restricts,
+                                                      testChange: false, blockerFailed: true)
+            XCTAssertEqual(LinkPicker.recoverySteps(afterDenyAllFails, from: previous, to: saved), [])
+        }
+    }
+
+    func testUnchangedLocalDNSRulesAllowPreviousRecoveryInEitherOrder() {
+        var old = Setup()
+        old.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard),
+                             DnsRule(names: "sub.lab.example", server: "192.0.2.54", via: .tailscale)]
+        var reordered = old
+        reordered.prefs.dnsRules.reverse()
+
+        let steps = Lifecycle.recovery(blocking: false, restricts: false, testChange: false)
+        for saved in [old, reordered] {
+            XCTAssertFalse(LinkPicker.needsInterim(from: old, to: saved))
+            XCTAssertFalse(LinkPicker.restricts(from: old, to: saved))
+            XCTAssertEqual(LinkPicker.recoverySteps(steps, from: old, to: saved), [.previous, .denyAll])
+        }
+    }
+
+    func testChangedHomeWireGuardBlocksPreviousLocalDNSRecovery() {
+        let rule = DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)
+        let peer = WgPeer(name: "Home", privateKey: "fixture", address: ["192.0.2.2/32"], publicKey: "peer-a",
+                          endpoint: "home.example:51820", allowedIps: ["192.0.2.0/24"])
+        var previous = Setup()
+        previous.home.wg = peer
+        previous.prefs.dnsRules = [rule]
+
+        var replaced = peer
+        replaced.publicKey = "peer-b"
+        var moved = peer
+        moved.endpoint = "other.example:51820"
+        var readdressed = peer
+        readdressed.address = ["192.0.2.3/32"]
+        let steps: [Lifecycle.Recovery] = [.previous, .denyAll]
+        let changes: [WgPeer?] = [replaced, moved, readdressed, nil]
+        for changedPeer in changes {
+            var saved = previous
+            saved.home.wg = changedPeer
+            XCTAssertFalse(LinkPicker.canReplayLocalDNS([rule], replaying: previous, saved: saved))
+            XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: saved), [.denyAll])
+            XCTAssertTrue(LinkPicker.needsInterim(from: previous, to: saved))
+        }
+
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([rule], replaying: previous, saved: previous))
+        XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: previous), steps)
+
+        previous.prefs.dnsRules = []
+        var saved = previous
+        saved.home.wg = replaced
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([], replaying: previous, saved: saved))
+        XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: saved), steps)
+        XCTAssertFalse(LinkPicker.needsInterim(from: previous, to: saved))
+    }
+
+    func testChangedTailscaleIdentityBlocksPreviousLocalDNSRecovery() {
+        let rule = DnsRule(names: "lab.example", server: "100.64.0.53", via: .tailscale)
+        var previous = Setup()
+        previous.home.tailscale = true
+        previous.home.tsEnrolled = "node-a"
+        previous.prefs.dnsRules = [rule]
+
+        var replaced = previous
+        replaced.home.tsEnrolled = "node-b"
+        var moved = previous
+        moved.home.tsControlUrl = "https://control.example"
+        var disabled = previous
+        disabled.home.tailscale = false
+        let steps: [Lifecycle.Recovery] = [.previous, .denyAll]
+        for saved in [replaced, moved, disabled] {
+            XCTAssertFalse(LinkPicker.canReplayLocalDNS([rule], replaying: previous, saved: saved))
+            XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: saved), [.denyAll])
+            XCTAssertTrue(LinkPicker.needsInterim(from: previous, to: saved))
+        }
+
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([rule], replaying: previous, saved: previous))
+        XCTAssertEqual(LinkPicker.recoverySteps(steps, from: previous, to: previous), steps)
+    }
+
+    func testReplayChecksTheCompiledRulesAgainstTheLatestSavedRules() {
+        var previous = Setup()
+        previous.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+        var latest = previous
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS(previous.prefs.dnsRules, saved: latest))
+
+        // A new edit can arrive after choosing the recovery steps but before swapping the engine.
+        latest.prefs.dnsRules[0] = DnsRule(names: "lab.example", server: "192.0.2.54", via: .wireGuard)
+        XCTAssertFalse(LinkPicker.canReplayLocalDNS(previous.prefs.dnsRules, saved: latest))
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS(latest.prefs.dnsRules, saved: latest))
+    }
+
     func testDeferredBlockedRouteIsNotLookedUp() async throws {
         let s = setup(route("1"), route("2", "DE"))
         let reason = LinkPicker.Blocked.unreachable("down")
@@ -1595,6 +1768,114 @@ final class ViaTests: XCTestCase {
     private func hop() -> Setup {
         setup([provider("e", "CH", provider: "ivpn", pinned: entryServer), provider("x", "DE", provider: "ivpn", pinned: exitServer, via: "e", native: true)],
               apps: [:], defaultRoute: "x")
+    }
+
+    func testRemovedNativeEntryStaysBlockedForBothExitsDuringCatalogOutage() async throws {
+        var s = hop()
+        let otherExit = Server(name: "fr1", host: "fr1.example", ip: "93.184.3.3", publicKey: "other-key", load: 0)
+        s.routes.append(provider("y", "FR", provider: "ivpn", pinned: otherExit, via: "e", native: true))
+        s.apps["second"] = "y"
+        let entry = try XCTUnwrap(s.route("e"))
+        XCTAssertEqual(Set(s.activeRoutes.map(\.id)), ["x", "y"], "nothing is assigned to the entry itself")
+        let accounts = ["ivpn": "acc"]
+        func pickWith(_ fake: Fake, gone: LinkPicker.RemovedPins) async throws -> LinkPicker.Result {
+            try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: accounts, last: [:], gone: gone) { _ in fake }
+        }
+        let entryHost = entryServer.host
+        let outage = Fake(best: [], beforeConnect: { loc in
+            if loc.pinned?.host == entryHost { throw Down() }
+        }, hop: 2049, id: "ivpn")
+        let confirmed = Fake(best: [], beforeConnect: { loc in
+            if let pin = loc.pinned, pin.host == entryHost { throw Catalog.Gone(provider: "IVPN", server: pin.name) }
+        }, hop: 2049, id: "ivpn")
+        // Like IVPN during an unreadable catalog, this provider returns the saved, pinned server.
+        let fallback = Fake(best: [], hop: 2049, id: "ivpn")
+        var gone = LinkPicker.RemovedPins()
+        var retry = RouteRetry<String>()
+        let temporary = try await pickWith(outage, gone: gone)
+        gone.remember(temporary.blocked, setup: s, accounts: accounts)
+        retry.update(temporary.blocked, setup: s, removedPins: gone, revision: "same", attempted: [], now: .now)
+        XCTAssertNil(gone.reason(for: entry))
+        XCTAssertEqual(Set(retry.dates.keys), ["x", "y"], "an outage must stay retryable")
+        let recovered = try await pickWith(fallback, gone: gone)
+        XCTAssertEqual(Set(recovered.links.keys), ["x", "y"])
+
+        let first = try await pickWith(confirmed, gone: gone)
+        XCTAssertTrue(first.links.isEmpty)
+        for id in ["x", "y"] { XCTAssertTrue(text(first.blocked[id]).contains("is on a server that's no longer offered")) }
+        gone.remember(first.blocked, setup: s, accounts: accounts)
+        gone.update(s, accounts: accounts)
+        XCTAssertEqual(gone.reason(for: entry), .noLongerOffered(entryServer.name))
+        for id in ["x", "y"] { XCTAssertNil(gone.reason(for: try XCTUnwrap(s.route(id))), "only the entry pin is gone") }
+        retry.update(first.blocked, setup: s, removedPins: gone, revision: "same", attempted: [], now: .now)
+        XCTAssertTrue(retry.dates.isEmpty, "no retry is due for a confirmed removal")
+
+        let later = try await pickWith(fallback, gone: gone)
+        XCTAssertTrue(later.links.isEmpty, "the IVPN fallback cannot put either exit back on its removed entry")
+        XCTAssertEqual(Set(later.blocked.keys), ["x", "y"])
+        for id in ["x", "y"] { XCTAssertEqual(text(later.blocked[id]), text(first.blocked[id])) }
+    }
+
+    func testRecoveryHoldsOnlyLinksUsingAKnownRemovedNativeEntry() async throws {
+        var s = hop()
+        let healthy = own("healthy", "203.0.113.8:51820")
+        s.routes.append(healthy)
+        s.apps["direct"] = DIRECT
+        s.apps["healthy"] = healthy.id
+        let live = try await pick(s) { _ in Fake(best: [self.entryServer], hop: 2049, id: "ivpn") }
+        XCTAssertEqual(Set(live.links.keys), ["x", healthy.id])
+        let oldHop = try XCTUnwrap(live.links["x"])
+        XCTAssertTrue(LinkPicker.hopped(oldHop))
+
+        let entryHost = entryServer.host
+        let removed = try await pick(s) { _ in
+            Fake(best: [], beforeConnect: { loc in
+                if let pin = loc.pinned, pin.host == entryHost { throw Catalog.Gone(provider: "IVPN", server: pin.name) }
+            }, hop: 2049, id: "ivpn")
+        }
+        XCTAssertEqual(Set(removed.links.keys), [healthy.id])
+        var gone = LinkPicker.RemovedPins()
+        gone.remember(removed.blocked, setup: s, accounts: ["ivpn": "acc"])
+        var replay = Compiler.Input(setup: s, links: live.links, apps: [:], selfPattern: "")
+        XCTAssertTrue(gone.hasAppliedRemovedNativeEntry(in: replay))
+        XCTAssertEqual(Lifecycle.removedEntryRecovery(appliedHopRemoved: gone.hasAppliedRemovedNativeEntry(in: replay),
+                                                      blocking: false, restricts: false, testChange: false), [.previous, .denyAll])
+        XCTAssertEqual(Lifecycle.removedEntryRecovery(appliedHopRemoved: true, blocking: false, restricts: true,
+                                                      testChange: false), [.denyAll, .previous])
+        let held = gone.holdRemovedNativeEntries(in: &replay)
+        XCTAssertEqual(held, removed.blocked)
+        XCTAssertNil(replay.links["x"], "recovery must drop the old native-hop link, not replay its endpoint")
+        XCTAssertEqual(replay.blocked, ["x"])
+        XCTAssertEqual(replay.links[healthy.id], live.links[healthy.id])
+        XCTAssertEqual(replay.setup.routeOf("direct"), DIRECT)
+    }
+
+    func testRemovedCandidateDoesNotOverrideAPreviousHealthyHopOrItsRetry() async throws {
+        var old = hop()
+        let healthyEntry = Server(name: "ch2", host: "ch2.example", ip: "93.184.1.2", publicKey: viaOtherKey, load: 0)
+        old.routes[0].loc.pinned = healthyEntry
+        let live = try await pick(old) { _ in Fake(best: [healthyEntry], hop: 2049, id: "ivpn") }
+        let previous = Compiler.Input(setup: old, links: live.links, apps: [:], selfPattern: "")
+        XCTAssertTrue(LinkPicker.hopped(try XCTUnwrap(previous.links["x"])))
+
+        var edited = hop()
+        let other = own("healthy", "203.0.113.8:51820")
+        edited.routes.append(other)
+        edited.apps["healthy"] = other.id
+        var gone = LinkPicker.RemovedPins()
+        gone.remember(["e": .noLongerOffered(entryServer.name)], setup: edited, accounts: ["ivpn": "acc"])
+        XCTAssertNotNil(gone.nativeEntryReason(for: try XCTUnwrap(edited.route("x")), in: edited))
+        XCTAssertFalse(gone.hasAppliedRemovedNativeEntry(in: previous))
+        XCTAssertNil(Lifecycle.removedEntryRecovery(appliedHopRemoved: gone.hasAppliedRemovedNativeEntry(in: previous),
+                                                    blocking: false, restricts: false, testChange: false))
+        XCTAssertFalse(gone.hasAppliedRemovedNativeEntry(in: nil), "initial connect has no previous tunnel to replace")
+
+        var retries = RouteRetry<String>()
+        retries.update(["x": "current", other.id: "current"], attempted: [], now: .now)
+        let healthyRetry = retries.dates[other.id]
+        XCTAssertTrue(retries.forgetRemovedNativeEntries(in: edited, removedPins: gone))
+        XCTAssertEqual(retries.dates, [other.id: try XCTUnwrap(healthyRetry)])
+        XCTAssertFalse(retries.forgetRemovedNativeEntries(in: edited, removedPins: gone))
     }
 
     func testTheProvidersMultiHopGoesToTheEntryAddressOnTheForwardingPort() async throws {

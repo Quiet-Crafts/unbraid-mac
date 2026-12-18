@@ -686,7 +686,8 @@ nonisolated struct ProxyForm: Equatable {
             (host, port) = (String(rest[..<colon]), String(rest[rest.index(after: colon)...]))
         }
         address = host
-        if let port { self.port = port }
+        // A link without a port means SOCKS5's standard one, never the port of a server pasted before.
+        self.port = port ?? "1080"
         (username, password, link) = (user, pass, t)
         return true
     }
@@ -861,13 +862,20 @@ nonisolated extension Route {
 
     /// What tells this route apart from another of the same name in menus: the address an imported route reaches (a
     /// proxy's host and port, a WireGuard or Shadowsocks server, a named Tailscale exit), its kind where it has none to
-    /// show, or a provider route's city, server group or provider. An imported route's `loc` is the default one, no
-    /// provider's.
+    /// show, or a provider route's location. A provider route named for its country adds its city, group or provider.
+    /// An imported route's `loc` is the default one, no provider's.
     var nameDetail: String? {
         if let x = socks5 { return x.endpoint }
         let address = wg.map { w in String(w.endpoint[..<(w.endpoint.lastIndex(of: ":") ?? w.endpoint.endIndex)]) } ?? ss?.server ?? (tsName != nil ? tsExit : nil)
         if imported { return address.map(Self.shown).flatMap { $0.isEmpty ? nil : $0 } ?? ownPlace }
-        return loc.city ?? loc.group ?? Providers.get(loc.provider)?.name
+        if customName != nil {
+            // Where it comes out: the server or city, else the country, and a server group (Nord's P2P, say) when set.
+            let group = nordGroups.first { $0.key != nil && $0.key == loc.group }?.label
+            return [loc.pinned?.name ?? loc.city ?? originalName, group].compactMap { $0 }.joined(separator: " · ")
+        }
+        // A Proton route's group is the server list it came from (an internal tag), never something to show.
+        let group = loc.group.flatMap { ProtonSourceIdentity.Source(rawValue: $0) == nil ? $0 : nil }
+        return loc.city ?? group ?? Providers.get(loc.provider)?.name
     }
 
     /// The server [s] this route runs on, as the route's header and the menu bar name it: its name and, where the
@@ -897,9 +905,17 @@ nonisolated extension Setup {
         if id == DIRECT { return "Direct" }
         if id == BLOCK { return "Blocked" }
         guard let r = route(id) else { return "Removed route" }
-        // Two routes with one name (same country, another city or provider) are told apart in every menu.
-        guard routes.contains(where: { $0.id != id && $0.name == r.name }) else { return r.name }
-        return r.nameDetail.map { "\(r.name) · \($0)" } ?? r.name
+        let matches = routes.filter { $0.id != id && $0.name == r.name }
+        // A route named like Direct or Blocked never reads as them in a menu.
+        let reserved = [label(DIRECT), label(BLOCK)].contains { $0.caseInsensitiveCompare(r.name) == .orderedSame }
+        guard !matches.isEmpty || reserved, let detail = r.nameDetail else { return r.name }
+        let label = "\(r.name) · \(detail)"
+        // A custom name can also be used for several routes into the same place.
+        guard r.customName != nil, !r.imported else { return label }
+        let samePlace = matches.filter { $0.nameDetail == detail }
+        guard !samePlace.isEmpty else { return label }
+        let qualified = "\(label) · \(r.source)"
+        return samePlace.contains { $0.source == r.source } ? "\(qualified) · \(r.id)" : qualified
     }
 }
 

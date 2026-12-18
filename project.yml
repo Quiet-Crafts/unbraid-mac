@@ -12,7 +12,7 @@ configFiles:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "1.4.8"
+    MARKETING_VERSION: "1.5.2"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "6.0"
     SWIFT_APPROACHABLE_CONCURRENCY: YES
@@ -33,6 +33,7 @@ targets:
     type: application
     platform: macOS
     sources:
+      # Includes the dormant Disguise retry model and TrialLedger.swift under App/Core.
       - App
       - Shared
       - path: Resources
@@ -46,8 +47,8 @@ targets:
         type: folder
         buildPhase: resources
     dependencies:
-      # The engine runs in the tunnel extension, which the app reaches over XPC (App/Engine/EngineLink.swift). The app
-      # links only a small static library for IVPN's Kyber key exchange (App/Engine/KyberEngine.swift), not the engine.
+      # The engine runs in the tunnel extension, which the app reaches over XPC (App/Engine/EngineLink.swift).
+      # Kyber provides IVPN's key exchange and the Proton sign-in proof in one Go library.
       - framework: Frameworks/Kyber.xcframework
         embed: false
       - target: UnbraidTunnel
@@ -91,7 +92,10 @@ targets:
       - Shared/CommandXPCProtocol.swift
       - Shared/Fail.swift
       - Shared/ConfigVet.swift
+      - Shared/InstalledManifest.swift
       - Shared/Staging.swift
+      - Shared/SharedGate.swift
+      - Shared/PublicationLock.swift
       - Shared/SiteMatch.swift
       - Shared/FakePool.swift
     dependencies:
@@ -154,6 +158,7 @@ targets:
     type: bundle.unit-test
     platform: macOS
     sources:
+      # Includes DisguiseTrialTests.swift, PromotionAuthorityTests.swift, RestartSimulatorTests.swift and the other host-less test suites.
       - path: Tests
         excludes: [Fixtures]
       - path: Tests/Fixtures
@@ -165,12 +170,34 @@ targets:
       # Shared name endings (App/Core/Sites.swift).
       - path: Resources/shared_suffixes.txt
         buildPhase: resources
+      # Includes DisguiseTrial.swift, PromotionAuthority.swift and TrialLedger.swift.
       - App/Core
       - App/Providers
       # The real Kyber library behind IVPN's key exchange (tools/build-kyber.sh), tested by Tests/KyberLibraryTests.swift.
       - App/Engine/KyberEngine.swift
       - App/Engine/Probe.swift
+      - Tunnel/TunnelPingQueue.swift
+      - App/UI/AppsTableRouteText.swift
+      - App/UI/DNSConflict.swift
+      - App/UI/DeviceNameSheet.swift
+      - App/UI/DeviceNameText.swift
+      - App/UI/DevicesView.swift
+      - App/UI/IconTile.swift
+      - App/UI/LocalNamesEditSheet.swift
+      - App/UI/LocalNamesPage.swift
+      - App/UI/LocalNamesRow.swift
+      - App/UI/LocalNamesTailnetSection.swift
+      - App/UI/LocalNamesText.swift
+      - App/UI/NewKeyMenu.swift
+      - App/UI/ProtonSignInSheet.swift
+      - App/UI/ProtonSourceLine.swift
+      - App/UI/ProtonSourceText.swift
+      - App/UI/ProtonThirdPartyListSection.swift
+      - App/UI/ProtonThirdPartyListText.swift
+      - App/UI/RenewalMenuText.swift
       - App/UI/RouteText.swift
+      - App/UI/SystemDNSResolvers.swift
+      - App/UI/Theme.swift
       - Shared/Palette.swift
       - Shared/Slash.swift
       - Shared/WidgetIntents.swift
@@ -184,7 +211,11 @@ targets:
       - Shared/Units.swift
       - Shared/CountryFlag.swift
       - Shared/ConfigVet.swift
+      - Shared/InstalledManifest.swift
       - Shared/Staging.swift
+      - Shared/SharedGate.swift
+      - Shared/PublicationLock.swift
+      - Tunnel/RenewalOwner.swift
       - Shared/CommandXPCProtocol.swift
       - Shared/SiteMatch.swift
       - Shared/FakePool.swift

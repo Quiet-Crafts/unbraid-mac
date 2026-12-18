@@ -62,11 +62,14 @@ providers. It needs Android 13 or later.
   stays in the keychain.
 - A DNS filter of your choice for VPN routes and Direct traffic, plus the provider's own ad and tracker blocking
   where it has one.
+- Give a route your own name with *Rename…* (right-click it; Direct and Block keep theirs); the name shows in the sidebar, the menu bar and the
+  menus.
 - Saved profiles that can switch by themselves on the networks you remember, a menu bar panel with the front app's
   route one click away, desktop widgets that show whether your routes are working, and Control Center controls.
 - Back up your setup to a passphrase-protected file and restore it on this Mac or another one.
 - Stats on this Mac: data per route, app and routed website, live speed and connected time, and M-Lab speed tests
-  through one route or several at once.
+  through one route or several at once. Download and upload speeds can also show next to the menu bar icon while
+  connected (*Settings › Statistics*, with usage statistics on).
 - No ads, no unbraid account and no analytics. Free software under the GPL.
 
 ## What it works with
@@ -76,7 +79,7 @@ You bring the VPN. unbraid has no servers of its own and works with the accounts
 You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access,
 IVPN, ExpressVPN or AirVPN. For Proton VPN (Free included) and Surfshark you add your WireGuard key once, and for
 Windscribe you paste one WireGuard config from their website. After that you choose from the servers your plan
-includes. You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a SOCKS5 proxy server,
+includes; for Proton you also sign in to Proton, so the locations come from Proton's own server list (*Gluetun's list (third party)* can stay on beside it for routes made before). You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a SOCKS5 proxy server,
 or join a Tailscale tailnet (a self-hosted Headscale works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
@@ -291,22 +294,23 @@ network or home with its local addresses only: the public ones never leave outsi
 refused before any other rule, a website's included.
 
 Server lists come from each provider's public API where there is one, and otherwise from
-[gluetun-servers](https://github.com/qdm12/gluetun-servers).
+[gluetun-servers](https://github.com/qdm12/gluetun-servers). For Proton, the list comes from Proton itself once you sign
+in; *Gluetun's list (third party)* is a third-party copy of server addresses and keys that you can turn off.
 
 ## Build
 
 You need macOS 26, Xcode 26, [XcodeGen](https://github.com/yonaskolb/XcodeGen) and Go 1.21 or later (Go fetches the
-exact toolchain, 1.26.11, itself through `GOTOOLCHAIN`).
+exact toolchain, 1.26.12, itself through `GOTOOLCHAIN`).
 
 ```bash
-tools/build-libbox.sh     # Frameworks/Libbox.xcframework from sing-box v1.14.4 with the patches in tools/
+tools/build-libbox.sh     # Frameworks/Libbox.xcframework from sing-box v1.14.7 with the patches in tools/
 tools/build-kyber.sh     # Frameworks/Kyber.xcframework: the small Kyber-1024 library the app links (tools/kyber)
 xcodegen                  # unbraid.xcodeproj from project.yml
 tools/dev-install.sh      # Debug build into /Applications (system extensions run only from there)
 xcodebuild -project unbraid.xcodeproj -scheme UnbraidTests -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO test
 ```
 
-The build script keeps its work files in `~/Development/unbraid-mac-deps`. Set `WORK` to use another folder. The
+The build script keeps its work files in `~/Development/unbraid/mac-deps`. Set `WORK` to use another folder. The
 patches in `tools/` stop the engine from writing the running configuration, which holds private keys, to disk, match
 connections opened for an app by another process to that app, hand the Tailscale node state to the app to be sealed,
 refuse files sent through Taildrop, give an OpenVPN tunnel a resolver inside it when its server pushes none, and let

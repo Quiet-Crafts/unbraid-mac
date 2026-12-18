@@ -45,10 +45,10 @@ nonisolated struct RunState: Equatable, Sendable {
     }
 
     static func revision(_ setup: Setup) -> Revision {
-        let encoder = JSONEncoder()
+        let encoder = Setup.trustedEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // Setup contains only JSON values, so encoding cannot fail.
-        let data = try! encoder.encode(setup)
+        let data = try! encoder.encode(setup.operationalTailscaleName)
         return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
 
