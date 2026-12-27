@@ -10,8 +10,8 @@ You can help in other ways:
 
 - Report bugs in the [issue tracker](https://github.com/quiet-crafts/unbraid-mac/issues). Say which Mac and macOS
   version you use, which provider and protocol, and what you expected to happen. Leave out credentials and
-  account details. Settings, About, Copy Diagnostics puts a report on the clipboard with keys, addresses and your
-  own names masked; read it before you paste it.
+  account details. In Settings, About, click Copy Diagnostics…, read the report, then click
+  Copy. unbraid hides keys, addresses, host names and your setup's own values where it recognises them.
 - Tell us when a provider changes something and unbraid stops connecting. These breakages are often the hardest
   to notice.
 - Suggest improvements to the guides on [unbraid.app](https://unbraid.app).

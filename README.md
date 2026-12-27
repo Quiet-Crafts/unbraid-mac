@@ -93,8 +93,8 @@ had switched to OpenVPN TCP.
    and drag unbraid to Applications. Then open unbraid from Applications.
 2. macOS asks you to allow unbraid's network extension. Allow it in System Settings › General › Login Items &
    Extensions. unbraid lives in the menu bar; its window opens from there.
-3. Accept the terms and choose your VPN. You can sign in to a provider, import a WireGuard or OpenVPN file (*Your own
-   server*), paste a Shadowsocks key, add a SOCKS5 proxy server, or use Tailscale on its own.
+3. Accept the terms and choose your VPN. You can sign in to a provider, import a WireGuard or OpenVPN file (*Import
+   WireGuard or OpenVPN File…*), paste a Shadowsocks key, add a SOCKS5 proxy server, or use Tailscale on its own.
 4. Select the default route in the sidebar and click the pin at the top of its page (*Change Location…*) to pick a
    country. This is where every app goes unless you say otherwise. Then click *Connect* and allow the VPN
    configuration when macOS asks.
@@ -192,7 +192,7 @@ Blocking an app turns it on. If unbraid can't apply a change, it may keep the pr
 apps offline while it retries. If recovery leaves the VPN disconnected, app and website blocks stop applying.
 Apps can use your normal connection, including apps set to *Blocked*. If a proxy stops responding, connections
 assigned to the failed proxy stop. *Disconnect* takes you back online without the VPN. unbraid's own requests
-(provider sign-in, server lists and update checks) use your normal connection, so your network can see which
+(provider sign-in, server lists, some of them from GitHub, and update checks) use your normal connection, so your network can see which
 provider you use.
 
 *Connect on demand* lets macOS bring the tunnel back after sleep, network changes and restarts. If unbraid is

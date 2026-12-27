@@ -18,7 +18,7 @@ UNBRAID_SING_BOX=$HOME/Development/unbraid/mac-deps/sing-box-cli-mac \
   xcodebuild -project unbraid.xcodeproj -scheme UnbraidTests -only-testing:UnbraidTests/EngineSimTests test
 ```
 
-Needs the CLI: `tools/build-cli.sh`. Without it all eleven traffic tests skip (`XCTSkip`), while the transform test still runs —
+Needs the CLI: `tools/build-cli.sh`. Without it the traffic tests skip (`XCTSkip`), while the transform test still runs —
 and a skipped class is a green run too, so read the skipped count, not the tick. The whole class runs in about 25 s; one
 test class, one engine run per configuration, and each run is a temporary folder that is removed when the test ends.
 Everything is on loopback, so it works offline.
@@ -27,7 +27,7 @@ The tests are `Tests/EngineSimTests.swift` (the scenarios) and `Tests/EngineSim.
 
 ## What it proves
 
-**Selected scenarios, not coverage**: twelve tests over one realistic setup and its deny-all, stale-seal and pause
+**Selected scenarios, not coverage**: tests over one realistic setup and its deny-all, stale-seal and pause
 variants. They are evidence that those routes are what the config says; they say nothing about a setup, an app or a
 country they don't name.
 
