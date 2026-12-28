@@ -24,9 +24,9 @@ all at the same time. Tailscale runs inside it too, so you can reach your tailne
 
 <table align="center">
   <tr>
-    <td align="center" width="38%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/apps-dark.png"><img src=".github/screenshots/apps.png" alt="All Apps: each app with its route, TV, Safari and Podcasts in the United States, Music in Japan, Maps and Weather in Italy, Photos Direct and most others following the default route in the Netherlands, with this week's data per app" width="260"></picture></td>
-    <td align="center" width="38%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/route-dark.png"><img src=".github/screenshots/route.png" alt="The United States route on Mullvad in New York: live download speed, this week's total and the five apps that use it" width="260"></picture></td>
-    <td align="center" rowspan="4" width="24%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/panel-dark.png"><img src=".github/screenshots/panel.png" alt="The menu bar panel: connected with four VPN routes, live speed, the app in front with its route one click away, a profile menu and the download speed of each route" width="150"></picture><br><sub>The app in front, one click from another route</sub></td>
+    <td align="center" width="38%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/apps-dark.png"><img src=".github/screenshots/apps.png" alt="All Apps: each app with its route, TV, Safari and Podcasts in the United States, Music in Japan, Maps and Weather in Italy, Reminders on a home server, Photos Direct and most others following the default route in the Netherlands, with this week's data per app" width="260"></picture></td>
+    <td align="center" width="38%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/route-dark.png"><img src=".github/screenshots/route.png" alt="The United States route on Mullvad in New York: live download speed, this week's total, the five apps that use it and its websites" width="260"></picture></td>
+    <td align="center" rowspan="4" width="24%"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/panel-dark.png"><img src=".github/screenshots/panel.png" alt="The menu bar panel: connected with five VPN routes, live speed, the app in front with its route one click away, a profile menu and the download speed of each route" width="150"></picture><br><sub>The app in front, one click from another route</sub></td>
   </tr>
   <tr>
     <td align="center"><sub>Each app gets its own route</sub></td>
@@ -34,7 +34,7 @@ all at the same time. Tailscale runs inside it too, so you can reach your tailne
   </tr>
   <tr>
     <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/picker-dark.png"><img src=".github/screenshots/picker.png" alt="Choosing the location for the Italy route: NordVPN, favourite countries and the list of all countries with their server counts" width="260"></picture></td>
-    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/traffic-dark.png"><img src=".github/screenshots/traffic.png" alt="Traffic for this week: data down and up, each route's share, data per day by route and the apps behind each route" width="260"></picture></td>
+    <td align="center"><picture><source media="(prefers-color-scheme: dark)" srcset=".github/screenshots/traffic-dark.png"><img src=".github/screenshots/traffic.png" alt="Traffic for this week: data down and up, each route's share, data per day by route and the apps and websites behind each route" width="260"></picture></td>
   </tr>
   <tr>
     <td align="center"><sub>Mix providers and countries</sub></td>
