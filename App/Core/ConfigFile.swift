@@ -23,6 +23,11 @@ nonisolated enum ConfigFile {
         if let s = String(data: data, encoding: .utf8), !s.contains("\0") { return s }
         // Windows tools often save UTF-16 with a byte-order mark.
         if data.starts(with: [0xFF, 0xFE]) || data.starts(with: [0xFE, 0xFF]), let s = String(data: data, encoding: .utf16), !s.contains("\0") { return s }
+        // Older Windows programs save in their own code page. A comment is left out anyway, so only that may hold such a letter.
+        if !data.contains(0), let s = String(data: data, encoding: .windowsCP1252) ?? String(data: data, encoding: .isoLatin1), s.split(whereSeparator: \.isNewline).allSatisfy({ line in
+            let end = line.indices.first { i in line[i] == "#" || line[i] == ";" && (i == line.startIndex || line[line.index(before: i)].isWhitespace) }
+            return line[..<(end ?? line.endIndex)].allSatisfy(\.isASCII)
+        }) { return s }
         throw Fail("That file isn't text unbraid can read. Save it as UTF-8 and try again.")
     }
 }

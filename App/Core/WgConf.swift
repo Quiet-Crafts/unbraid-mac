@@ -43,7 +43,9 @@ nonisolated enum WgConf {
         let endpoint = try need("[peer].endpoint")
         guard validEndpoint(endpoint) else { throw Fail("Endpoint needs host:port (an IPv6 address in brackets: [2001:db8::1]:51820)") }
         // A bare "10.0.0.2" is a host address; the engine needs the prefix.
-        let address = list("[interface].address").filter { !$0.contains(":") }.map { $0.contains("/") ? $0 : "\($0)/32" }
+        // wg-quick splits both at spaces too ("10.0.0.2/32 fd00::2/128").
+        func spaced(_ k: String) -> [String] { list(k).flatMap { $0.split(whereSeparator: \.isWhitespace).map(String.init) } }
+        let address = spaced("[interface].address").filter { !$0.contains(":") }.map { $0.contains("/") ? $0 : "\($0)/32" }
         guard !address.isEmpty else { throw Fail("Config has no IPv4 address") }
         // An interface address: a valid IPv4 address with a prefix of at least 1.
         for value in address where Compiler.canonical(value) == nil || value.hasSuffix("/0") {
@@ -76,7 +78,7 @@ nonisolated enum WgConf {
             name: name, privateKey: try key("[interface].privatekey"), address: address, publicKey: try key("[peer].publickey"),
             presharedKey: psk, endpoint: endpoint, allowedIps: allowed,
             // IPv4 servers only: IPv6 ones and search domains (which wg-quick takes here too) are left out.
-            dns: list("[interface].dns").filter { Catalog.Entry.octets($0) != nil },
+            dns: spaced("[interface].dns").filter { Catalog.Entry.octets($0) != nil },
             mtu: Int(kv["[interface].mtu"] ?? "").map { min(max($0, 1280), 1500) } ?? 1420, keepalive: keepalive)
     }
 

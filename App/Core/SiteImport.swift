@@ -44,7 +44,7 @@ nonisolated enum SiteImport {
     static func tooLarge(_ text: String) -> Bool { text.utf8.count > maxSize }
 
     /// The addresses a hosts file gives to a name it blocks.
-    private static let blocking: Set<Substring> = ["0.0.0.0", "127.0.0.1", "::1", "::"]
+    private static let blocking: Set<Substring> = ["0.0.0.0", "127.0.0.1", "::1", "::", "0:0:0:0:0:0:0:1", "0:0:0:0:0:0:0:0"]
 
     /// Nil when the text is too large. `sites`: the profile's websites; `tailnet`: as for `Sites.refusal`.
     static func parse(_ text: String, sites: [String: String], tailnet: String?) -> Preview? {

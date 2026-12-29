@@ -9,9 +9,10 @@ final class ManualTests: XCTestCase {
         return try vetted(Manual.ovpnEndpoint("ovpn-\(file)", p))
     }
 
-    /// Every endpoint an import writes is one the tunnel extension runs.
+    /// Every endpoint an import writes is one the tunnel extension runs and the engine takes.
     private func vetted(_ e: J, file: StaticString = #filePath, line: UInt = #line) -> J {
         XCTAssertNoThrow(try ConfigVet.check(ConfigVetTests.around(e)), file: file, line: line)
+        engineTakes(e, file: file, line: line)
         return e
     }
 
@@ -23,6 +24,12 @@ final class ManualTests: XCTestCase {
         XCTFail("expected rejection mentioning '\(why)'", file: file, line: line)
     }
 
+    /// One server the engine refuses would keep the whole tunnel from starting.
+    private func engineTakes(_ e: J, file: StaticString = #filePath, line: UInt = #line) {
+        guard let engine = try? ProviderFixtures.engine() else { return }
+        XCTAssertNil(ProviderFixtures.engineRefusal(try ConfigVetTests.around(e), engine), file: file, line: line)
+    }
+
     private func parse(_ text: String, user: String = "u", pass: String = "p") throws { _ = try Manual.parseOvpn(text, name: "x", username: user, password: pass) }
 
     private func ss(_ link: String, _ name: String = "") throws -> J {
@@ -31,6 +38,7 @@ final class ManualTests: XCTestCase {
         var written = o
         if o["plugin"] != nil { written["network"] = "tcp" }
         XCTAssertNoThrow(try ConfigVet.check(ConfigVetTests.around(written)), link)
+        engineTakes(written)
         return o
     }
 
@@ -212,14 +220,14 @@ final class ManualTests: XCTestCase {
         rejects("client profile") { try parse(without("tls-client\\n")) }
         rejects("<ca>") { try parse(without("(?s)<ca>.*?</ca>\\n")) }
         rejects("tun") { try parse(ex.replacingOccurrences(of: "dev tun", with: "dev tap")) }
-        rejects("cipher") { try parse(ex.replacingOccurrences(of: "AES-256-CBC", with: "BF-CBC")) }
+        rejects("cipher") { try parse(ex.replacingOccurrences(of: "AES-256-CBC", with: "BF-CBC") + "\ncompat-mode 2.3.0") }
         rejects("auth digest") { try parse(ex.replacingOccurrences(of: "SHA512", with: "MD5")) }
         rejects("PKCS#12") { try parse(with("<pkcs12>\nAAAA\n</pkcs12>")) }
         rejects("PKCS#12") { try parse(with("pkcs12 client.p12")) }
         rejects("inline") { try parse(without("(?s)<ca>.*?</ca>\\n") + "\nca ca.crt") }
         rejects("inline") { try parse(with("cert client.crt")) }
         rejects("both <cert> and <key>") { try parse(with(cert)) }
-        rejects("Unsupported compression") { try parse(with("compress lzo")) }
+        rejects("Unsupported compression") { try parse(with("compress zstd")) }
         rejects("proxy") { try parse(with("http-proxy 10.0.0.1 8080")) }
         rejects("2FA") { try parse(with("static-challenge \"Code\" 1")) }
         rejects("fragment only works over UDP") { try parse(ex.replacingOccurrences(of: "proto udp", with: "proto tcp")) }
@@ -271,13 +279,14 @@ final class ManualTests: XCTestCase {
         let e = try ovpn("tls-cipher", ex + "\ntls-cipher ECDHE-RSA-AES256-GCM-SHA384:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
         XCTAssertEqual(e["tls"]?["cipher"]?.str, "ECDHE-RSA-AES256-GCM-SHA384:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
         XCTAssertNil(try ovpn("no-tls-cipher", ex)["tls"]?["cipher"])
-        rejects("tls-cipher") { try parse(ex + "\ntls-cipher DEFAULT") }
+        // VPN Unlimited writes this in every file: OpenSSL's own list, old certificates included.
+        XCTAssertEqual(try ovpn("default", ex + "\ntls-cipher \"DEFAULT:@SECLEVEL=0\""), try ovpn("default", ex))
+        for v in ["DEFAULT:@SECLEVEL=2", "DEFAULT:!SHA1", "@SECLEVEL=0"] { rejects("tls-cipher") { try parse(ex + "\ntls-cipher \(v)") } }
         rejects("tls-cipher") { try parse(ex + "\ntls-cipher TLS-DHE-RSA-WITH-AES-256-GCM-SHA384") }
         rejects("tls-ciphersuites") { try parse(ex + "\ntls-ciphersuites TLS_AES_256_GCM_SHA384") }
         // OpenVPN's dash form of the IANA names becomes the engine's underscore form; order and other names stay.
         let dashed = try ovpn("tls-cipher-dashed", ex + "\ntls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384:ECDHE-RSA-AES128-GCM-SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
         XCTAssertEqual(dashed["tls"]?["cipher"]?.str, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384:ECDHE-RSA-AES128-GCM-SHA256:TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256")
-        rejects("tls-cipher") { try parse(ex + "\ntls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384:") }
     }
 
     /// `block-ipv6` keeps its meaning: the endpoint drops IPv6 sent into it.
@@ -389,6 +398,133 @@ final class ManualTests: XCTestCase {
         XCTAssertEqual(onlyFallback["data_ciphers_fallback"]?.str, "AES-128-CBC")
     }
 
+    /// OpenVPN 2.6: a cipher marked "?" is optional, dropped where it isn't supported.
+    func testOptionalDataCiphers() throws {
+        let e = try ovpn("optional", base + "\ndata-ciphers AES-256-GCM:?CHACHA20-POLY1305:?BF-CBC")
+        XCTAssertEqual(e["data_ciphers"]?.strs, ["AES-256-GCM", "CHACHA20-POLY1305"])
+        XCTAssertEqual(try ovpn("optional-ncp", base + "\nncp-ciphers ?aes-128-gcm")["data_ciphers"]?.strs, ["AES-128-GCM"])
+        rejects("cipher in data-ciphers") { try parse(base + "\ndata-ciphers AES-256-GCM:BF-CBC") }
+        rejects("cipher in data-ciphers") { try parse(base + "\ndata-ciphers ?BF-CBC") }
+        rejects("cipher in data-ciphers-fallback") { try parse(base + "\ndata-ciphers-fallback ?AES-128-CBC") }
+    }
+
+    func testOptionsTheFileSaysToIgnoreAreIgnored() throws {
+        let plain = try ovpn("same", base)
+        XCTAssertEqual(try ovpn("same", base + "\nignore-unknown-option frobnicate --twiddle\nfrobnicate 1 2\ntwiddle"), plain)
+        rejects("Unsupported OpenVPN option") { try parse(base + "\nignore-unknown-option frobnicate\ntwiddle") }
+        // What unbraid knows it can't do, or what checks the server, is never waved through.
+        rejects("tls-ciphersuites") { try parse(base + "\nignore-unknown-option tls-ciphersuites\ntls-ciphersuites TLS_AES_256_GCM_SHA384") }
+        for option in ["verify-hash", "tls-verify", "tls-groups", "ecdh-curve", "proto-force", "remap-usr1", "tun-mtu-max"] {
+            rejects("Unsupported OpenVPN option") { try parse(base + "\nignore-unknown-option \(option)\n\(option) x") }
+        }
+        rejects("Unsupported OpenVPN block") { try parse(base + "\nignore-unknown-option verify-hash\n<verify-hash>\nAA:BB\n</verify-hash>") }
+    }
+
+    func testOptionsForThisComputerOnlyChangeNothing() throws {
+        let plain = try ovpn("same", base)
+        for line in ["windows-driver wintun", "disable-dco", "max-routes 500", "route-ipv6-gateway fe80::1", "mark 1", "nice 1",
+                     "passtos", "http-proxy-retry", "socks-proxy-retry", "writepid /run/x.pid", "status-version 2",
+                     "up-delay", "echo hello", "allow-recursive-routing", "allow-nonadmin"] {
+            XCTAssertEqual(try ovpn("same", base + "\n" + line), plain, line)
+        }
+    }
+
+    /// openvpn-install (angristan) writes this line in every client file; the engine offers exactly these three.
+    func testTls13SuitesNamedInFullAreTheEnginesOwn() throws {
+        let plain = try ovpn("same", base)
+        XCTAssertEqual(try ovpn("same", base + "\ntls-ciphersuites TLS_AES_256_GCM_SHA384:TLS_AES_128_GCM_SHA256:TLS_CHACHA20_POLY1305_SHA256"), plain)
+        rejects("tls-ciphersuites") { try parse(base + "\ntls-ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256") }
+    }
+
+    func testCompressionByItsNewerNames() throws {
+        XCTAssertEqual(try ovpn("lzo", base + "\ncompress lzo"), try ovpn("lzo", base + "\ncomp-lzo yes"))
+        // Hotspot Shield writes comp-noadapt without any compression.
+        XCTAssertEqual(try ovpn("noadapt", base + "\ncomp-noadapt"), try ovpn("noadapt", base))
+        XCTAssertEqual(try ovpn("noadapt", base + "\ncomp-lzo\ncomp-noadapt"), try ovpn("noadapt", base + "\ncomp-lzo yes"))
+        XCTAssertEqual(try ovpn("noadapt", base + "\ncomp-noadapt\ncomp-lzo"), try ovpn("noadapt", base + "\ncomp-lzo"))
+        XCTAssertEqual(try ovpn("migrate", base + "\ncompress migrate")["compression"]?.str, "migrate")
+    }
+
+    func testCiphersTheEngineLacksAreLeftOutWhereOpenVpnDoes() throws {
+        let some = "TLS-DHE-RSA-WITH-AES-256-CBC-SHA:TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384:!aNULL"
+        XCTAssertEqual(try ovpn("tls", base + "\ntls-cipher \(some)")["tls"]?["cipher"]?.str, "TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384")
+        rejects("tls-cipher") { try parse(base + "\ntls-cipher TLS-DHE-RSA-WITH-AES-256-CBC-SHA") }
+        // A rule or a group can't be followed, so it isn't dropped.
+        for v in ["ECDHE-RSA-AES256-GCM-SHA384:ECDHE-RSA-AES128-SHA:!AESGCM", "HIGH:ECDHE-RSA-AES128-SHA", "ECDHE-RSA-AES128-SHA:+SHA1"] {
+            rejects("tls-cipher") { try parse(base + "\ntls-cipher \(v)") }
+        }
+        // A lone cipher line isn't used by OpenVPN 2.6; where it is used, it must be one the engine has.
+        let old = base.replacingOccurrences(of: "AES-256-CBC", with: "BF-CBC")
+        let e = try ovpn("bf", old)
+        XCTAssertNil(e["data_ciphers"]); XCTAssertNil(e["data_ciphers_fallback"])
+        rejects("cipher") { try parse(old + "\ncompat-mode 2.4.0") }
+        rejects("cipher") { try parse(old + "\nncp-disable") }
+        let c = try ovpn("compat", base + "\ncompat-mode 2.4.0\ndata-ciphers ?BF-CBC")
+        XCTAssertEqual(c["data_ciphers"]?.strs, ["AES-256-CBC"])
+    }
+
+    func testConnectionBlocksAreTheirServers() throws {
+        let one = base.replacing(/(?m)^remote .*$/, with: "").replacing(/(?m)^fragment .*$/, with: "")
+        let e = try ovpn("blocks", one + "\nremote ignored.example 1\n<connection>\nremote a.example 1195 udp\nconnect-timeout 5\n</connection>\n"
+            + "<connection>\nremote b.example\nport 443\nproto tcp-client\n</connection> # second\n<connection>\nremote c.example\n</connection>")
+        let s = e["servers"]?.list ?? []
+        XCTAssertEqual(s.map { $0["server"]?.str }, ["a.example", "b.example", "c.example"])
+        XCTAssertEqual(s.map { $0["server_port"]?.int }, [1195, 443, 1194])
+        XCTAssertEqual(s.map { $0["network"]?.str }, ["udp", "tcp", "udp"])
+        // The port and protocol the file gave before a block count for it, later ones don't.
+        let before = try ovpn("order", one.replacing(/(?m)^(port|rport|proto) .*$/, with: "") + "\nport 1195\nproto tcp-client\n<connection>\nremote a.example\n</connection>\nport 443")
+        XCTAssertEqual((before["servers"]?.list ?? [before]).first?["server_port"]?.int, 1195)
+        rejects("<connection>") { try parse(one + "\n<connection>\nremote a.example\nremote b.example\n</connection>") }
+        rejects("Invalid remote port") { try parse(one + "\nremote a.example \"\" tcp") }
+        rejects("<connection>") { try parse(one + "\n<connection>\nremote a.example\nmssfix 1200\n</connection>") }
+        rejects("HTTP proxy") { try parse(one + "\n<connection>\nremote a.example\nhttp-proxy 10.0.0.1 8080\n</connection>") }
+        rejects("<connection>") { try parse(one + "\n<connection>\nproto udp\n</connection>") }
+        rejects("Unterminated") { try parse(one + "\n<connection>\nremote a.example") }
+        rejects("Unterminated") { try parse(one + "\n<connection>\n<ca>\n</connection>") }
+    }
+
+    func testSmallSpellingsOpenVpnTakes() throws {
+        // Text around a key says nothing about the key.
+        XCTAssertNoThrow(try ovpn("note", base.replacingOccurrences(of: "<tls-auth>\n", with: "<tls-auth>\n# ENCRYPTED channel\n")))
+        XCTAssertEqual(try ovpn("same", base.replacingOccurrences(of: "</ca>", with: "</ca> # the authority")), try ovpn("same", base))
+        XCTAssertEqual(try ovpn("quote", base + "\nverify-x509-name O'Brien name")["tls"]?["server_name"]?.str, "O'Brien")
+        XCTAssertEqual(try ovpn("same", base.replacing(/(?m)^dev tun.*$/, with: "dev office\ndev-type tun")), try ovpn("same", base))
+        XCTAssertEqual(try ovpn("sha", base + "\nauth SHA-256")["auth"]?.str, "SHA256")
+        XCTAssertEqual(try ovpn("sha", base + "\nauth sha2-512")["auth"]?.str, "SHA512")
+    }
+
+    /// OpenVPN skips comments in the block; a block holding nothing else checks no server.
+    func testCommentsAmongServerFingerprints() throws {
+        let hash = String(repeating: "ab:", count: 31) + "ab"
+        let e = try ovpn("pins", base + "\n<peer-fingerprint>\n# old server\n\(hash)\n; new one\n\(hash)\n</peer-fingerprint>")
+        XCTAssertEqual(e["tls"]?["peer_fingerprint"]?.strs?.count, 2)
+        let bare = base.replacing(/(?m)^(remote-cert-|ns-cert-type|verify-x509-name).*$/, with: "")
+        func weak(_ block: String) throws -> String? {
+            try Manual.weakness(OvpnProfile(name: "x", config: bare + "\n<peer-fingerprint>\n\(block)\n</peer-fingerprint>", username: "u", password: "p"))
+        }
+        XCTAssertNil(try weak(hash))
+        XCTAssertNotNil(try weak("# \(hash)"))
+    }
+
+    func testInlineLoginWithTheUsernameAlone() throws {
+        let file = base.replacing(/(?m)^auth-user-pass.*$/, with: "") + "\n<auth-user-pass>\nalice\n</auth-user-pass>"
+        let e = try ovpn("one", file, "", "secret")
+        XCTAssertEqual(e["username"]?.str, "alice"); XCTAssertEqual(e["password"]?.str, "secret")
+        rejects("username and password") { try parse(file, user: "", pass: "") }
+        let both = file.replacingOccurrences(of: "alice\n", with: "alice\nhers\n")
+        XCTAssertEqual(try ovpn("both", both, "", "")["password"]?.str, "hers")
+        // The file's password never goes with another username.
+        rejects("username and password") { try parse(both, user: "bob", pass: "") }
+    }
+
+    /// Inside single quotes a backslash is a backslash; elsewhere it quotes the next character, as in OpenVPN.
+    func testBackslashInQuotes() throws {
+        func name(_ quoted: String) throws -> String? { try ovpn("quoted", base + "\nverify-x509-name \(quoted) name")["tls"]?["server_name"]?.str }
+        XCTAssertEqual(try name(#"'a\b c'"#), #"a\b c"#)
+        XCTAssertEqual(try name(#""a\\b c""#), #"a\b c"#)
+        XCTAssertEqual(try name(#""a\"b""#), #"a"b"#)
+    }
+
     func testCompatModeRestoresTheLegacyCipherOnlyWhereOpenVpnDoes() throws {
         let c24 = try ovpn("compat-2.4.0", base + "\ncompat-mode 2.4.0")
         XCTAssertEqual(c24["data_ciphers"]?.strs, ["AES-256-GCM", "AES-128-GCM", "CHACHA20-POLY1305", "AES-256-CBC"])
@@ -464,6 +600,9 @@ final class ManualTests: XCTestCase {
             "1.1.0.0/16", "1.2.0.0/15", "1.4.0.0/14", "1.8.0.0/13", "1.16.0.0/12", "1.32.0.0/11", "1.64.0.0/10", "1.128.0.0/9", "2.0.0.0/7",
             "4.0.0.0/6", "8.0.0.0/5", "16.0.0.0/4", "32.0.0.0/3", "64.0.0.0/2", "128.0.0.0/1"]))
         XCTAssertFalse(WgConf.coversPublicIPv4(["0.0.0.0/1", "128.0.0.0/2"]))
+        // wg-quick splits addresses and name servers at spaces too.
+        let spaced = try WgConf.parse(conf("0.0.0.0/0", "DNS = 10.0.0.1 10.0.0.3").replacingOccurrences(of: "10.0.0.2/32", with: "10.0.0.2/32 10.0.0.4/32"), name: "x")
+        XCTAssertEqual(spaced.address, ["10.0.0.2/32", "10.0.0.4/32"]); XCTAssertEqual(spaced.dns, ["10.0.0.1", "10.0.0.3"])
         // Multicast and reserved space (224/3) aren't needed.
         XCTAssertTrue(WgConf.coversPublicIPv4(["0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/3"]))
         XCTAssertFalse(WgConf.coversPublicIPv4(["223.255.255.254/31", "0.0.0.0/1", "128.0.0.0/2", "192.0.0.0/4", "208.0.0.0/5", "216.0.0.0/6", "220.0.0.0/7", "222.0.0.0/8", "223.0.0.0/9"]))
@@ -492,6 +631,44 @@ final class ManualTests: XCTestCase {
         }
         let dns = try interface("Address = 10.0.0.2/32\nDNS = 10.64.0.1, 1dns.example.com, \u{663}.1.1.1, fd00::1, corp.example, 9.9.9.9")
         XCTAssertEqual(dns.dns, ["10.64.0.1", "9.9.9.9"])
+    }
+
+    /// Xray and other apps write the same ciphers under other names.
+    func testSsCipherNamesOfOtherApps() throws {
+        for (written, method) in [("chacha20-poly1305", "chacha20-ietf-poly1305"), ("AEAD_CHACHA20_POLY1305", "chacha20-ietf-poly1305"),
+                                  ("xchacha20-poly1305", "xchacha20-ietf-poly1305"), ("aead_xchacha20_poly1305", "xchacha20-ietf-poly1305"),
+                                  ("aead_aes_128_gcm", "aes-128-gcm"), ("aead_aes_256_gcm", "aes-256-gcm")] {
+            let o = try ss("ss://\(b64("\(written):pw", url: true))@ss.example.net:8388#x")
+            XCTAssertEqual(o["method"]?.str, method, written)
+        }
+        rejects("Unsupported Shadowsocks cipher") { _ = try Manual.parseSs("ss://\(b64("none:pw", url: true))@ss.example.net:8388#x") }
+    }
+
+    /// A wrong key or plugin option would stop the engine from starting, so the import says it.
+    func testSsKeysAndPluginOptionsTheEngineWouldRefuse() throws {
+        func link(_ method: String, _ key: String) -> String {
+            "ss://\(method):\(key.addingPercentEncoding(withAllowedCharacters: .alphanumerics)!)@ss.example.net:8388#x"
+        }
+        let k16 = Data(repeating: 0xFB, count: 16).base64EncodedString(), k32 = Data(repeating: 0xFB, count: 32).base64EncodedString()
+        XCTAssertEqual(try ss(link("2022-blake3-aes-128-gcm", k16))["password"]?.str, k16)
+        XCTAssertEqual(try ss(link("2022-blake3-aes-256-gcm", "\(k32):\(k32)"))["password"]?.str, "\(k32):\(k32)")
+        XCTAssertEqual(try ss(link("2022-blake3-aes-256-gcm", k32.replacingOccurrences(of: "=", with: "")))["password"]?.str, k32)
+        for (method, key) in [("2022-blake3-aes-256-gcm", k16), ("2022-blake3-aes-128-gcm", k32), ("2022-blake3-aes-256-gcm", "abc"),
+                              ("2022-blake3-aes-256-gcm", "\(k32):"), ("2022-blake3-chacha20-poly1305", "\(k32):\(k32)")] {
+            rejects("key") { _ = try Manual.parseSs(link(method, key)) }
+        }
+        let plain = "ss://\(b64("aes-128-gcm:pw", url: true))@ss.example.net:8388/?plugin="
+        for bad in ["obfs-local%3Bobfs%3Dfoo", "v2ray-plugin%3Bmux%3Dtrue", "obfs-local%3Bobfs%3Dhttp%5C", "obfs-local%3Bobfs%3Dhttp%3B%3Bobfs-host%3Da",
+                    "v2ray-plugin%3Btls%3BcertRaw%3Dnot-a-cert", "v2ray-plugin%3Bpath%3D%2F%25ZZ"] {
+            XCTAssertThrowsError(try Manual.parseSs(plain + bad), bad)
+        }
+        for good in ["obfs-local%3Bobfs%3Dtls%3Bobfs-host%3Da.example", "v2ray-plugin%3Btls%3Bmux%3D0%3Bpath%3D%2Fa%5C%3Db%3B"] { _ = try ss(plain + good) }
+    }
+
+    func testSsLinksAsPeoplePasteThem() throws {
+        let user = b64("aes-128-gcm:pw", url: true)
+        XCTAssertEqual(try Manual.parseSs("ss://\(user)@ss.example.net:8388#100%").name, "100%")
+        XCTAssertEqual(try Manual.parseSs("ss://\(user.prefix(6))\r\n\(user.dropFirst(6))@ss.example.net:8388#x").password, "pw")
     }
 
     func testSsSip002Base64() throws {
@@ -574,7 +751,7 @@ final class ManualTests: XCTestCase {
         }
         for line in [
             "\(word) 1", "<\(word)>\n</\(word)>", "<\(word)>", "proto \(word)", "port \(word)",
-            "remote one.example.org \(word)", "remote one.example.org 987654", "compat-mode \(word)", "cipher \(word)",
+            "remote one.example.org \(word)", "remote one.example.org 987654", "compat-mode \(word)", "data-ciphers-fallback \(word)",
             "tls-cipher \(word)", "auth \(word)", "comp-lzo \(word)", "compress \(word)",
             "verify-x509-name one.example.org \(word)", "remote-cert-ku\nremote-cert-eku \(word)",
             "tls-cert-profile \(word)"

@@ -29,6 +29,23 @@ final class ProxyFormTests: XCTestCase {
         XCTAssertEqual(again.port, "1080")
     }
 
+    /// v2rayN writes socks:// with the login in Base64; older links have login and server in it together.
+    func testSocksLinksOfOtherApps() {
+        func b64(_ s: String) -> String { Data(s.utf8).base64EncodedString().replacingOccurrences(of: "=", with: "") }
+        func filled(_ link: String) -> [String]? {
+            var f = ProxyForm()
+            return f.fill(link: link) ? [f.username, f.password, f.address, f.port] : nil
+        }
+        XCTAssertEqual(filled("socks://\(b64("alice:p@ss:w/rd%"))@proxy.example.net:1081#Home"), ["alice", "p@ss:w/rd%", "proxy.example.net", "1081"])
+        XCTAssertEqual(filled("socks://\(b64(":"))@proxy.example.net:1081"), ["", "", "proxy.example.net", "1081"])
+        XCTAssertEqual(filled("socks://\(b64("alice:p@ss@proxy.example.net:1081"))#Home"), ["alice", "p@ss", "proxy.example.net", "1081"])
+        XCTAssertEqual(filled("socks://dTo/@proxy.example.net:1081/#Home"), ["u", "?", "proxy.example.net", "1081"], "a slash inside the Base64")
+        XCTAssertEqual(filled("socks://dTo/QHByb3h5LmV4YW1wbGUubmV0OjEwODE#Home"), ["u", "?", "proxy.example.net", "1081"])
+        XCTAssertEqual(filled("socks://alice:pw@proxy.example.net"), ["alice", "pw", "proxy.example.net", "1080"])
+        XCTAssertEqual(filled("socks://proxy.example.net:1081"), ["", "", "proxy.example.net", "1081"])
+        XCTAssertEqual(filled("socks5://proxy.example.net:"), ["", "", "proxy.example.net", "1080"])
+    }
+
     func testTextThatIsNotASocks5LinkChangesNothing() {
         var f = ProxyForm()
         f.username = "kept"

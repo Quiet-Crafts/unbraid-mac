@@ -117,6 +117,39 @@ final class BackupTests: XCTestCase {
         return s
     }
 
+    /// A name the app takes never stops a backup: emoji made of several characters are kept, and invisible characters an
+    /// older build saved are left out of the file.
+    func testNamesTheAppTakesNeverStopABackup() throws {
+        let family = "👨\u{200D}👩\u{200D}👧", scotland = "🏴\u{E0067}\u{E0062}\u{E0073}\u{E0063}\u{E0074}\u{E007F}"
+        for name in ["Home \(family)", "Work 👩\u{200D}💻", scotland, "می\u{200C}خواهم", String(repeating: family, count: 16)] {
+            XCTAssertEqual(Manual.cleanName(name), name)
+            for keys in [true, false] {
+                var s = full()
+                s.servers[0].wg?.name = name; s.servers[1].ovpn?.name = name; s.servers[2].ss?.name = name
+                s.routes[1].wg?.name = name; s.routes[2].ovpn?.name = name; s.routes[3].ss?.name = name
+                s.routes[5].tsName = name
+                let back = try read(s, keys: keys).setup
+                XCTAssertEqual(back.servers.map(\.name), [name, name, name])
+                XCTAssertEqual(back.routes[5].tsName, name)
+            }
+        }
+        var old = full()
+        old.servers[0].wg?.name = "Ho\u{AD}me\u{200B}"; old.routes[1].wg?.name = "Ho\u{AD}me\u{200B}"
+        XCTAssertEqual(try read(old).setup.servers[0].name, "Home")
+        old.servers[0].wg?.name = "Home \u{AD}"; old.routes[1].wg?.name = "Home \u{AD}"; old.routes[5].tsName = " "
+        XCTAssertEqual(try read(old).setup.servers[0].name, "Home")
+        XCTAssertEqual(Manual.cleanName("\u{200D}"), "")
+        // As long as a name can be, it still fits.
+        XCTAssertEqual(Manual.cleanName(String(repeating: family, count: 40)), String(repeating: family, count: 16))
+        // New names never hold them, and a file made by hand that does is still refused.
+        XCTAssertEqual(Manual.cleanName("Ho\u{AD}me\u{202E}"), "Home")
+        for bad in ["a\u{202E}b", "\u{200D}", "a\u{E0067}"] {
+            var s = full()
+            s.servers[0].wg?.name = bad
+            XCTAssertFalse(refused(s).isEmpty)
+        }
+    }
+
     private func read(_ s: Setup, keys: Bool = true) throws -> Backup.Content { try Backup.read(Backup.export(s, app: "1.2.0", created: Date(timeIntervalSince1970: 1_700_000_000), keys: keys)) }
     private func text(_ s: Setup, keys: Bool = true) -> String { String(decoding: Backup.export(s, app: "1.2.0", created: .now, keys: keys), as: UTF8.self) }
     private func failure(_ f: () throws -> Any) -> Backup.Failure? {

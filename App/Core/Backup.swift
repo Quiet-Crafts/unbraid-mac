@@ -109,6 +109,8 @@ nonisolated enum Backup {
         c.prefs.stats = false
         c.pendingSwitch = nil; c.profileSalt = nil; c.pristine = false; c.testing = []; c.blockedForLostRoute = 0
         c = named(c)
+        for i in c.servers.indices { cleanNames(&c.servers[i]) }
+        for i in c.routes.indices { cleanNames(&c.routes[i]) }
         guard !keys else { return c }
         c = linked(c)
         c.servers = c.servers.map { $0.withoutSecrets() }
@@ -355,7 +357,40 @@ nonisolated enum Backup {
     /// `plain`'s character rule alone, for a value whose length is the import's to say: a host's 253 is counted in
     /// characters (`Manual.maxHost`), so a host of `é` labels is not refused for its bytes.
     private static func noStrangers(_ s: String) -> Bool { s.unicodeScalars.allSatisfy { !strange.contains($0) } }
-    private static func plainName(_ n: String) -> Bool { !n.trimmingCharacters(in: .whitespaces).isEmpty && plain(n, max: 256) }
+    private static func plainName(_ n: String) -> Bool {
+        n.utf8.count <= 1024 && shows(n) && visible(n).unicodeScalars.elementsEqual(n.unicodeScalars)
+    }
+    /// Whether anything of `s` can be seen.
+    static func shows(_ s: String) -> Bool {
+        visible(s).unicodeScalars.contains { $0 != "\u{200C}" && $0 != "\u{200D}" && !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+    /// `s` as an older build may have saved it, as a new import would write it.
+    private static func cleaned(_ s: String) -> String { visible(s).trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// A name without the characters no name keeps (`strange`), which come along from a file's name or a pasted link. The
+    /// joiners and the tags of a flag stay: emoji are made of them.
+    static func visible(_ s: String) -> String {
+        var out = String.UnicodeScalarView(), flag = false
+        for c in s.unicodeScalars {
+            let tag = (0xE0020...0xE007F).contains(c.value)
+            if tag ? flag : c == "\u{200C}" || c == "\u{200D}" || !strange.contains(c) { out.append(c) }
+            if !tag { flag = c == "\u{1F3F4}" }
+        }
+        return String(out)
+    }
+    /// Names kept by an older build are saved as a new import would write them, instead of refusing the backup.
+    private static func cleanNames(_ s: inout OwnServer) {
+        if let n = s.wg?.name { s.wg?.name = cleaned(n) }
+        if let n = s.ovpn?.name { s.ovpn?.name = cleaned(n) }
+        if let n = s.ss?.name { s.ss?.name = cleaned(n) }
+    }
+    private static func cleanNames(_ r: inout Route) {
+        if let n = r.wg?.name { r.wg?.name = cleaned(n) }
+        if let n = r.ovpn?.name { r.ovpn?.name = cleaned(n) }
+        if let n = r.ss?.name { r.ss?.name = cleaned(n) }
+        if let n = r.socks5?.name { r.socks5?.name = cleaned(n) }
+        if let n = r.tsName { r.tsName = cleaned(n) }
+        cleanNetbirdName(&r)
+    }
 
     private static func format(_ c: Unicode.Scalar) -> Bool {
         switch c.properties.generalCategory {
@@ -410,7 +445,7 @@ nonisolated enum Backup {
                 try need(Providers.get(r.loc.provider) != nil, "a route uses a provider this unbraid doesn't know")
                 try need(placeOk(r.loc), "a route's place is damaged")
             }
-            if let x = r.tsExit { try need(!x.isEmpty && plain(x, max: 253) && plain(r.tsName ?? "", max: 256), "a Tailscale route is damaged") }
+            if let x = r.tsExit { try need(!x.isEmpty && plain(x, max: 253) && (plain(r.tsName ?? "", max: 256) || r.tsName.map(plainName) == true), "a Tailscale route is damaged") }
             if let x = r.nbExit {
                 try need(NbPicker.validID(x),
                          "a NetBird route is damaged")
@@ -492,7 +527,7 @@ nonisolated enum Backup {
         if keyless {
             if let w = wg {
                 ok = w.privateKey.isEmpty && w.presharedKey == nil && WgConf.validEndpoint(w.endpoint) && plain(w.endpoint, max: 300) && validWgKey(w.publicKey)
-                    && w.address.count <= 16 && w.allowedIps.count <= 256 && w.dns.count <= 16 && (w.address + w.allowedIps + w.dns).allSatisfy { plain($0, max: 64) }
+                    && [w.address, w.allowedIps, w.dns].allSatisfy { $0.count <= 2000 } && (w.address + w.allowedIps + w.dns).allSatisfy { plain($0, max: 64) }
             } else if let o = ovpn {
                 ok = o == OvpnProfile(name: o.name, config: "")
             } else if let p = ss {
@@ -941,12 +976,13 @@ nonisolated enum Backup {
     private static func filed(_ r: Route) -> Route {
         var r = r
         r.loc = bare(r.loc)
-        cleanNetbirdName(&r)
+        cleanNames(&r)
         if !r.keyless { r.wg = r.wg.map { asRead($0) ?? $0 } }
         return r
     }
     private static func filed(_ s: OwnServer) -> OwnServer {
         var s = s
+        cleanNames(&s)
         if !s.keyless { s.wg = s.wg.map { asRead($0) ?? $0 } }
         return s
     }

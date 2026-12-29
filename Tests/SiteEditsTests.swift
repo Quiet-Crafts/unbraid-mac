@@ -448,6 +448,7 @@ final class SiteEditsTests: XCTestCase {
         XCTAssertEqual(p.action + p.rest, "6 websites will be blocked")
         XCTAssertEqual(p.button, "Block 6 Websites")
         XCTAssertEqual(try list("a.example\r\nb.example\rc.example\u{2028}d.example").names.count, 4)
+        XCTAssertEqual(try list("0:0:0:0:0:0:0:1 a.example\n0:0:0:0:0:0:0:0 b.example").names, ["a.example", "b.example"])
     }
 
     func testImportSkipsWhatIsNotAWebsite() throws {

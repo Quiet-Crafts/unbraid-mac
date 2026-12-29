@@ -77,7 +77,7 @@ nonisolated extension KeyProvider {
     /// Named separately so provider-specific checks can reuse the same parser without a forwarding adapter.
     func parseKey(_ input: [String: String]) throws -> String {
         let text = (input["key"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        return JSON.encode(text.contains("[") ? try fromConf(text) : try fromKey(text.filter { !$0.isWhitespace }))
+        return JSON.encode(text.contains("[") ? try fromConf(text) : try fromKey(text.filter { !$0.isWhitespace }.replacing(/^(?i:privatekey)=/, with: "")))
     }
 
     private func fromKey(_ key: String) throws -> KeyAccount {

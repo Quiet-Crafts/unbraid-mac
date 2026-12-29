@@ -343,6 +343,7 @@ final class CompilerTests: XCTestCase {
         }
         XCTAssertEqual(FilterServer.own("https://x.org/a%2Fb")?.path, "/a%2Fb")
         XCTAssertEqual(FilterServer.own("tls://dns.example.org")?.port, 853)
+        XCTAssertEqual(FilterServer.own("HTTPS://x.org/q")?.path, "/q")
         let old = Data(#"{"prefs":{"customDns":["1.1.1.1"]}}"#.utf8)
         let setup = try JSONDecoder().decode(Setup.self, from: old)
         XCTAssertEqual(setup.prefs.filter, Filter(id: "own", value: "1.1.1.1", routes: true))

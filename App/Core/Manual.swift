@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 /// Manually configured servers: OpenVPN (.ovpn) and Shadowsocks (ss:// links) → sing-box JSON.
 nonisolated enum Manual {
@@ -41,7 +42,7 @@ nonisolated enum Manual {
             + "verify-x509-name tls-version-min tls-version-max tls-cert-profile comp-lzo compress allow-compression "
             + "mssfix fragment tun-mtu reneg-sec reneg-bytes reneg-pkts ping ping-restart keepalive tls-timeout "
             + "hand-window explicit-exit-notify replay-window peer-fingerprint key-method tls-cipher pull-filter compat-mode block-ipv6 "
-            + "dhcp-option dns route-nopull")
+            + "dhcp-option dns route-nopull extra-certs")
 
     /// Directives that only affect the host OS, routing, logging or scripts; sing-box decides routing itself, scripts never run.
     private static let ignored = words(
@@ -54,7 +55,21 @@ nonisolated enum Manual {
             + "ifconfig-noexec ifconfig-nowarn push-peer-info disable-occ ignore-unknown-option remote-random-hostname "
             + "tls-exit ping-exit ping-timer-rem inactive lport local bind topology "
             + "tun-ipv6 mlock mtu-disc mtu-test link-mtu tun-mtu-extra dev-node ip-win32 win-sys keysize "
-            + "x509-username-field opt-verify allow-pull-fqdn tran-window auth-token show-ciphers")
+            + "x509-username-field opt-verify allow-pull-fqdn tran-window auth-token show-ciphers "
+            + "windows-driver disable-dco max-routes route-ipv6-gateway comp-noadapt mark nice passtos "
+            + "http-proxy-retry socks-proxy-retry writepid status-version up-delay echo allow-recursive-routing allow-nonadmin "
+            + "cd chroot tmp-dir machine-readable-output errors-to-stderr show-net-up hash-size bcast-buffers setcon preresolve")
+
+    /// Options OpenVPN knows and unbraid can't follow, which check the server, protect the connection or choose where it
+    /// goes: refused even where the file says to ignore what isn't known (`ignore-unknown-option`).
+    private static let neverIgnored = words(
+        "verify-hash tls-verify tls-groups ecdh-curve x509-track proto-force no-replay client-nat ifconfig-ipv6 bind-dev "
+            + "remap-usr1 tun-mtu-max key-derivation force-tls-key-material-export session-timeout http-proxy-override ip-remote-hint "
+            + "protocol-flags max-packet-size engine providers pkcs11-id pkcs11-providers config")
+
+    /// Every TLS 1.3 suite the engine offers. It can't be told to offer fewer, so a file that names them all asks for
+    /// what it does anyway.
+    private static let tls13Suites = words("TLS_AES_128_GCM_SHA256 TLS_AES_256_GCM_SHA384 TLS_CHACHA20_POLY1305_SHA256")
 
     private static let rejected = [
         "pkcs12": "PKCS#12 bundles aren't supported; use a .ovpn with inline <ca>, <cert> and <key> blocks",
@@ -69,7 +84,6 @@ nonisolated enum Manual {
         "static-challenge": "Interactive (2FA) logins aren't supported",
         "auth-user-pass-verify": "Only client profiles are supported",
         "ifconfig": "Static tunnel addresses aren't supported",
-        "connection": "<connection> blocks aren't supported",
         "askpass": "Encrypted private keys aren't supported",
         "capath": "capath isn't supported; embed the CA in a <ca> block",
         "cryptoapicert": "Windows certificate store isn't supported",
@@ -98,6 +112,12 @@ nonisolated enum Manual {
         func last(_ k: String...) -> (String, [String])? { seq.last { k.contains($0.0) } }
     }
 
+    /// The server fingerprints a file names; a block of them may hold comments.
+    private static func fingerprints(_ c: Cfg) -> [String] {
+        (c.d["peer-fingerprint"] ?? []).compactMap(\.first)
+            + lines(c.blocks["peer-fingerprint"] ?? "").map(trim).filter { !$0.isEmpty && !$0.hasPrefix("#") && !$0.hasPrefix(";") }
+    }
+
     private static func req(_ ok: Bool, _ message: @autoclosure () -> String) throws { if !ok { throw Fail(message()) } }
     private static func trim(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
     /// `s` cut to what a name may be: at most the 40 characters an import gives a name (`Importer`, `AppModel`), and
@@ -105,7 +125,8 @@ nonisolated enum Manual {
     /// limits are met at a character boundary, so the cut name is one the label check below takes.
     private static func fitName(_ s: String) -> String {
         var out = ""
-        for c in s.prefix(40) {
+        guard Backup.shows(s) else { return "" }
+        for c in Backup.visible(s).trimmingCharacters(in: .whitespacesAndNewlines).prefix(40) {
             let next = out + String(c)
             if next.utf16.count > maxSsName { break }
             out = next
@@ -113,49 +134,57 @@ nonisolated enum Manual {
         return out.trimmingCharacters(in: .whitespacesAndNewlines)
     }
     /// A name as typed or taken from a file, cut to 40 characters, with no space left where it was cut.
-    static func cleanName(_ raw: String) -> String {
-        String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
+    static func cleanName(_ raw: String) -> String { fitName(raw) }
     /// Kotlin's `lines()`: keeps empty lines, splits on \n, \r\n and \r.
     private static func lines(_ s: String) -> [String] { s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) }
 
+    /// The words of a line as OpenVPN splits them (options.c, `parse_line`): a quote counts only at the start of a word and
+    /// its end ends the word; a backslash quotes the next character, except inside single quotes.
     private static func tokens(_ line: String) -> [String] {
         var out: [String] = []
-        var cur = ""
-        var quote: Character?
-        var active = false
         let cs = Array(line)
         var i = 0
-        while i < cs.count {
-            let c = cs[i]
-            i += 1
-            if let q = quote {
-                if c == q { quote = nil } else if c == "\\" && i < cs.count { cur.append(cs[i]); i += 1 } else { cur.append(c) }
-            } else if c == "\"" || c == "'" {
-                quote = c; active = true
-            } else if c.isWhitespace {
-                if active { out.append(cur); cur = ""; active = false }
-            } else if !active && (c == "#" || c == ";") {
-                return out
-            } else if c == "\\" && i < cs.count {
-                cur.append(cs[i]); i += 1; active = true
-            } else {
-                cur.append(c); active = true
+        while true {
+            while i < cs.count, cs[i].isWhitespace { i += 1 }
+            guard i < cs.count, cs[i] != "#", cs[i] != ";" else { return out }
+            let quote: Character? = cs[i] == "\"" || cs[i] == "'" ? cs[i] : nil
+            if quote != nil { i += 1 }
+            var word = ""
+            while i < cs.count, quote.map({ cs[i] != $0 }) ?? !cs[i].isWhitespace {
+                if cs[i] == "\\", quote != "'", i + 1 < cs.count { i += 1 }
+                word.append(cs[i])
+                i += 1
             }
+            i += 1
+            out.append(word)
         }
-        if active { out.append(cur) }
-        return out
+    }
+
+    /// The server a <connection> block names, as a `remote` line. With such blocks OpenVPN tries those servers and no other
+    /// `remote`. Each has its own port and protocol, or those the file gave before it; anything else in one would hold for
+    /// that server alone, which can't be done.
+    private static func server(_ block: String, in c: Cfg) throws -> [String] {
+        let b = try read(block)
+        for k in b.keys {
+            if let why = rejected[k] { throw Fail(why) }
+            try req(words("remote proto port rport").contains(k) || ignored.contains(k), "A <connection> block with other options than remote, port and proto isn't supported")
+        }
+        guard b.blockKeys.isEmpty, let remotes = b.d["remote"], remotes.count == 1, let a = remotes.first, let host = a.first else { throw Fail("Invalid <connection> block") }
+        return [host, a.count > 1 ? a[1] : (b.last("port", "rport") ?? c.last("port", "rport"))?.1.first ?? "1194",
+                a.count > 2 ? a[2] : b.arg("proto") ?? c.arg("proto") ?? "udp"]
     }
 
     private static func read(_ text: String) throws -> Cfg {
         var c = Cfg()
         var open: String?, openedAt = 0
         var buf = ""
+        var servers: [[String]] = []
         for (i, raw) in lines(text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text).enumerated() {
             let line = trim(raw)
             if let o = open {
-                if line == "</\(o)>" {
-                    if c.blocks.updateValue(buf, forKey: o) == nil { c.blockKeys.append(o) }
+                // OpenVPN reads no further than the tag: a comment may follow it.
+                if line.hasPrefix("</\(o)>") {
+                    if o == "connection" { servers.append(try server(buf, in: c)) } else if c.blocks.updateValue(buf, forKey: o) == nil { c.blockKeys.append(o) }
                     buf = ""; open = nil
                 } else { buf += (o == "auth-user-pass" ? raw : line) + "\n" }
                 continue
@@ -170,11 +199,15 @@ nonisolated enum Manual {
             c.seq.append((name, args))
         }
         if open != nil { throw Fail("Unterminated block at line \(openedAt)") }
+        if !servers.isEmpty {
+            c.d["remote"] = servers
+            if !c.keys.contains("remote") { c.keys.append("remote") }
+        }
         return c
     }
 
     private static func pems(_ name: String, _ block: String) throws -> String {
-        try req(block.firstMatch(of: /ENCRYPTED|Proc-Type/) == nil, "Encrypted private keys aren't supported")
+        try req(block.firstMatch(of: /-----BEGIN ENCRYPTED|(?m)^\s*Proc-Type:/) == nil, "Encrypted private keys aren't supported")
         let found = block.matches(of: name == "tls-crypt-v2" ? cryptV2 : pem).map { lines(String($0.output.0)).map(trim).joined(separator: "\n") }
         try req(!found.isEmpty, "The <\(name)> block is empty or malformed")
         return found.joined(separator: "\n")
@@ -192,11 +225,17 @@ nonisolated enum Manual {
         return "\(n)s"
     }
 
-    private static func ciphers(_ k: String, _ v: String) throws -> [String] {
-        try v.uppercased().split(separator: ":").map(String.init).map {
-            try req($0.wholeMatch(of: cipher) != nil, "Unsupported cipher in \(k) (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)")
-            return $0
+    /// `optional`: a list may mark a cipher with "?", which drops it where it isn't supported.
+    private static func ciphers(_ k: String, _ v: String, optional: Bool = false) throws -> [String] {
+        let why = "Unsupported cipher in \(k) (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)"
+        let found = try v.uppercased().split(separator: ":").compactMap { entry -> String? in
+            let marked = optional && entry.hasPrefix("?")
+            let name = String(marked ? entry.dropFirst() : entry)
+            let known = name.wholeMatch(of: cipher) != nil
+            try req(known || marked, why)
+            return known ? name : nil
         }
+        return found
     }
 
     // Older versions saved these profiles. Keep them readable in backups and check them when picking a route.
@@ -235,7 +274,7 @@ nonisolated enum Manual {
         let role = c.last("remote-cert-eku", "remote-cert-tls").map { key, args in
             args.count == 1 && (key == "remote-cert-tls" ? args[0].lowercased() == "server" : serverEku.contains(args[0].lowercased()))
         } ?? false
-        let fingerprint = c.d["peer-fingerprint", default: []].contains { !$0.isEmpty } || !(c.blocks["peer-fingerprint"].map(trim) ?? "").isEmpty
+        let fingerprint = !fingerprints(c).isEmpty
         if !role && c.arg("ns-cert-type") != "server" && (c.arg("verify-x509-name") ?? "").isEmpty && !fingerprint {
             issues.append("doesn't check that it reaches the right server (no remote-cert-tls server, verify-x509-name or peer-fingerprint)")
         }
@@ -323,25 +362,28 @@ nonisolated enum Manual {
 
     /// The login to use: what was typed wins; otherwise the profile's inline `<auth-user-pass>` block (username line, password line).
     private static func login(_ p: OvpnProfile, _ inline: String?) -> (String, String) {
-        guard let inline, p.username.allSatisfy(\.isWhitespace), p.password.isEmpty else { return (p.username, p.password) }
-        let l = lines(inline).filter { !trim($0).isEmpty }
-        return l.count >= 2 ? (trim(l[0]), l[1]) : ("", "")
+        let l = lines(inline ?? "").filter { !trim($0).isEmpty }
+        // The file may hold the username alone; its password goes only with its own username.
+        let user = p.username.allSatisfy(\.isWhitespace) ? l.first.map(trim) ?? "" : p.username
+        return (user, p.password.isEmpty && l.count >= 2 && user == trim(l[0]) ? l[1] : p.password)
     }
 
     private static func build(_ tag: String, _ p: OvpnProfile, importing: Bool) throws -> J {
         try req(p.config.utf16.count <= maxOvpn, "That file is too large for an OpenVPN config")
         let c = try read(p.config)
+        let skipped = Set((c.d["ignore-unknown-option"] ?? []).joined().map { $0.hasPrefix("--") ? String($0.dropFirst(2)) : $0 }).subtracting(neverIgnored)
         for k in c.keys {
+            if k == "tls-ciphersuites", let v = c.arg(k), tls13Suites.isSubset(of: v.split(separator: ":").map(String.init)) { continue }
             if let why = rejected[k] { throw Fail(why) }
-            try req(used.contains(k) || ignored.contains(k), "Unsupported OpenVPN option\(c.at(k))")
+            try req(used.contains(k) || ignored.contains(k) || skipped.contains(k), "Unsupported OpenVPN option\(c.at(k))")
         }
         for k in c.blockKeys {
             if let why = rejected[k] { throw Fail(why) }
-            try req(blockNames.contains(k), "Unsupported OpenVPN block\(c.at("<\(k)>"))")
+            try req(blockNames.contains(k) || skipped.contains(k), "Unsupported OpenVPN block\(c.at("<\(k)>"))")
         }
         try req(c.has("client") || (c.has("tls-client") && c.has("pull")), "Not a client profile (no 'client' line)")
         let dev = c.arg("dev"), devType = c.arg("dev-type")
-        try req((devType == nil || devType == "tun") && (dev.map { $0.hasPrefix("tun") } ?? (devType == "tun")), "Only tun (layer 3) profiles are supported")
+        try req(devType.map { $0 == "tun" } ?? (dev?.hasPrefix("tun") == true), "Only tun (layer 3) profiles are supported")
         try req(c.arg("key-method") == nil || c.arg("key-method") == "2", "Unsupported key-method")
 
         var defaultPort = 1194
@@ -368,10 +410,10 @@ nonisolated enum Manual {
         try req(!remotes.isEmpty, "The profile has no 'remote' server")
 
         try req(!c.has("ca") || c.blocks["ca"] != nil, "The CA must be inline (<ca> block), not a file path")
-        for k in ["cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2"] {
+        for k in ["cert", "key", "extra-certs", "tls-auth", "tls-crypt", "tls-crypt-v2"] {
             try req(!c.has(k) || c.blocks[k] != nil, "\(k) must be inline (<\(k)> block), not a file path")
         }
-        let fingerprints = (c.d["peer-fingerprint"] ?? []).compactMap(\.first) + lines(c.blocks["peer-fingerprint"] ?? "").map(trim).filter { !$0.isEmpty }
+        let fingerprints = Self.fingerprints(c)
         try req(c.blocks["ca"] != nil || !fingerprints.isEmpty, "The profile has no <ca> block")
         try req((c.blocks["cert"] != nil) == (c.blocks["key"] != nil), "The profile needs both <cert> and <key>, or neither")
         let wraps = ["tls-auth", "tls-crypt", "tls-crypt-v2"].filter { c.blocks[$0] != nil }
@@ -397,8 +439,10 @@ nonisolated enum Manual {
         }
         // OpenVPN stores `cipher` and `data-ciphers-fallback` in one slot, so whichever comes last names the cipher.
         var named: String?
-        for (k, a) in c.seq where k == "cipher" || k == "data-ciphers-fallback" { named = try single(k, a) }
-        let explicit = try (c.arg("data-ciphers") ?? c.arg("ncp-ciphers")).map { try ciphers("data-ciphers", $0) }
+        // OpenVPN 2.6 doesn't use a lone `cipher` at all, so one the engine doesn't have refuses the file only where it would.
+        let cipherCounts = before25 || c.has("data-ciphers-fallback") || c.has("ncp-disable")
+        for (k, a) in c.seq where k == "cipher" || k == "data-ciphers-fallback" { named = cipherCounts ? try single(k, a) : try? single(k, a) }
+        let explicit = try (c.arg("data-ciphers") ?? c.arg("ncp-ciphers")).map { try ciphers("data-ciphers", $0, optional: true) }
         if importing, let why = problem(c) { throw Fail(why) }
         var pinned: [String]?
         if c.has("ncp-disable") {
@@ -412,32 +456,38 @@ nonisolated enum Manual {
         var dataCiphers = pinned
         if dataCiphers == nil {
             let l = before25 && named != nil && !base.contains(named!) ? base + [named!] : base
+            try req(!l.isEmpty, "Unsupported cipher in data-ciphers (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)")
             dataCiphers = explicit != nil || l != defaultCiphers ? l : nil
         }
         // OpenVPN also takes IANA names with dashes ("TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384"); the engine knows the
         // underscore form.
-        let tlsCipher = c.arg("tls-cipher").map { v in
-            v.split(separator: ":", omittingEmptySubsequences: false).map { s in
-                s.hasPrefix("TLS-") && s.contains("-WITH-") ? s.replacingOccurrences(of: "-", with: "_") : String(s)
-            }.joined(separator: ":")
+        // The list is what the client offers, in order: one the engine doesn't have is left out, as OpenSSL does.
+        // "DEFAULT" names no list of its own, and a level of 0 or 1 only asks for less than the engine does anyway.
+        let tlsCipher = c.arg("tls-cipher").flatMap { v -> String? in
+            // Each of these leaves the engine's own suites as they are. Any other rule, or a group of suites, can't be followed.
+            let names = v.split(separator: ":").map(String.init).filter { !words("!aNULL !eNULL !NULL !EXP !LOW @SECLEVEL=0 @SECLEVEL=1").contains($0) }
+            if names == ["DEFAULT"] { return nil }
+            guard names.allSatisfy({ $0.wholeMatch(of: /[A-Z][A-Z0-9]*([-_][A-Za-z0-9]+)+/) != nil }) else { return "" }
+            return names.map { $0.hasPrefix("TLS-") && $0.contains("-WITH-") ? $0.replacingOccurrences(of: "-", with: "_") : $0 }
+                .filter(tlsCiphers.contains).joined(separator: ":")
         }
-        if let v = tlsCipher, v.split(separator: ":", omittingEmptySubsequences: false).contains(where: { !tlsCiphers.contains(String($0)) }) {
-            throw Fail("Unsupported tls-cipher (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)")
-        }
-        let auth = c.arg("auth")?.uppercased()
+        if tlsCipher == "" { throw Fail("Unsupported tls-cipher (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)") }
+        // OpenSSL also takes "SHA-256" and "SHA2-256".
+        let auth = c.arg("auth")?.uppercased().replacing(/^SHA2?-(?=[0-9])/, with: "SHA")
         if let auth { try req(digests.contains(auth), "Unsupported auth digest") }
 
         var lzo: String?
         if c.has("comp-lzo") {
             let v = (c.arg("comp-lzo") ?? "adaptive").lowercased()
             try req(words("yes no adaptive asym").contains(v), "Unsupported comp-lzo value")
-            lzo = v
+            lzo = v == "adaptive" && c.last("comp-lzo", "comp-noadapt")?.0 == "comp-noadapt" ? "yes" : v
         }
         var compress: String?
         if c.has("compress") {
             let v = (c.arg("compress") ?? "stub").lowercased()
-            try req(words("stub stub-v2 lz4 lz4-v2").contains(v), "Unsupported compression")
-            compress = v
+            try req(words("stub stub-v2 lz4 lz4-v2 lzo migrate").contains(v), "Unsupported compression")
+            // `compress lzo` is `comp-lzo yes` by its newer name.
+            if v == "lzo" { lzo = "yes" } else { compress = v }
         }
         let compressing = (lzo != nil && lzo != "no") || compress?.hasPrefix("lz4") == true
         let allow = c.arg("allow-compression")
@@ -611,6 +661,12 @@ nonisolated enum Manual {
         "2022-blake3-aes-128-gcm 2022-blake3-aes-256-gcm 2022-blake3-chacha20-poly1305 "
             + "aes-128-gcm aes-192-gcm aes-256-gcm chacha20-ietf-poly1305 xchacha20-ietf-poly1305 "
             + "aes-128-ctr aes-192-ctr aes-256-ctr aes-128-cfb aes-192-cfb aes-256-cfb rc4-md5 chacha20-ietf xchacha20")
+    /// The names Xray and older apps write for the same ciphers.
+    private static let ssOtherNames = [
+        "chacha20-poly1305": "chacha20-ietf-poly1305", "aead_chacha20_poly1305": "chacha20-ietf-poly1305",
+        "xchacha20-poly1305": "xchacha20-ietf-poly1305", "aead_xchacha20_poly1305": "xchacha20-ietf-poly1305",
+        "aead_aes_128_gcm": "aes-128-gcm", "aead_aes_256_gcm": "aes-256-gcm",
+    ]
     private static let ssPlugins = ["obfs-local": "obfs-local", "simple-obfs": "obfs-local", "v2ray-plugin": "v2ray-plugin"]
 
     private static func unpercent(_ s: String) throws -> String {
@@ -627,9 +683,49 @@ nonisolated enum Manual {
 
     /// Parses a SIP002 (`ss://base64(method:password)@host:port/?plugin=…#name`, or with plain userinfo) or legacy `ss://base64(method:password@host:port)#name` link.
     static func parseSs(_ link: String, name: String = "") throws -> SsProfile {
-        let p = try readSs(link, name: name)
-        if let why = ssModeProblem(p) { throw Fail(why) }
+        var p = try readSs(link.filter { !$0.isNewline }, name: name)
+        if let why = ssModeProblem(p) ?? ssOptionProblem(p) { throw Fail(why) }
+        p.password = try ssKey(p.method, p.password)
+        try req("\(p.method):\(p.password)".utf16.count <= maxSsUserinfo, "The link's credentials are too long")
         return p
+    }
+
+    /// A 2022 method's password is one or more Base64 keys of a fixed size, joined by ":". A wrong one would stop the
+    /// engine from starting at all. Shadowsocks servers also take keys without the padding; the engine needs it.
+    private static func ssKey(_ method: String, _ password: String) throws -> String {
+        guard method.hasPrefix("2022-") else { return password }
+        let size = method == "2022-blake3-aes-128-gcm" ? 16 : 32
+        let keys = password.split(separator: ":", omittingEmptySubsequences: false).map { k in
+            k.count % 4 == 0 ? String(k) : k + String(repeating: "=", count: 4 - k.count % 4)
+        }
+        try req(keys.allSatisfy { Data(base64Encoded: $0)?.count == size }, "The key in this link isn't a valid \(method) key")
+        try req(keys.count == 1 || method != "2022-blake3-chacha20-poly1305", "\(method) takes one key only")
+        return keys.joined(separator: ":")
+    }
+
+    /// Plugin options the engine refuses, which would stop it from starting.
+    private static func ssOptionProblem(_ p: SsProfile) -> String? {
+        guard let opts = p.pluginOpts else { return nil }
+        var parts: [(String, String?)] = [], key: String?, part = "", escaped = false
+        for c in opts.unicodeScalars.map(Character.init) {
+            if escaped { part.append(c); escaped = false }
+            else if c == "\\" { escaped = true }
+            else if c == "=" && key == nil { key = part; part = "" }
+            else if c == ";" { parts.append((key ?? part, key == nil ? nil : part)); key = nil; part = "" }
+            else { part.append(c) }
+        }
+        let bad = "The link's plugin options can't be read"
+        if key != nil || !part.isEmpty { parts.append((key ?? part, key == nil ? nil : part)) }
+        if escaped || parts.contains(where: { $0.0.isEmpty }) { return bad }
+        func first(_ k: String) -> String? { parts.first { $0.0 == k }.map { $0.1 ?? "1" } }
+        if p.plugin == "obfs-local", let v = first("obfs"), v != "http", v != "tls" { return "Unsupported obfs mode (use http or tls)" }
+        guard p.plugin == "v2ray-plugin" else { return nil }
+        if let v = first("mux"), Int(v) == nil { return bad }
+        if let v = first("path"), v.removingPercentEncoding == nil { return bad }
+        if let v = first("certRaw"), Data(base64Encoded: v, options: .ignoreUnknownCharacters).flatMap({ SecCertificateCreateWithData(nil, $0 as CFData) }) == nil {
+            return "The link's certRaw= isn't a certificate"
+        }
+        return nil
     }
 
     /// Distinguish a server link in `s` from a web address.
@@ -654,7 +750,8 @@ nonisolated enum Manual {
         // A fragment longer than a name may be is the provider's label, not a name someone chose: it is cut to what a
         // name may be (`fitName`, as `Importer` and `AppModel` cut one) instead of refusing the link, and the name the
         // import is given replaces it after this.
-        let decodedTag = trim(try unpercent(rest.after("#")))
+        // A name with a stray "%" is shown as it is written.
+        let decodedTag = trim((try? unpercent(rest.after("#"))) ?? rest.after("#"))
         try req(!hasLink(rest) && !hasLink(decodedTag), "Paste one Shadowsocks link at a time")
         let tag = fitName(decodedTag)
         let noFrag = rest.before("#")
@@ -675,7 +772,8 @@ nonisolated enum Manual {
         }
         try req(userinfo.utf16.count <= maxSsUserinfo, "The link's credentials are too long")
         try req(userinfo.contains(":"), "The link has no method or password")
-        let method = userinfo.before(":").lowercased()
+        let written = userinfo.before(":").lowercased()
+        let method = ssOtherNames[written] ?? written
         let password = userinfo.after(":")
         try req(ssMethods.contains(method), "Unsupported Shadowsocks cipher")
         try req(!password.isEmpty, "The link has an empty password")
@@ -812,13 +910,33 @@ nonisolated struct ProxyForm: Equatable {
     /// The last paste was a socks5 link that can't be read (`fill`); Address kept what it had.
     private(set) var linkRefused = false
 
-    /// A `socks5://[user[:pass]@]host[:port]` link (or `socks5h://`) typed or pasted into Address fills every field
+    /// A `socks5://[user[:pass]@]host[:port]` link (or `socks5h://`, `socks://`) typed or pasted into Address fills every field
     /// from it, so the password never stays in Address. False, with nothing changed, for anything else.
     mutating func fill(link text: String) -> Bool {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let scheme = t.range(of: "^socks5h?://", options: [.regularExpression, .caseInsensitive]) else { return false }
+        guard let scheme = t.range(of: "^socks(5h?)?://", options: [.regularExpression, .caseInsensitive]) else { return false }
         // The authority ends at the first /, ? or #; a login is read only from it, and one with a second @ is refused.
         var rest = t[scheme.upperBound...]
+        // v2rayN's socks:// has the login in Base64, older ones the login and server together.
+        var decoded = ""
+        if t[scheme].lowercased() == "socks://" {
+            func plain(_ s: Substring) -> String? {
+                var b = (s.removingPercentEncoding ?? String(s)).replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+                while b.hasSuffix("=") { b.removeLast() }
+                return Data(base64Encoded: b + String(repeating: "=", count: (4 - b.count % 4) % 4)).flatMap { String(data: $0, encoding: .utf8) }
+            }
+            func escaped(_ s: Substring) -> String { s.addingPercentEncoding(withAllowedCharacters: .alphanumerics) ?? "" }
+            // Base64 may hold a "/" of its own, so this comes before the path is cut.
+            let body = rest.prefix { $0 != "?" && $0 != "#" }
+            if let at = body.lastIndex(of: "@") {
+                if !body[..<at].contains(":"), let login = plain(body[..<at]), let colon = login.firstIndex(of: ":") {
+                    decoded = escaped(login[..<colon]) + ":" + escaped(login[login.index(after: colon)...]) + body[at...]
+                }
+            } else if !body.contains(":"), let whole = plain(body), let at = whole.lastIndex(of: "@"), let colon = whole[..<at].firstIndex(of: ":") {
+                decoded = escaped(whole[..<colon]) + ":" + escaped(whole[whole.index(after: colon)..<at]) + whole[at...]
+            }
+            if !decoded.isEmpty { rest = decoded[...] }
+        }
         if let end = rest.firstIndex(where: { "/?#".contains($0) }) { rest = rest[..<end] }
         guard rest.filter({ $0 == "@" }).count <= 1 else { return false }
         var user = "", pass = ""
@@ -836,7 +954,7 @@ nonisolated struct ProxyForm: Equatable {
         }
         address = host
         // A link without a port means SOCKS5's standard one, never the port of a server pasted before.
-        self.port = port ?? "1080"
+        self.port = port.flatMap { $0.isEmpty ? nil : $0 } ?? "1080"
         (username, password, link) = (user, pass, t)
         return true
     }
@@ -860,7 +978,7 @@ nonisolated struct ProxyForm: Equatable {
     var portError: String? { tried && portNumber == nil ? "Enter a port from 1 to 65535." : nil }
     var usernameError: String? { tried && username.utf8.count > 255 ? "Enter a username of up to 255 characters." : nil }
     /// A SOCKS5 login carries a password of at least one character.
-    var passwordError: String? { tried && login != nil && password.isEmpty ? "Enter the password for this username." : nil }
+    var passwordError: String? { !tried || login == nil ? nil : password.isEmpty ? "Enter the password for this username." : password.utf8.count > 255 ? "Enter a password of up to 255 bytes (UTF-8)." : nil }
 
     var displayName: String {
         let n = Manual.cleanName(name)

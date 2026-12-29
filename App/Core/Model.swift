@@ -495,14 +495,14 @@ nonisolated struct FilterServer: Hashable, Sendable {
         return p.count == 4 && p.allSatisfy { !$0.isEmpty && $0.allSatisfy { $0.isASCII && $0.isNumber } && UInt8($0) != nil && ($0 == "0" || $0.first != "0") }
     }
     var byName: Bool { !Self.ipv4(address) }
-    private static let ownPattern = try? NSRegularExpression(pattern: #"^(https|tls)://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$"#)
+    private static let ownPattern = try? NSRegularExpression(pattern: #"^((?i:https|tls))://([A-Za-z0-9.-]+)(?::([0-9]{1,5}))?(/(?:[A-Za-z0-9._~!$&'()*+,;=:@/-]|%[0-9A-Fa-f]{2})*)?$"#)
 
     static func own(_ text: String) -> FilterServer? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         if ipv4(text) { return .init(id: "own", name: text, blocks: "", address: text, tls: nil, path: nil, port: 53) }
         guard let m = ownPattern?.firstMatch(in: text, range: NSRange(text.startIndex..., in: text)) else { return nil }
         func part(_ n: Int) -> String { Range(m.range(at: n), in: text).map { String(text[$0]) } ?? "" }
-        let scheme = part(1), rawHost = part(2).lowercased(), rawPort = part(3), path = part(4)
+        let scheme = part(1).lowercased(), rawHost = part(2).lowercased(), rawPort = part(3), path = part(4)
         let host = String(rawHost.reversed().drop(while: { $0 == "." }).reversed())
         let hostPattern = #"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)+$"#
         guard ipv4(host) || host.range(of: hostPattern, options: .regularExpression) != nil,
