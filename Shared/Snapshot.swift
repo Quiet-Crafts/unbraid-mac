@@ -36,6 +36,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
             case "SS": return RouteSource.shadowsocks.rawValue
             case "S5": return RouteSource.socks5.rawValue
             case "TS": return RouteSource.tailscale.rawValue
+            case "NB": return RouteSource.netbird.rawValue
             default: return RouteSource(rawValue: name)?.rawValue ?? RouteSource.vpn.rawValue
             }
         }
@@ -43,7 +44,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
 
     /// Only known public route labels can appear in the shared snapshot.
     enum RouteSource: String, Codable, Equatable, Sendable {
-        case vpn = "VPN route", wireGuard = "WireGuard", openVPN = "OpenVPN", shadowsocks = "Shadowsocks", socks5 = "SOCKS5", tailscale = "Tailscale"
+        case vpn = "VPN route", wireGuard = "WireGuard", openVPN = "OpenVPN", shadowsocks = "Shadowsocks", socks5 = "SOCKS5", tailscale = "Tailscale", netbird = "NetBird"
         case nord = "Nord", mullvad = "Mullvad", pia = "PIA", ivpn = "IVPN", proton = "Proton", protonFree = "Proton Free"
         case surfshark = "Surfshark", expressVPN = "ExpressVPN", windscribe = "Windscribe", airVPN = "AirVPN"
     }
@@ -56,7 +57,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
 
         var widgetName: String {
             switch source {
-            case .wireGuard, .openVPN, .shadowsocks, .socks5, .tailscale: source.rawValue
+            case .wireGuard, .openVPN, .shadowsocks, .socks5, .tailscale, .netbird: source.rawValue
             default: Snapshot.publicCountry(country) ?? source.rawValue
             }
         }
@@ -121,6 +122,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
     /// Tailscale as the widgets name it: "Tailscale on", "Tailscale off", or "Headscale on" for a self-hosted control
     /// server (an earlier build wrote "TS on"); nil when it isn't set up, and in older snapshots.
     var tailscale: String? = nil
+    var netbird: String? = nil
     /// unbraid can't open its saved settings (the keychain won't open, or they were saved by a newer unbraid): the
     /// widgets say so instead of showing a stand-in setup. Nil otherwise, and in older snapshots.
     var held: Bool? = nil
@@ -137,7 +139,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
         let a = "\(apps) app\(apps == 1 ? "" : "s")", w = websites(sites)
         return sites == 0 ? a : apps == 0 ? w : "\(a) · \(w)"
     }
-    static func websites(_ n: Int) -> String { "\(n) website\(n == 1 ? "" : "s")" }
+    static func websites(_ n: Int) -> String { "\(Units.number(n)) website\(n == 1 ? "" : "s")" }
 
     /// Working routes of those whose health is known, only while connected: nil when there is nothing to vouch for, so
     /// no green from an earlier connection is ever shown.
@@ -189,11 +191,11 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
 
     /// The profile in use and Tailscale, under the status: "Home · Tailscale on". Nil when there is neither.
     var statusLine: String? {
-        let line = [profile, tailscale].compactMap { $0 }.joined(separator: " · ")
+        let line = [profile, tailscale, netbird].compactMap { $0 }.joined(separator: " · ")
         return line.isEmpty ? nil : line
     }
     /// The status line where all of it doesn't fit: the profile alone, else Tailscale.
-    var statusShort: String? { profile ?? tailscale }
+    var statusShort: String? { profile ?? tailscale ?? netbird }
 
     enum WidgetDestination: Equatable, Sendable {
         case allApps
@@ -328,7 +330,7 @@ nonisolated struct Snapshot: Codable, Equatable, Sendable {
             safe.routes[i].name = safe.routes[i].widgetName
             safe.routes[i].country = Self.publicCountryCode(safe.routes[i].country)
             let code = safe.routes[i].code
-            if !["WG", "OV", "OVPN", "SS", "S5", "TS"].contains(code) {
+            if !["WG", "OV", "OVPN", "SS", "S5", "TS", "NB"].contains(code) {
                 safe.routes[i].code = Self.publicCountryCode(code) ?? "··"
             }
         }

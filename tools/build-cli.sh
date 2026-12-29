@@ -29,8 +29,8 @@ trap 'rm -rf "$TMP"' EXIT
 # The patches are read once: the copies are both what is applied and what the stamp names.
 mkdir "$TMP/patches"
 for p in "$ROOT"/tools/sing-box-*.patch "$ROOT"/tools/sing-openvpn-*.patch; do cp "$p" "$TMP/patches/"; done
-# sing-tun's and gVisor's, when there are any.
-for p in "$ROOT"/tools/sing-tun-*.patch "$ROOT"/tools/gvisor-*.patch; do if [ -f "$p" ]; then cp "$p" "$TMP/patches/"; fi; done
+# The other modules', when there are any.
+for p in "$ROOT"/tools/{sing-tun,gvisor,wireguard-go,tailscale,netbird}-*.patch; do if [ -f "$p" ]; then cp "$p" "$TMP/patches/"; fi; done
 PATCHES=("$TMP"/patches/sing-box-*.patch)
 [ -f "${PATCHES[0]}" ] || { echo "no tools/sing-box-*.patch"; exit 1; }
 OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
@@ -54,7 +54,7 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
 # The SDK gomobile links the framework against (xcrun --sdk macosx), not whatever cgo would pick by default. go.sum is
 # only read (-mod=readonly), and no go.work outside the source takes part. As in tools/build-libbox.sh, sing-openvpn at
 # the version sing-box pins (go.sum checks the download) is copied, patched and built in its place, all in the
-# temporary folder (the edited go.mod is the temporary source's); so are sing-tun and gVisor when they have patches.
+# temporary folder (the edited go.mod is the temporary source's); so are sing-tun, gVisor, wireguard-go and tailscale when they have patches.
 (
   cd "$TMP/src"
   SDK=$(xcrun --sdk macosx --show-sdk-path)
@@ -69,7 +69,7 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
   # Relative, so the binary (whose build info names the replacement) doesn't depend on the temporary folder's name.
   go mod edit -replace github.com/sagernet/sing-openvpn=../sing-openvpn
   # As in tools/build-libbox.sh: each in name order, checked to have landed before the next; none, no replacement.
-  for m in sing-tun gvisor; do
+  for m in sing-tun gvisor wireguard-go tailscale; do
     P=("$TMP"/patches/"$m"-*.patch)
     [ -f "${P[0]}" ] || continue
     go mod download github.com/sagernet/"$m"
@@ -81,8 +81,18 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
       || { echo "the $m patches don't apply"; exit 1; }
     go mod edit -replace github.com/sagernet/"$m"=../"$m"
   done
+  # NetBird's client and its fork of wireguard-go, as in tools/build-libbox.sh.
+  "$ROOT/tools/netbird-source.sh" "$TMP/netbird" "$TMP/patches" "$WORK"
+  go mod edit -replace github.com/netbirdio/netbird=../netbird
+  go mod download github.com/netbirdio/wireguard-go
+  M=$(go list -m -f '{{.Dir}}' github.com/netbirdio/wireguard-go)
+  [ -n "$M" ] && [ -d "$M" ] || { echo "no netbirdio/wireguard-go module"; exit 1; }
+  cp -R "$M" "$TMP/netbird-wireguard-go" && chmod -R u+w "$TMP/netbird-wireguard-go"
+  (cd "$TMP/netbird-wireguard-go" && git init -q && for p in "$TMP"/patches/netbird-wireguard-go-*.patch; do git apply "$p" && git apply --reverse --check "$p" || exit 1; done) \
+    || { echo "the netbird-wireguard-go patches don't apply"; exit 1; }
+  go mod edit -replace github.com/netbirdio/wireguard-go=../netbird-wireguard-go
   go build -o "$TMP/sing-box" -trimpath -buildvcs=false \
-    -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.7 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
+    -ldflags "-X github.com/sagernet/sing-box/constant.Version=1.14.7 -X github.com/netbirdio/netbird/version.version=0.86.0 -X runtime.godebugDefault=multipathtcp=0,tlssha1=1 -checklinkname=0 -s -w -buildid=" \
     -tags with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,grpcnotrace,badlinkname,tfogo_checklinkname0 \
     ./cmd/sing-box
 )

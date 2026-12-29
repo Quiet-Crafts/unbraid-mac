@@ -18,6 +18,10 @@ import Foundation
 ///   unrecognised) and holds until the Mac leaves it or comes back after more than a moment offline; no later reading
 ///   of that network replaces it, only a new rule for it. Picked offline, it is for no network.
 ///
+/// - A Wi-Fi with a profile of its own by name (`NetworkRules.wifiKey`) goes by that name instead of its router, and
+///   needs no router reading. The name may arrive after the network: that redoes what was decided by itself, never a
+///   profile picked by hand. A move from one named Wi-Fi to another is a new network for a pick.
+///
 /// Kept in memory only: after a restart the first connect decides again. Times are on the continuous clock.
 nonisolated struct AutoSwitchRun: Equatable, Sendable {
     typealias Instant = ContinuousClock.Instant
@@ -37,6 +41,9 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
 
     enum Event: Equatable, Sendable {
         case network(Reading)
+        /// The Wi-Fi the Mac is on, as far as its name can be read; nil on a cable, without a name or without permission.
+        /// Sent with the network reading it belongs to, after it.
+        case wifi(WifiNetwork?)
         /// The Mac is going to sleep (true) or woke (false).
         case sleep(Bool)
         case connected(Bool)
@@ -71,6 +78,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
     }
 
     private(set) var reading = Reading.offline
+    private(set) var wifi: WifiNetwork?
     private(set) var connected = false
     private(set) var rules: NetworkRules
     private(set) var busy = false
@@ -114,6 +122,8 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
     private(set) var generation = 0
     /// A profile was picked by hand on this network: nothing is decided here until the Mac leaves it.
     private(set) var picked = false
+    /// The Wi-Fi name the pick was made under, once one is known: another name is another network for it.
+    private var pickedName: String?
 
     init(rules: NetworkRules, now: Instant = .now) { self.rules = rules; since = now; waiting = now }
 
@@ -121,6 +131,12 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
     /// its routers come and go), else the reading, `AutoSwitch.unrecognised` once a reading has waited too long; nil
     /// while offline or still waiting.
     func here(at now: Instant) -> String? {
+        if reading != .offline, let key = rules.wifiKey(wifi) { return key }
+        return router(at: now)
+    }
+
+    /// `here` by the router alone: what the window marks as the network you're on.
+    func router(at now: Instant) -> String? {
         switch reading {
         case .offline: nil
         case .mark(let m, _): rules.identity(m, preferring: resolved)
@@ -141,7 +157,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
     func wantsSwitch(_ name: String, on mark: String, generation: Int, storedRules: NetworkRules,
                      setup: Setup, now: Instant = .now) -> Bool {
         // A rules edit can change the network's identity before the watcher sees it.
-        self.generation == generation && rules == storedRules && here(at: now) == mark && rules.profile(on: mark) == name
+        self.generation == generation && rules.switchesAs(storedRules) && here(at: now) == mark && rules.profile(on: mark) == name
             && Self.hasSavedProfile(setup)
     }
 
@@ -176,7 +192,8 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
                     rules.renamed(rename.old, to: rename.new)
                     if acted?.profile == rename.old { acted?.profile = rename.new }
                 }
-                guard r != rules else { break }
+                // Trusting a Wi-Fi for "Pause on trusted Wi-Fi" is no rule for profiles.
+                guard !r.switchesAs(rules) else { rules = r; break }
                 // A rename of the profile what was decided names: the decision follows the new name.
                 if let a = acted, let old = a.profile, let new = r.profile(on: a.mark), old != new,
                    !profiles.contains(old), profiles.contains(new) {
@@ -187,13 +204,29 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
                 // Otherwise only a new profile for this network is a change here, and it applies over a hand pick
                 // (while the network is still being read, any change might be one).
                 if let here = here(at: now) {
-                    if r.profile(on: here) != rules.profile(on: here) { since = now; picked = false }
+                    // By the rules as they will be: a name given or taken away may change what this network goes by.
+                    let there = reading == .offline ? nil : r.wifiKey(wifi)
+                    let next = there ?? (rules.wifiKey(wifi) == nil ? here : router(at: now) ?? here)
+                    if r.profile(on: next) != rules.profile(on: here) { since = now; picked = false }
                 } else { picked = false }
                 rules = r
+            case .wifi(let w):
+                guard w != wifi else { break }
+                let before = rules.wifiKey(wifi), after = rules.wifiKey(w)
+                wifi = w
+                // Another name than the pick's ends the pick, with a rule of its own or without (also after a short gap
+                // offline).
+                if rules.byName, let name = w?.name {
+                    if let at = pickedName, !at.utf8.elementsEqual(name.utf8) {
+                        picked = false; pickedName = name; since = now
+                    } else if after != nil { pickedName = name }
+                }
+                if before != after { since = now }
             case .pickedByHand:
                 retryOnProfiles = false
                 generation += 1
                 picked = reading != .offline
+                pickedName = wifi?.name
                 if let here = here(at: now) { acted = AutoSwitch.Acted(mark: here, rules: rules) }
             case .replaced:
                 retryOnProfiles = false
@@ -227,6 +260,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         reading = r
         since = now
         guard let p = r.place else {
+            wifi = nil
             if before != .offline { offlineAt = now; slept = asleep }
             return
         }
@@ -239,7 +273,7 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         let (interface, router) = Place.split(p)
         if !same {
             retryOnProfiles = false
-            acted = nil; picked = false; read = false; resolved = nil
+            acted = nil; picked = false; pickedName = nil; read = false; resolved = nil; wifi = nil
             place = Place(interface: interface, router: router)
         } else if let router { place?.router = router }
         // Back after more than a moment: what was decided stays to compare with, but which remembered network this is
@@ -267,7 +301,8 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         switch reading {
         case .offline: return .nothing
         case .mark: due = since + AutoSwitch.settle
-        case .reading: due = max(since + AutoSwitch.settle, waiting + AutoSwitch.unrecognisedAfter)
+        // A Wi-Fi with its own rule needs no router to be told by.
+        case .reading: due = rules.wifiKey(wifi) != nil ? since + AutoSwitch.settle : max(since + AutoSwitch.settle, waiting + AutoSwitch.unrecognisedAfter)
         }
         if now < due { return .wait(due) }
         // Decided once it settles (`busy(false)` comes back here).
@@ -276,7 +311,8 @@ nonisolated struct AutoSwitchRun: Equatable, Sendable {
         // is decided.
         if picked { acted = AutoSwitch.Acted(mark: here, rules: rules); return .nothing }
         // What was decided here was not a remembered network: this network read again without an answer is still it.
-        if here == AutoSwitch.unrecognised, let a = acted, !rules.known.contains(where: { $0.id == a.mark }),
+        // (A decision made by a Wi-Fi's name says nothing about the routers, so it never counts as that.)
+        if here == AutoSwitch.unrecognised, let a = acted, !NetworkRules.isName(a.mark), !rules.known.contains(where: { $0.id == a.mark }),
            a.profile == rules.profile(on: here) { return .nothing }
         let decided = AutoSwitch.Acted(mark: here, rules: rules), was = acted
         acted = decided

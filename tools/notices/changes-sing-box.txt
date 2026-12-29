@@ -1,18 +1,26 @@
-=== Changes to sing-box, its OpenVPN and TUN modules, and gVisor
+=== Changes to sing-box, its OpenVPN, TUN, WireGuard and Tailscale modules, gVisor and NetBird
 unbraid's engine is sing-box v1.14.7 (github.com/sagernet/sing-box) with its OpenVPN module
 github.com/sagernet/sing-openvpn v0.1.1-0.20261125120933-494cce526aab and its TUN module github.com/sagernet/sing-tun
 v0.9.7-0.20261130044644-dcdf1d3ba7de, all under the GNU GPL v3.0 or later, and its network stack
-github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 under the Apache License 2.0, changed by the unbraid authors
+github.com/sagernet/gvisor v0.0.0-20260727.0-sing-box-mod.1 under the Apache License 2.0, its WireGuard module
+github.com/sagernet/wireguard-go v0.0.8-0.20261125120826-afd160a056dc under the MIT License and its Tailscale module
+github.com/sagernet/tailscale v1.102.1-sing-box-1.14-mod.5.0.20261019070639-79c1732442a9 under the BSD 3-Clause License,
+and NetBird's client github.com/netbirdio/netbird v0.86.0 under the BSD 3-Clause License with its WireGuard module
+github.com/netbirdio/wireguard-go v0.0.0-20261021152105-0de46b309cdb under the MIT License, changed by the unbraid authors
 with the patches in the tools folder of unbraid's source (published with each release):
 - sing-box-no-config-snapshot.patch, 2026-10-20: the engine never writes its configuration to disk.
 - sing-box-darwin-effective-pid.patch, 2026-10-21: a connection opened for an app by another process (WebKit for
   Safari, nsurlsessiond for downloads) counts as that app's.
 - sing-box-sealed-tailscale-state.patch, 2026-10-21: Tailscale's node state goes to the app to be sealed, never to a
   plain file.
-- sing-box-no-taildrop-receiver.patch, 2026-10-21: Tailscale never takes files from other devices.
+- sing-box-z-taildrop-receive.patch and sing-box-z-taildrop-space.patch, 2026-12-24: Tailscale takes files only from
+  the user's own devices, and only while the app's switch is on (off in every new engine process); a free-space floor,
+  limits on uploads and on how long unfinished files are kept, and no file names in the log.
 - sing-openvpn-bounded-exit-notify.patch, 2026-10-21, last changed 2026-11-10: OpenVPN's exit notifications are
   bounded, and filters of pushed options also match an option written in capitals or quotes.
 - sing-box-darwin-udp-owner.patch, 2026-10-27: UDP ownership fallback excludes sockets connected to another destination.
+- sing-box-darwin-udp-socket-both-families.patch, 2026-12-23: a UDP socket that serves both IPv4 and IPv6 is recognised
+  as its program's in both.
 - sing-box-openvpn-dns-fallback.patch, 2026-10-27: an OpenVPN tunnel whose server pushes no DNS server (or only a
   search domain) can be given a resolver inside the tunnel.
 - sing-box-stun-dns.patch, 2026-10-27: connection checks can look up STUN servers through the tunnel being checked.
@@ -34,7 +42,7 @@ with the patches in the tools folder of unbraid's source (published with each re
 - sing-box-junk.patch, 2026-11-20, last changed 2026-12-05: a WireGuard endpoint can send up to 16 random packets
   of 30 to 100 bytes before each handshake, from the same socket (the option junk); with it on, the engine's own
   sending socket is used.
-- sing-tun-zz-tcp-restart-ports.patch, 2026-11-26: when a TCP connection through a tunnel can't keep its own source
+- sing-tun-zz-tcp-restart-ports.patch, 2026-11-26, last changed 2026-12-27: when a TCP connection through a tunnel can't keep its own source
   port, the replacement is searched from a random start each time the tunnel's port table is set up (as when the
   engine starts), so a restarted engine doesn't pick the ports the far side may still hold for its old connections.
 - gvisor-local-ingress-decision.patch and gvisor-tcp-forwarder-handler.patch, 2026-11-27, work with
@@ -47,7 +55,7 @@ with the patches in the tools folder of unbraid's source (published with each re
 - sing-tun-gvisor-start-lock.patch, 2026-11-27: a network change while the engine's network stack is starting waits
   for the start to finish.
 - sing-box-zz-mac-dns-wait-test.patch, 2026-11-27: tests only (a waiting lookup holds up no other connection).
-- sing-tun-z-reassembled-echo.patch, 2026-11-27, last changed 2026-12-05: a ping too large for one packet, put back
+- sing-tun-z-reassembled-echo.patch, 2026-11-27, last changed 2026-12-26: a ping too large for one packet, put back
   together by the engine, takes the route its destination selects, like an ordinary one. Replies come back from the
   address the app pinged, a refusal of an earlier ping of the same exchange still stands, and replies arriving after
   a network change are not taken for new ones.
@@ -69,3 +77,66 @@ with the patches in the tools folder of unbraid's source (published with each re
   network's resolvers, IPv4 ones first, as in sing-box v1.14.4, instead of through mDNSResponder; only mDNS names
   (.local) still go there. The resolvers are read with the dnsinfo reader of sing-tun
   v0.9.7-0.20261023115432-040db71fcd33 (GNU GPL v3.0 or later), carried in the engine without its change watcher.
+- sing-tun-zzz-darwin-stack-release.patch, 2026-12-18: a network stack that closes also closes the pipes that stop its
+  readers.
+- sing-tun-zzz-write-own-buffers.patch, 2026-12-23: packets are written to the macOS tunnel with one list of pieces per
+  call, never a shared one.
+- sing-tun-zzz-reset-tells-apps.patch, 2026-12-22: when a network change ends forwarded connections, each app with an
+  open TCP connection is told so with a reset. sing-tun-zzz-reset-tells-apps-mac-test.patch, 2026-12-23: tests only.
+- sing-box-tailscale-hook-owner.patch and sing-box-z-tailscale-hook-retirement.patch, 2026-12-14,
+  sing-box-tailscale-monitor-owner.patch, 2026-12-15, and sing-box-z-logger-release.patch, 2026-12-18, last changed
+  2026-12-23: Tailscale's network hooks and the watcher of the default route belong to the running engine, and a
+  replaced or failed engine lets go of them.
+- sing-box-zzz-tailscale-keep-override.patch, 2026-12-23: the empty socket setting of the macOS tunnel stays for the
+  whole process instead of ending with an engine.
+- sing-box-zzz-command-resources.patch, 2026-12-18: a command server that can't start releases what it had opened, and
+  the app can ask for unused memory to be given back.
+- sing-box-zzz-stream-progress.patch, 2026-12-18: progress of connection and speed checks goes through a queue with a
+  limit, so a client that stopped reading no longer keeps an engine alive.
+- sing-tun-zzzz-inbound.patch, wireguard-go-inbound.patch, tailscale-inbound.patch,
+  sing-box-zzzz-tailnet-inbound.patch and sing-box-zzzz-tailnet-listener.patch, 2026-12-23: a way in for devices of the
+  user's own tailnet to programs on this Mac. It is shut unless the app opens it, which it does
+  only after the user switches it on. Two things change while it is shut: the timer for devices that expire works on the current list of devices, and
+  when the tunnel has an IPv6 address, an IPv6 packet for no single host (multicast, link-local) is dropped instead of
+  written back.
+- sing-tun-zzzzz-restart-ends-connections.patch, 2026-12-24: connections end when the engine restarts. Each app with an
+  open TCP connection that is passed through to a route gets a reset, as after a network change.
+- sing-tun-zzzzzz-inbound-relay.patch and sing-box-zzzz-tailnet-relay.patch, 2026-12-24: that way in while the kill switch
+  is on. macOS drops what a program answers to a TCP connection from the tunnel then, so the engine ends an admitted
+  connection itself and reaches the program with a second one inside the Mac.
+- sing-box-zzzzz-own-address.patch, 2026-12-25: what a device of the tailnet sends to this Mac's own Tailscale addresses,
+  and nothing in the engine takes, is refused at its first packet, before a connection is made for it.
+- tailscale-peerapi-listener.patch, 2026-12-25: Tailscale's own messages between devices are answered inside the engine only.
+  The listener the system had for them as well is gone, as on Android.
+- sing-box-zzzzzz-tailnet-forward.patch and tailscale-z-forward-ping.patch, 2026-12-25: this Mac as an exit node, and local
+  networks shared with the tailnet. Off until the user switches them on. Then the connections, lookups and pings other devices
+  of the tailnet send through this Mac go straight to the internet, or to a network the user chose while this Mac is on it, over
+  IPv4, never to this Mac itself or to any other private network. Switching one off, or leaving the network, ends what it let
+  through, and there is a limit on how many are carried at a time.
+- sing-box-zzzzzzz-tailnet-serve.patch and tailscale-zz-serve.patch, 2026-12-25: web pages and services of this Mac, shared
+  with the tailnet through Tailscale's Serve. Off until the user adds one. The app is asked about the program behind a port
+  before every connection to it, taking one away ends its open connections, and the certificate for HTTPS and its key are
+  kept in the engine's encrypted store.
+- sing-box-dns-query-timeout.patch, sing-box-zzzzzz-dns-unkept-answers.patch, sing-box-zzzzzz-network-dns.patch,
+  sing-box-zzzzzz-openvpn-dns-share.patch and sing-box-zzzzzz-tailscale-dns-hosts.patch, 2026-12-27: a stalled lookup no
+  longer ends others on the same connection, an answer that may not be kept replaces the one kept before it, every DNS
+  server an OpenVPN server names gets its turn, and a device's name follows it to another Tailscale device.
+- sing-box-zzzzzzz-peer-pause.patch, wireguard-go-z-forward-handshake.patch, wireguard-go-z-prefix-tables.patch,
+  wireguard-go-z-segmentation-retry.patch and wireguard-go-zzzz-handshake-response.patch, 2026-12-27: a WireGuard server's
+  name is looked up without holding up other routes or a stop, a failed large send is tried again in single packets, and
+  handshakes check their state again before they go on.
+- sing-box-zzzzzzz-rule-text.patch, sing-box-zzzzzzzz-connection-close.patch and sing-box-zzzzzzzz-udp-lifetime.patch,
+  2026-12-27: an app rule describes itself by its first three names, a closed connection's last bytes are counted, and calls
+  on UDP port 3478 are kept as long as other UDP connections.
+- sing-tun-zzzzzz-redial.patch, 2026-12-27: an app that dials again on a connection that was reset goes through the rules
+  again.
+- tailscale-z-control-port.patch, tailscale-z-name-transfer.patch, tailscale-zz-netstack-close.patch,
+  tailscale-zz-peer-path.patch and tailscale-zzz-closed-map.patch, 2026-12-27: a control server's own HTTPS port is used, a
+  name moved between devices stays with the new one, a stop doesn't wait on a full queue, a changed path to a device is found
+  sooner, and a late network map is ignored once the connection is closed.
+- netbird-embed.patch, netbird-wireguard-go-embed.patch, netbird-wireguard-go-wake.patch and sing-box-netbird.patch,
+  2026-12-27: NetBird's client as a part of the engine, on its own internal network stack, for outgoing connections only. The
+  app keeps its key; the client keeps nothing on disk.
+- netbird-mac.patch and sing-box-zzzzzzzzz-netbird-mac.patch, 2026-12-28: on macOS the client looks its servers up through the
+  engine's DNS, tells its server no serial number, model or hardware address, reads no keychain and starts no other program,
+  and a NetBird name that points to an outside one is looked up by the app's own DNS rules.

@@ -4,9 +4,13 @@
 # app links this instead of the whole engine (Libbox), which only the tunnel extension needs.
 # The same hash whoever builds it, wherever the checkout is, given the same Xcode: the binary names the clang and SDK it
 # was built with, so another Xcode builds an equivalent library with another hash.
+# With --check it fails unless the result is the committed library (Frameworks/Kyber.sha256), and never writes that file.
 set -euo pipefail
+CHECK=${1-}
+case "$#$CHECK" in 0 | 1--check) ;; *) echo "usage: build-kyber.sh [--check]"; exit 1 ;; esac
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
+[ -z "$CHECK" ] || WANT=$(cat "$ROOT/Frameworks/Kyber.sha256") # read before any downloaded code runs
 # The macOS version the app targets (project.yml), read from there so the two can't drift apart.
 MINOS=$(sed -n 's/^  deploymentTarget: { macOS: "\([0-9.]*\)" }$/\1/p' "$ROOT/project.yml")
 [[ $MINOS =~ ^[0-9]+(\.[0-9]+)?$ ]] || { echo "no macOS deployment target in project.yml"; exit 1; }
@@ -55,9 +59,17 @@ for leak in "${LEAKS[@]}"; do
   [ "$rc" -eq 1 ] || { [ "$rc" -eq 0 ] && echo "the library names a builder path ($leak)"; exit 1; }
 done
 xcodebuild -create-xcframework -library "$B/lib/libunbraidkyber.a" -headers "$B/headers" -output "$B/Kyber.xcframework" > /dev/null
-mkdir -p "$ROOT/Frameworks" && rm -rf "$ROOT/Frameworks/Kyber.xcframework"
+mkdir -p "$ROOT/Frameworks"
+# A check that fails puts back what was here.
+[ -z "$CHECK" ] || [ ! -e "$ROOT/Frameworks/Kyber.xcframework" ] || mv "$ROOT/Frameworks/Kyber.xcframework" "$B/previous"
+rm -rf "$ROOT/Frameworks/Kyber.xcframework"
 mv "$B/Kyber.xcframework" "$ROOT/Frameworks/"
 # The Xcode build checks the whole framework and the sources it came from: commit Kyber.sha256 with the change that
 # needs the new library.
-"$ROOT/tools/kyber-manifest.sh" --write
+if [ "$CHECK" ]; then
+  got=$("$ROOT/tools/kyber-manifest.sh")
+  [ "$got" = "$WANT" ] || { diff <(echo "$got") <(echo "$WANT") || true; rm -rf "$ROOT/Frameworks/Kyber.xcframework"; [ ! -e "$B/previous" ] || mv "$B/previous" "$ROOT/Frameworks/Kyber.xcframework"; echo "the library built here is not the committed one"; exit 1; }
+else
+  "$ROOT/tools/kyber-manifest.sh" --write
+fi
 echo "Frameworks/Kyber.xcframework built: $(du -sh "$ROOT/Frameworks/Kyber.xcframework" | cut -f1)"

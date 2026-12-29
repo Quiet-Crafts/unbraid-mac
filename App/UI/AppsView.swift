@@ -147,7 +147,9 @@ struct AppsView: View {
                        status: model.vpn.state.health(id) == .silent ? (RouteHealth.status, Ink.failed) : nil)
         } else {
             let custom = s.apps.keys.filter { model.apps.app($0) != nil }.count
-            let subtitle = "\(model.apps.listed.count) apps · " + (custom == 0 ? "all on the default route" : "\(custom) with their own route")
+            let subtitle = Snapshot.count(apps: model.apps.listed.count, sites: 0) + " · "
+                + (model.apps.listed.count == 1 ? custom == 0 ? "on the default route" : "on its own route"
+                   : custom == 0 ? "all on the default route" : "\(custom) with \(custom == 1 ? "its" : "their") own route")
             if let allAppsSelector {
                 PageHeader(title: "All Apps", subtitle: subtitle) { allAppsSelector }
             } else {
@@ -173,6 +175,7 @@ struct AppsView: View {
     /// Home access and Nord's connection limit, above the list on All Apps only, so each route's page stays about its apps.
     @ViewBuilder private func banners(_ s: Setup) -> some View {
         if route == nil {
+            let hasHome = s.home.tailscale || s.home.wg != nil || Setup.netbirdSupported && s.home.netbird
             VStack(alignment: .leading, spacing: 8) {
                 if s.allAppsUseDefault {
                     HStack {
@@ -181,7 +184,7 @@ struct AppsView: View {
                             .disabled(!model.store.disclosed).contentButton()
                     }
                 }
-                if s.home.tailscale || s.home.wg != nil {
+                if hasHome {
                     HomeCard(showDevices: showHomeDevices)
                     // Keep the sign-in and domain consent actions available where they were raised.
                     let v = model.vpn.state
@@ -198,7 +201,7 @@ struct AppsView: View {
                 }
             }
             .font(.system(size: 12)).frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, Layout.gutter)
-            .padding(.bottom, s.allAppsUseDefault || s.home.tailscale || s.home.wg != nil ? 12 : 0)
+            .padding(.bottom, s.allAppsUseDefault || hasHome ? 12 : 0)
         }
     }
 
@@ -394,7 +397,12 @@ struct AppsView: View {
     /// Route menu does the rest; a tool is remembered once it has a route.
     private func add() {
         let p = NSOpenPanel()
-        p.message = "Choose an app or a command-line tool. An interpreter such as python3 routes every script it runs; a script such as pip3 runs as its interpreter, so its own path routes nothing. Press ⇧⌘G to type a path such as /usr/bin/curl."
+        // The file window never wraps this: one long line made it wider than the screen.
+        p.message = """
+            Choose an app or command-line tool. Press ⇧⌘G to enter a path.
+            For a script, choose the program that runs it, like python3.
+            Its route applies to every script it runs.
+            """
         p.prompt = "Add"
         // A tool picked through a link (Homebrew) keeps the link path, which survives upgrades.
         p.resolvesAliases = false
@@ -465,15 +473,14 @@ private struct HomeCard: View {
     var body: some View {
         let h = model.setup.home
         let v = model.vpn.state
-        let rows = homeRows(home: h)
+        let rows = homeRows(home: h, netbird: NbPicker.HomeRow(home: h, status: model.netbirdPresentationStatus))
         let shortcut = showDevices == nil ? nil : model.vpn.tsHomeDevicesShortcut
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
                 Image(systemName: "house").foregroundStyle(Ink.dim).frame(width: Measure.rowIcon)
                 VStack(alignment: .leading, spacing: 1) {
                     Text("Home network").font(.heading).foregroundStyle(Ink.text)
-                    Text(rows.count == 2 ? "Tailscale and WireGuard · from every app" : "From every app")
-                        .font(.system(size: 12)).foregroundStyle(Ink.dim)
+                    if let line = homeSubtitle(rows: (h.tailscale ? 1 : 0) + (h.wg == nil ? 0 : 1)) { Text(line).font(.system(size: 12)).foregroundStyle(Ink.dim) }
                 }
                 Spacer()
                 Button(action: openHomeAccess) {
@@ -493,10 +500,22 @@ private struct HomeCard: View {
                         detail("Subnets", subnets.joined(separator: ", "))
                         if let domain { detail("Domain", domain) }
                     }
+                case let .netbird(row):
+                    Button(action: AppModel.openNetbirdSettings) {
+                        HStack(spacing: 5) {
+                            network(row.title, icon: "network", status: (row.detail, row.connected)) {}
+                            Image(systemName: "chevron.right").accessibilityHidden(true)
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityElement(children: .combine)
+                    .accessibilityHint(NbPicker.settingsCaption)
                 case let .wireGuard(host, networks):
                     Button(action: openHomeAccess) {
                         // The tunnel being on doesn't prove the peer answered.
-                        network("WireGuard", icon: "house", status: (v.phase == .on ? "On" : "Off", v.phase == .on)) {
+                        network("WireGuard", icon: "house", status: model.trustedWifi.pausedOn.map { ("Home tunnel paused · Direct on \($0)", false) }
+                                ?? (v.phase == .on ? "On" : "Off", v.phase == .on)) {
                             detail("Endpoint", host)
                             detail("Networks", networks.joined(separator: ", "))
                         }
@@ -597,13 +616,33 @@ private struct RouteHealthCards: View {
     private let model = AppModel.shared
     @Environment(\.openPicker) private var openPicker
 
-    /// The exit device the running route goes through, while Tailscale runs and lists it as offline: its apps have no
-    /// internet until it is back or the route gets another exit.
-    private var offlineDevice: RouteHealth.ExitDevice? {
+    /// Only for the exit the running route goes through: its apps have no internet until this is repaired.
+    private var exitTrouble: RouteHealth.ExitTrouble? {
         let v = model.vpn.state
-        guard v.phase == .on, TailscaleStatus(v.tsState) == .connected, let ip = route.tsExit,
+        guard v.phase == .on, let ip = route.tsExit,
               model.vpn.running?.routes.first(where: { $0.id == route.id })?.tsExit == ip else { return nil }
-        return RouteHealth.offlineExit(ip: ip, nodes: v.tsExitNodes.map { RouteHealth.ExitDevice(name: $0.name, ip: $0.ip, online: $0.online, id: $0.id) })
+        return RouteHealth.exitTrouble(ip: ip, name: route.tsName, status: TailscaleStatus(v.tsState),
+                                       nodes: v.tsExitNodes.map(\.exitDevice),
+                                       listed: model.vpn.tsDevices != nil)
+    }
+
+    private var netbirdTrouble: NbPicker.Warning? {
+        guard Setup.netbirdSupported, let id = route.nbExit else { return nil }
+        let status = model.netbirdPresentationStatus
+        let home = model.setup.home
+        if let signIn = NbPicker.signIn(home: home, status: status, hasExit: true) { return signIn }
+        guard model.vpn.state.phase == .on, model.vpn.running?.route(route.id)?.nbExit == id else { return nil }
+        return NbPicker.warning(route, home: home, status: status)
+    }
+
+    @ViewBuilder private func exitWarning(_ text: String, button: String, action: @escaping () -> Void) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 12) {
+            Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.failedText).frame(width: Measure.slashColumn)
+            Text(text).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 8)
+            Button(button, action: action).controlSize(.small)
+        }
+        .padding(.horizontal, Layout.inset).padding(.vertical, 14).card()
     }
 
     var body: some View {
@@ -611,21 +650,21 @@ private struct RouteHealthCards: View {
         let silent = v.health(route.id) == .silent
         let awaitingApproval = route.tsExit != nil && v.phase == .on && TailscaleStatus(v.tsState) == .awaitingApproval
         let check = RouteHealth.offersInternetCheck(route)
-        let offline = offlineDevice
-        if silent || check || offline != nil || awaitingApproval {
+        let trouble = exitTrouble
+        let netbird = netbirdTrouble
+        if silent || check || trouble != nil || awaitingApproval || netbird != nil {
             VStack(spacing: 12) {
                 if awaitingApproval {
                     Text(TsLogin.approvalText(model.setup.home)).font(.system(size: 13))
                         .frame(maxWidth: .infinity, alignment: .leading).padding(Layout.inset).card()
                 }
-                if let offline {
-                    HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Image(systemName: "exclamationmark.triangle").foregroundStyle(Ink.failedText).frame(width: Measure.slashColumn)
-                        Text(RouteHealth.offlineExitText(offline.name)).font(.system(size: 13)).fixedSize(horizontal: false, vertical: true)
-                        Spacer(minLength: 8)
-                        Button(RouteHealth.chooseExit) { openPicker(route.id) }.controlSize(.small)
-                    }
-                    .padding(.horizontal, Layout.inset).padding(.vertical, 14).card()
+                if let trouble {
+                    if trouble.device { exitWarning(trouble.text, button: RouteHealth.chooseExit) { openPicker(route.id) } }
+                    else { exitWarning(trouble.text, button: RouteHealth.tailscaleSettings, action: SettingsView.openTailscale) }
+                }
+                if let netbird {
+                    if netbird == .gone { exitWarning(netbird.text, button: RouteHealth.chooseExit) { openPicker(route.id) } }
+                    else { exitWarning(netbird.text, button: NbPicker.settingsButton, action: AppModel.openNetbirdSettings) }
                 }
                 if silent, let text = RouteHealth.proxySilent(route) {
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
@@ -659,7 +698,7 @@ private struct RouteHealthCards: View {
                         .layoutPriority(1)
                         Spacer(minLength: 8)
                         Toggle("", isOn: Binding(get: { route.checksInternet }, set: { model.setCheckInternet(route.id, $0) }))
-                            .labelsHidden().toggleStyle(.switch).controlSize(.small)
+                            .rowSwitch()
                             .accessibilityLabel(RouteHealth.checkTitle).accessibilityHint(RouteHealth.checkCaption)
                     }
                     .padding(.horizontal, Layout.inset).padding(.vertical, 8).frame(minHeight: Measure.listRow).card()
@@ -761,7 +800,7 @@ struct ExitLine: View {
     }
 
     var body: some View {
-        if checks.state.routes[route] != nil {
+        if let text = checks.state.line(route, checking: checks.checking) {
             if let address = checks.state.answers[route] {
                 HStack(spacing: 5) {
                     if let prefix { Text(prefix).font(.system(size: 12)) }
@@ -772,7 +811,7 @@ struct ExitLine: View {
                 .accessibilityElement(children: .combine)
                 .accessibilityLabel("\(prefix.map { "\($0) " } ?? "Exit address, ")\(address)")
             } else {
-                Text(checks.state.exhausted && !checks.checking ? "Couldn't check this exit's address" : "Checking the exit…")
+                Text(text)
                     .font(.system(size: 12)).foregroundStyle(Ink.dim)
             }
         }

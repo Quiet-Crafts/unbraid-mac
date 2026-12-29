@@ -1,0 +1,134 @@
+# Builds the engine, the Kyber library and the unsigned app from this commit on a clean GitHub machine and runs the
+# tests. It holds no signing key, certificate or profile. The attest job signs the build provenance.
+# No secrets, no caches, no actions but GitHub's own, each pinned to a commit.
+name: Build
+
+on:
+  push:
+    branches: ['build/**']
+
+permissions: {}
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash # with -e and -o pipefail
+
+jobs:
+  app:
+    permissions:
+      contents: read
+    runs-on: xcode-27
+    timeout-minutes: 90
+    outputs:
+      artifact: ${{ steps.upload.outputs.artifact-id }}
+    env:
+      # The engine names the clang and SDK it was built with: this exact Xcode, not the machine's default.
+      DEVELOPER_DIR: /Applications/Xcode.app/Contents/Developer
+      WORK: /Users/runner/engine
+      XCODE_BUILD: 27B52
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Release version and build
+        id: release
+        run: |
+          [[ $GITHUB_REF =~ ^refs/heads/build/([0-9]+\.[0-9]+\.[0-9]+)-([0-9]{12})$ ]]
+          version=${BASH_REMATCH[1]} build=${BASH_REMATCH[2]}
+          [ "$version" = "$(sed -nE 's/^    MARKETING_VERSION: "([0-9.]+)"$/\1/p' project.yml)" ]
+          echo "BUILD_NUMBER=$build" >> "$GITHUB_ENV"
+          echo "zip=unbraid-$version-$build-unsigned.zip" >> "$GITHUB_OUTPUT"
+      - name: The pinned Xcode
+        run: |
+          # The engine also names the folder Xcode is in: the usual one, which here is a link to another version.
+          [ -L /Applications/Xcode.app ]
+          sudo rm /Applications/Xcode.app
+          sudo mv /Applications/Xcode_27.2.app /Applications/Xcode.app
+          xcodebuild -version
+          xcodebuild -version | grep -qx "Build version $XCODE_BUILD"
+      - name: Go, which fetches the exact version the scripts pin
+        run: |
+          go=$(ls -d "$RUNNER_TOOL_CACHE"/go/*/arm64/bin | tail -1)
+          "$go/go" version
+          echo "$go" >> "$GITHUB_PATH"
+      - name: Engine and Kyber library, which must be the committed ones
+        run: |
+          tools/build-kyber.sh --check
+          tools/build-libbox.sh --check
+      - name: Engine's command-line build, for the tests
+        run: tools/build-cli.sh
+      - name: Tests, none skipped
+        # These shared computers are slower than a Mac on a desk: tests that measure speed get four times as long here.
+        run: |
+          TEST_RUNNER_UNBRAID_SLOWER=4 TEST_RUNNER_UNBRAID_SING_BOX="$WORK/sing-box-cli-mac" xcodebuild test -project unbraid.xcodeproj -scheme UnbraidTests \
+            -destination 'platform=macOS' -derivedDataPath "$RUNNER_TEMP/tests" -resultBundlePath "$RUNNER_TEMP/tests.xcresult" \
+            CODE_SIGNING_ALLOWED=NO > "$RUNNER_TEMP/tests.log" 2>&1 \
+            || { grep -E "error:|failed" "$RUNNER_TEMP/tests.log" | head -60; exit 1; }
+          result=$(xcrun xcresulttool get test-results summary --path "$RUNNER_TEMP/tests.xcresult" | jq -r '"\(.result) \(.passedTests) \(.failedTests) \(.skippedTests)"')
+          echo "Tests: $result (result, passed, failed, skipped)" | tee -a "$GITHUB_STEP_SUMMARY"
+          [[ $result =~ ^Passed\ [1-9][0-9]*\ 0\ 0$ ]]
+          # The one that has the engine check every golden config must be among them.
+          golden=$(xcrun xcresulttool get test-results tests --path "$RUNNER_TEMP/tests.xcresult" \
+            | jq -r '[.. | objects | select(.nodeType? == "Test Case" and .nodeIdentifier? == "CompilerTests/testThePinnedEngineAcceptsEveryGoldenConfig()") | .result] | join(",")')
+          [ "$golden" = Passed ]
+      - name: Unsigned app
+        run: |
+          # Signing would fill in the team's prefix, which the tunnel's service name needs.
+          team=$(sed -n 's/^DEVELOPMENT_TEAM = //p' Config/Signing.xcconfig)
+          prefix=$(sed -n 's/^BUNDLE_PREFIX = //p' Config/Signing.xcconfig)
+          xcodebuild archive -project unbraid.xcodeproj -scheme unbraid -configuration Release \
+            -archivePath "$RUNNER_TEMP/unbraid.xcarchive" -derivedDataPath "$RUNNER_TEMP/app" CODE_SIGNING_ALLOWED=NO \
+            TeamIdentifierPrefix="$team." AppIdentifierPrefix="$team." CURRENT_PROJECT_VERSION="$BUILD_NUMBER" \
+            > "$RUNNER_TEMP/archive.log" 2>&1 || { grep -E "error:" "$RUNNER_TEMP/archive.log" | head -30; exit 1; }
+          app="$RUNNER_TEMP/unbraid.xcarchive/Products/Applications/unbraid.app"
+          name=$(plutil -extract NetworkExtension.NEMachServiceName raw \
+            "$app/Contents/Library/SystemExtensions/$prefix.tunnel.systemextension/Contents/Info.plist")
+          [ "$name" = "$team.$prefix.tunnel.$BUILD_NUMBER" ]
+          /usr/bin/python3 tools/release_bundle.py prepare "$app"
+      - name: From an untouched tree
+        env:
+          ZIP: ${{ steps.release.outputs.zip }}
+        run: |
+          git status --porcelain
+          [ -z "$(git status --porcelain)" ]
+          [ "$(git rev-parse HEAD)" = "$GITHUB_SHA" ]
+          # Still the committed engine and library, by the records the commit holds.
+          diff <(git show "$GITHUB_SHA:Frameworks/Libbox.sha256") <(tools/engine-manifest.sh)
+          diff <(git show "$GITHUB_SHA:Frameworks/Kyber.sha256") <(tools/kyber-manifest.sh)
+          mkdir out
+          ditto -c -k --norsrc --keepParent "$RUNNER_TEMP/unbraid.xcarchive/Products/Applications/unbraid.app" "out/$ZIP"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: upload
+        with:
+          name: unbraid-unsigned
+          path: out/${{ steps.release.outputs.zip }}
+          if-no-files-found: error
+          retention-days: 7
+
+  attest:
+    needs: app
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.app.outputs.artifact }}
+          path: artifact
+          merge-multiple: true
+      - name: SHA-256 of the unsigned ZIP
+        id: subject
+        run: |
+          [[ $GITHUB_REF =~ ^refs/heads/build/([0-9]+\.[0-9]+\.[0-9]+)-([0-9]{12})$ ]]
+          zip="unbraid-${BASH_REMATCH[1]}-${BASH_REMATCH[2]}-unsigned.zip"
+          (cd artifact && sha256sum -- "$zip") | tee -a "$GITHUB_STEP_SUMMARY"
+          echo "path=artifact/$zip" >> "$GITHUB_OUTPUT"
+      - uses: actions/attest-build-provenance@a2bbfa25375fe432b6a289bc6b6cd05ecd0c4c32 # v4.1.0
+        with:
+          subject-path: ${{ steps.subject.outputs.path }}

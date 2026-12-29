@@ -1,0 +1,1027 @@
+Changes to sing-tun v0.9.7-0.20261130044644-dcdf1d3ba7de (GPL-3.0-or-later),
+made by the unbraid authors on 2026-12-24 and 2026-12-25:
+Incoming TCP connections while the tunnel has includeAllNetworks (flow_incoming_relay.go). macOS then drops what an app
+answers to a connection from the tunnel, the reason the system stack isn't available there either
+(ErrIncludeAllNetworks). A connection that Incoming admitted ends in a stack of its own instead, and a second one,
+inside the device, reaches the app: the host makes it (IncomingDialer). Incoming stays the only gate, both ways: the stack
+gets what the tunnel would have got, and what it sends goes through Incoming.reply. A connection there ends with its
+entry in Incoming: Off, a rule that no longer allows the peer, its time. What comes in passes a queue, so the goroutine
+that receives from a peer never sends to one. Without includeAllNetworks nothing changes; UDP never does.
+A connection that broke is reset on the app's side, never ended: the stack tells a break only once, to the side that
+writes or the side that reads, and not at all after the peer's own end; the reading side would take it for an end.
+
+Tests: TestIncomingRelay...
+
+diff --git a/flow_incoming.go b/flow_incoming.go
+index a8c165a..41755d7 100644
+--- a/flow_incoming.go
++++ b/flow_incoming.go
+@@ -724,6 +724,14 @@ func (f *incomingEntry) track(p *incomingPacket, side int, now int64) bool {
+ 	return true
+ }
+ 
++// holds: this connection is let in, and still is.
++func (i *Incoming) holds(flow IncomingFlow) bool {
++	arm, _ := i.current()
++	f, _, gone := i.table.find(arm, flowKey{protocol: flow.Protocol, source: flow.Remote, destination: netip.AddrPortFrom(netip.Addr{}, flow.Local.Port())})
++	defer i.table.mu.Unlock()
++	return f != nil && !gone && arm != nil && f.arm == arm && f.local == flow.Local.Addr()
++}
++
+ func (t *incomingTable) peer(id int64) *incomingPeer {
+ 	p := t.peers[id]
+ 	if p == nil {
+@@ -780,6 +788,11 @@ func (t *incomingTable) remove(f *incomingEntry) {
+ 	}
+ 	kind := incomingKind(f.key)
+ 	delete(t.flows, f.key)
++	if f.isTCP() {
++		if relay, is := f.arm.in.writeback.(interface{ over(flow IncomingFlow) }); is {
++			relay.over(f.flow())
++		}
++	}
+ 	t.places[kind]--
+ 	t.peer(f.peer).places[kind]--
+ 	t.active.Add(-1)
+diff --git a/flow_incoming_relay.go b/flow_incoming_relay.go
+new file mode 100644
+index 0000000..79801cb
+--- /dev/null
++++ b/flow_incoming_relay.go
+@@ -0,0 +1,324 @@
++//go:build with_gvisor
++
++package tun
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	"github.com/sagernet/gvisor/pkg/tcpip/transport/tcp"
++	"github.com/sagernet/gvisor/pkg/waiter"
++)
++
++const (
++	incomingRelayQueue = 4096
++	incomingRelayDial  = 5 * time.Second
++	incomingRelaySyns  = 3           // tries of the answer to a peer that went away meanwhile: about 15 seconds
++	incomingRelayWait  = time.Second // for the peer to say its goodbye again; until then a new connection from its port gets no answer
++)
++
++// IncomingDialer is an IncomingHost that can reach the app of an admitted flow from inside the device.
++type IncomingDialer interface {
++	DialLocal(ctx context.Context, flow IncomingFlow) (net.Conn, error)
++}
++
++// incomingRelay stands between Incoming and the tunnel where the system drops an app's answer to a TCP connection
++// from the tunnel (macOS with includeAllNetworks, as for the system stack: ErrIncludeAllNetworks). The connection
++// ends in a stack of its own, and a second one inside the device goes to the app. Incoming stays the only gate: this
++// stack gets what the tunnel would have got, and all it sends goes through Incoming.reply. A connection lives no
++// longer than its entry there: over is called when that goes.
++type incomingRelay struct {
++	ForwardWriteback // the tunnel, for everything but IPv4 TCP
++	incoming         *Incoming
++	mtu              uint32
++	ctx              context.Context
++	cancel           context.CancelFunc
++
++	access sync.Mutex
++	closed bool
++	link   *incomingRelayLink
++	stack  *stack.Stack
++	queue  chan *stack.PacketBuffer
++	live   map[stack.TransportEndpointID]*incomingRelayed
++}
++
++type incomingRelayed struct {
++	end  context.CancelFunc
++	over bool // Incoming let go of it and has told the peer
++}
++
++// incomingRelayLink hands over each packet as it is sent: a queue would drop the end of a burst.
++type incomingRelayLink struct {
++	*channel.Endpoint // for what comes in
++	relay             *incomingRelay
++}
++
++func (l *incomingRelayLink) WritePackets(packets stack.PacketBufferList) (int, tcpip.Error) {
++	for _, pkt := range packets.AsSlice() {
++		view := pkt.ToView()
++		if !l.relay.lateReset(view.AsSlice()) {
++			l.relay.incoming.reply(view.AsSlice(), true) // or nobody's: dropped
++		}
++		view.Release()
++	}
++	return packets.Len(), nil
++}
++
++func newIncomingRelay(incoming *Incoming, mtu uint32) *incomingRelay {
++	r := &incomingRelay{ForwardWriteback: incoming.writeback, incoming: incoming, mtu: mtu, live: make(map[stack.TransportEndpointID]*incomingRelayed)}
++	r.ctx, r.cancel = context.WithCancel(context.Background())
++	return r
++}
++
++// WriteReturnPackets never waits and never answers: the goroutine that receives from a peer comes here, and the engine
++// waits for that one when the peer leaves.
++func (r *incomingRelay) WriteReturnPackets(packets [][]byte) error {
++	var failed error
++	for n, packet := range packets {
++		if !incomingRelays(packet) {
++			if err := r.ForwardWriteback.WriteReturnPackets(packets[n : n+1]); err != nil {
++				failed = err
++			}
++		} else if !r.take(packet) {
++			failed = net.ErrClosed
++		}
++	}
++	return failed
++}
++
++func (r *incomingRelay) take(packet []byte) bool {
++	r.access.Lock()
++	defer r.access.Unlock()
++	if !r.start() {
++		return false
++	}
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(packet)})
++	select {
++	case r.queue <- pkt:
++	default: // full: lost, as on any network
++		pkt.DecRef()
++	}
++	return true
++}
++
++// incomingRelays: IPv4 TCP, and an ICMP error about it. Incoming has parsed the packet.
++func incomingRelays(packet []byte) bool {
++	ip := header.IPv4(packet)
++	if len(packet) < header.IPv4MinimumSize || header.IPVersion(packet) != header.IPv4Version || len(packet) < int(ip.HeaderLength()) {
++		return false
++	}
++	switch ip.TransportProtocol() {
++	case header.TCPProtocolNumber:
++		return true
++	case header.ICMPv4ProtocolNumber:
++		inner := packet[ip.HeaderLength():]
++		return len(inner) >= header.ICMPv4MinimumSize+header.IPv4MinimumSize && header.ICMPv4(inner).Type() == header.ICMPv4DstUnreachable &&
++			header.IPv4(inner[header.ICMPv4MinimumSize:]).TransportProtocol() == header.TCPProtocolNumber
++	}
++	return false
++}
++
++// over: Incoming removed the entry of a connection, whatever the reason: a reset, Off, a rule that no longer allows the
++// peer, its time. Called under the table lock.
++func (r *incomingRelay) over(flow IncomingFlow) {
++	r.access.Lock()
++	defer r.access.Unlock()
++	if relayed := r.live[relayedID(flow)]; relayed != nil {
++		relayed.over = true
++		relayed.end()
++	}
++}
++
++// lateReset: what the stack says at the end of a connection that is over could only hit the next one on the same port.
++func (r *incomingRelay) lateReset(packet []byte) bool {
++	ip := header.IPv4(packet)
++	if len(packet) < header.IPv4MinimumSize+header.TCPMinimumSize || ip.TransportProtocol() != header.TCPProtocolNumber {
++		return false
++	}
++	segment := header.TCP(packet[ip.HeaderLength():])
++	if segment.Flags()&header.TCPFlagRst == 0 {
++		return false
++	}
++	r.access.Lock()
++	defer r.access.Unlock()
++	relayed := r.live[stack.TransportEndpointID{
++		LocalPort: segment.SourcePort(), LocalAddress: ip.SourceAddress(),
++		RemotePort: segment.DestinationPort(), RemoteAddress: ip.DestinationAddress(),
++	}]
++	return relayed != nil && relayed.over
++}
++
++func relayedID(flow IncomingFlow) stack.TransportEndpointID {
++	return stack.TransportEndpointID{
++		LocalPort: flow.Local.Port(), LocalAddress: AddressFromAddr(flow.Local.Addr()),
++		RemotePort: flow.Remote.Port(), RemoteAddress: AddressFromAddr(flow.Remote.Addr()),
++	}
++}
++
++// start makes the stack at the first connection. The caller holds access.
++func (r *incomingRelay) start() bool {
++	if r.closed || r.stack != nil {
++		return !r.closed
++	}
++	link := &incomingRelayLink{channel.New(0, r.mtu, ""), r}
++	ipStack, err := newGVisorStack(link, stack.NICOptions{}, false, false)
++	if err != nil {
++		return false
++	}
++	retries := tcpip.TCPSynRetriesOption(incomingRelaySyns)
++	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &retries)
++	wait := tcpip.TCPTimeWaitTimeoutOption(incomingRelayWait)
++	ipStack.SetTransportProtocolOption(tcp.ProtocolNumber, &wait)
++	ipStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(ipStack, 0, 1024, r.accept).HandlePacket)
++	r.link, r.stack, r.queue = link, ipStack, make(chan *stack.PacketBuffer, incomingRelayQueue)
++	go func() {
++		for pkt := range r.queue {
++			link.InjectInbound(header.IPv4ProtocolNumber, pkt)
++			pkt.DecRef()
++		}
++	}()
++	return true
++}
++
++// close ends every connection.
++func (r *incomingRelay) close() {
++	r.cancel()
++	r.access.Lock()
++	started := !r.closed && r.stack != nil
++	r.closed = true
++	if started {
++		close(r.queue)
++	}
++	r.access.Unlock()
++	if !started {
++		return
++	}
++	r.link.Attach(nil) // what is still in the queue goes nowhere
++	r.stack.Close()
++	for _, endpoint := range r.stack.CleanupEndpoints() {
++		endpoint.Abort()
++	}
++	r.stack.RemoveNIC(DefaultNIC)
++}
++
++// accept runs on a goroutine of its own. The peer hears nothing before the app has taken the connection.
++func (r *incomingRelay) accept(request *tcp.ForwarderRequest) {
++	id := request.ID()
++	flow := IncomingFlow{
++		Protocol: uint8(header.TCPProtocolNumber),
++		Local:    netip.AddrPortFrom(AddrFromAddress(id.LocalAddress), id.LocalPort),
++		Remote:   netip.AddrPortFrom(AddrFromAddress(id.RemoteAddress), id.RemotePort),
++	}
++	ctx, end := context.WithCancel(r.ctx)
++	relayed := &incomingRelayed{end: end}
++	r.access.Lock()
++	r.live[id] = relayed
++	r.access.Unlock()
++	defer func() {
++		end()
++		r.access.Lock()
++		if r.live[id] == relayed {
++			delete(r.live, id)
++		}
++		r.access.Unlock()
++	}()
++	if !r.incoming.holds(flow) { // over before it was in the list
++		request.Complete(false)
++		return
++	}
++	inside, err := r.dial(ctx, flow)
++	if err != nil {
++		request.Complete(true)
++		return
++	}
++	defer inside.Close()
++	defer context.AfterFunc(ctx, func() { resetLocal(inside) })()
++	var queue waiter.Queue
++	endpoint, gErr := request.CreateEndpoint(&queue)
++	if gErr != nil {
++		request.Complete(true)
++		resetLocal(inside)
++		return
++	}
++	request.Complete(false)
++	endpoint.SocketOptions().SetKeepAlive(true)
++	outside := gonet.NewTCPConn(&queue, endpoint)
++	defer outside.Close()
++	defer context.AfterFunc(ctx, endpoint.Abort)()
++
++	var toApp sync.WaitGroup
++	toApp.Add(1)
++	go func() {
++		defer toApp.Done()
++		// The stack tells a break only once, and after the peer's end not at all: this half then reads an end.
++		if readErr, writeErr := passOn(inside, outside); readErr != nil || ctx.Err() != nil || tcp.EndpointState(endpoint.State()) == tcp.StateError {
++			resetLocal(inside)
++		} else if writeErr == nil {
++			closeWrite(inside)
++		}
++	}()
++	if readErr, writeErr := passOn(outside, inside); writeErr != nil {
++		resetLocal(inside)
++	} else if readErr != nil {
++		endpoint.Abort()
++	} else {
++		closeWrite(outside)
++	}
++	toApp.Wait()
++}
++
++func (r *incomingRelay) dial(ctx context.Context, flow IncomingFlow) (net.Conn, error) {
++	arm, _ := r.incoming.current()
++	if arm == nil {
++		return nil, net.ErrClosed
++	}
++	dialer, can := arm.host.(IncomingDialer)
++	if !can {
++		return nil, net.ErrClosed
++	}
++	ctx, cancel := context.WithTimeout(ctx, incomingRelayDial)
++	defer cancel()
++	return dialer.DialLocal(ctx, flow)
++}
++
++// passOn copies until the end of from (no error), or tells which of the two failed.
++func passOn(to io.Writer, from io.Reader) (readErr, writeErr error) {
++	data := make([]byte, 32<<10)
++	for {
++		n, err := from.Read(data)
++		if n > 0 {
++			if _, writeErr = to.Write(data[:n]); writeErr != nil {
++				return nil, writeErr
++			}
++		}
++		if err == io.EOF {
++			return nil, nil
++		} else if err != nil {
++			return err, nil
++		}
++	}
++}
++
++func closeWrite(conn net.Conn) {
++	if half, can := conn.(interface{ CloseWrite() error }); can {
++		_ = half.CloseWrite()
++	}
++}
++
++// resetLocal: the app must not take a connection that broke for one that ended.
++func resetLocal(conn net.Conn) {
++	if local, can := conn.(interface{ SetLinger(int) error }); can {
++		_ = local.SetLinger(0)
++	}
++	_ = conn.Close()
++}
+diff --git a/flow_incoming_relay_darwin_test.go b/flow_incoming_relay_darwin_test.go
+new file mode 100644
+index 0000000..47e1379
+--- /dev/null
++++ b/flow_incoming_relay_darwin_test.go
+@@ -0,0 +1,53 @@
++//go:build with_gvisor && darwin
++
++package tun
++
++import (
++	"context"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing/common/logger"
++
++	"golang.org/x/sys/unix"
++)
++
++// The relay is there only while the tunnel has includeAllNetworks, and never between the apps and the internet.
++func TestIncomingRelayOnlyWithIncludeAllNetworks(t *testing.T) {
++	for _, all := range []bool{false, true} {
++		fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer unix.Close(fds[0])
++		defer unix.Close(fds[1])
++		unix.SetNonblock(fds[0], true)
++		made, err := NewGVisor(StackOptions{
++			Context: context.Background(), Tun: &releaseTestTun{fd: fds[0]}, Logger: logger.NOP(), Handler: &transportTestPolicy{},
++			UDPTimeout: time.Minute, ICMPTimeout: time.Minute,
++			TunOptions:         Options{MTU: 1280, Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")}},
++			IncludeAllNetworks: all,
++		})
++		if err != nil {
++			t.Fatal(err)
++		}
++		s := made.(*GVisor)
++		if err := s.Start(); err != nil {
++			t.Fatal(err)
++		}
++		relay, relayed := s.incoming.writeback.(*incomingRelay)
++		if relayed != all || relayed && (relay.mtu != 1280 || relay.ForwardWriteback != s.writeback) {
++			t.Errorf("includeAllNetworks %v: %T", all, s.incoming.writeback)
++		}
++		if s.dispatcher.writeback != s.writeback {
++			t.Errorf("includeAllNetworks %v: the apps' own traffic goes through %T", all, s.dispatcher.writeback)
++		}
++		if err := s.Close(); err != nil {
++			t.Fatal(err)
++		}
++		if relayed && relay.WriteReturnPackets([][]byte{makeRelaySyn()}) == nil {
++			t.Error("the relay outlives its engine")
++		}
++	}
++}
+diff --git a/flow_incoming_relay_test.go b/flow_incoming_relay_test.go
+new file mode 100644
+index 0000000..1dbebba
+--- /dev/null
++++ b/flow_incoming_relay_test.go
+@@ -0,0 +1,541 @@
++//go:build with_gvisor
++
++package tun
++
++import (
++	"bytes"
++	"context"
++	"crypto/rand"
++	"errors"
++	"fmt"
++	"io"
++	"net"
++	"net/netip"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/channel"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++)
++
++var (
++	relaySelf = netip.MustParseAddrPort("100.64.0.1:8080")
++	relayPeer = netip.MustParseAddr("100.64.0.2")
++)
++
++// relayRig is a device with an app on a real local socket, and a peer with a network stack of its own.
++type relayRig struct {
++	*incomingRig
++	t     testing.TB
++	relay *incomingRelay
++	app   net.Listener
++	link  *channel.Endpoint
++	peer  *stack.Stack
++	flows chan IncomingFlow
++	fail  atomic.Bool
++	hang  atomic.Bool
++	lose  atomic.Uint32 // every so many packets one is lost, on the way to the peer and back
++	count atomic.Uint32
++	fins  atomic.Uint32 // sent to the peer
++	leave sync.RWMutex  // held while the peer leaves: nothing can be sent to it
++
++	appEnds atomic.Int32 // ordinary ends sent to the app
++	slow    atomic.Bool  // the app takes its data slowly
++	passed  atomic.Int64 // bytes given to the app
++}
++
++func (r *relayRig) lost() bool {
++	every := r.lose.Load()
++	return every != 0 && r.count.Add(1)%every == 0
++}
++
++func (r *relayRig) SendToPeer(_ int64, packet []byte) error {
++	r.leave.RLock()
++	defer r.leave.RUnlock()
++	if header.TCP(packet[header.IPv4(packet).HeaderLength():]).Flags()&header.TCPFlagFin != 0 {
++		r.fins.Add(1)
++	}
++	if r.lost() {
++		return nil
++	}
++	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(bytes.Clone(packet))})
++	r.link.InjectInbound(header.IPv4ProtocolNumber, pkt)
++	pkt.DecRef()
++	return nil
++}
++
++func (r *relayRig) DialLocal(ctx context.Context, flow IncomingFlow) (net.Conn, error) {
++	r.flows <- flow
++	if r.hang.Load() {
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	if r.fail.Load() {
++		return nil, errors.New("nobody")
++	}
++	var dialer net.Dialer
++	conn, err := dialer.DialContext(ctx, "tcp4", r.app.Addr().String())
++	if err != nil {
++		return nil, err
++	}
++	return countEnds{conn.(*net.TCPConn), r}, nil
++}
++
++func newRelayRig(t testing.TB) *relayRig {
++	r := &relayRig{incomingRig: newIncomingRig(newIncomingTable(func() int64 { return time.Now().UnixNano() })), t: t, flows: make(chan IncomingFlow, 256)}
++	r.relay = newIncomingRelay(r.Incoming, 1280)
++	r.Incoming.writeback = r.relay
++	var err error
++	if r.app, err = net.Listen("tcp4", "127.0.0.1:0"); err != nil {
++		t.Fatal(err)
++	}
++	r.link = channel.New(1<<16, 1280, "")
++	if r.peer, err = newGVisorStack(r.link, stack.NICOptions{}, false, false); err != nil {
++		t.Fatal(err)
++	}
++	if gErr := r.peer.AddProtocolAddress(DefaultNIC, tcpip.ProtocolAddress{Protocol: header.IPv4ProtocolNumber, AddressWithPrefix: AddressFromAddr(relayPeer).WithPrefix()}, stack.AddressProperties{}); gErr != nil {
++		t.Fatal(gErr)
++	}
++	ctx, cancel := context.WithCancel(context.Background())
++	go func() {
++		for pkt := r.link.ReadContext(ctx); pkt != nil; pkt = r.link.ReadContext(ctx) {
++			if !r.lost() {
++				r.Offer(pkt.ToView().ToSlice(), 1, func() bool { return true })
++			}
++			pkt.DecRef()
++		}
++	}()
++	if !r.Open(r.Instance(), r.NextArm(), r) {
++		t.Fatal("did not open")
++	}
++	t.Cleanup(func() {
++		r.Retire()
++		r.writes.Wait()
++		r.relay.close()
++		cancel()
++		r.app.Close()
++		r.peer.Close()
++	})
++	return r
++}
++
++func (r *relayRig) connect() (net.Conn, error) { return r.connectFrom(0) }
++
++func (r *relayRig) connectFrom(port uint16) (net.Conn, error) {
++	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
++	defer cancel()
++	return gonet.DialTCPWithBind(ctx, r.peer, tcpip.FullAddress{Addr: AddressFromAddr(relayPeer), Port: port},
++		tcpip.FullAddress{NIC: DefaultNIC, Addr: AddressFromAddr(relaySelf.Addr()), Port: relaySelf.Port()}, header.IPv4ProtocolNumber)
++}
++
++func (r *relayRig) pair() (peer, app net.Conn) {
++	r.t.Helper()
++	peer, err := r.connect()
++	if err != nil {
++		r.t.Fatal("the peer can't connect: ", err)
++	}
++	if app, err = r.app.Accept(); err != nil {
++		r.t.Fatal(err)
++	}
++	r.t.Cleanup(func() { peer.Close(); app.Close() })
++	return
++}
++
++func (r *relayRig) gone(within time.Duration) {
++	r.t.Helper()
++	for deadline := time.Now().Add(within); ; time.Sleep(10 * time.Millisecond) {
++		r.relay.access.Lock()
++		n := len(r.relay.live)
++		r.relay.access.Unlock()
++		if n == 0 {
++			return
++		} else if time.Now().After(deadline) {
++			r.t.Fatalf("%d connections left", n)
++		}
++	}
++}
++
++func (r *relayRig) tunnel() int {
++	r.access.Lock()
++	defer r.access.Unlock()
++	return len(r.incomingRig.app)
++}
++
++// ends: a read returns, with an error or at the end, within the time.
++func ends(t testing.TB, who string, conn net.Conn, within time.Duration) error {
++	t.Helper()
++	conn.SetReadDeadline(time.Now().Add(within))
++	_, err := conn.Read(make([]byte, 1))
++	if timeout, is := err.(net.Error); err == nil || is && timeout.Timeout() {
++		t.Fatalf("%s: still connected (%v)", who, err)
++	}
++	return err
++}
++
++func TestIncomingRelayCarriesBothWays(t *testing.T) { carriesBothWays(t, 3<<20, 0) }
++
++// As over a bad network.
++func TestIncomingRelayCarriesWithLoss(t *testing.T) { carriesBothWays(t, 200<<10, 97) }
++
++func carriesBothWays(t *testing.T, size int, lose uint32) {
++	r := newRelayRig(t)
++	r.lose.Store(lose)
++	peer, app := r.pair()
++	flow := <-r.flows
++	if flow.Local != relaySelf || flow.Remote.Addr() != relayPeer || flow.Remote.String() != peer.LocalAddr().String() {
++		t.Fatalf("asked for %v from %v", flow.Local, flow.Remote)
++	}
++	up, down := make([]byte, size), make([]byte, size)
++	rand.Read(up)
++	rand.Read(down)
++	var sides sync.WaitGroup
++	for _, side := range []struct {
++		conn       net.Conn
++		send, want []byte
++	}{{peer, up, down}, {app, down, up}} {
++		sides.Add(2)
++		go func() {
++			defer sides.Done()
++			if _, err := side.conn.Write(side.send); err != nil {
++				t.Error(err)
++			}
++			closeWrite(side.conn)
++		}()
++		go func() {
++			defer sides.Done()
++			if got, err := io.ReadAll(side.conn); err != nil || !bytes.Equal(got, side.want) {
++				t.Errorf("%d bytes of %d, %v", len(got), len(side.want), err)
++			}
++		}()
++	}
++	sides.Wait()
++	if n := r.tunnel(); n != 0 {
++		t.Fatalf("%d packets went to the tunnel", n)
++	}
++}
++
++// The answer to a request is complete though the app closes at once and the peer has more to say.
++func TestIncomingRelayAnswerBeforeClose(t *testing.T) {
++	r := newRelayRig(t)
++	for range 20 {
++		peer, app := r.pair()
++		answer := make([]byte, 300<<10)
++		rand.Read(answer)
++		go func() {
++			app.Read(make([]byte, 16))
++			app.Write(answer)
++			app.Close()
++		}()
++		peer.Write([]byte("request"))
++		if got, err := io.ReadAll(peer); err != nil || !bytes.Equal(got, answer) {
++			t.Fatalf("%d bytes of %d, %v", len(got), len(answer), err)
++		}
++	}
++}
++
++func TestIncomingRelayRefuses(t *testing.T) {
++	r := newRelayRig(t)
++	r.fail.Store(true)
++	began := time.Now()
++	if conn, err := r.connect(); err == nil {
++		conn.Close()
++		t.Fatal("connected to nobody")
++	} else if time.Since(began) > 2*time.Second {
++		t.Fatal("not told at once: ", err)
++	}
++	// The gate comes first: without its yes the app isn't even looked for.
++	r.fail.Store(false)
++	for len(r.flows) > 0 {
++		<-r.flows
++	}
++	r.setOwner(0, IncomingRefused)
++	if conn, err := r.connect(); err == nil {
++		conn.Close()
++		t.Fatal("connected to an app that is refused")
++	}
++	if len(r.flows) != 0 {
++		t.Fatal("the app was asked for though the gate said no")
++	}
++}
++
++func TestIncomingRelayOffEndsEverything(t *testing.T) {
++	r := newRelayRig(t)
++	peer, app := r.pair()
++	r.hang.Store(true) // one more is just being connected
++	waiting := make(chan error, 1)
++	go func() {
++		conn, err := r.connect()
++		if err == nil {
++			conn.Close()
++		}
++		waiting <- err
++	}()
++	<-r.flows
++	<-r.flows
++	r.Close()
++	if err := ends(t, "the app", app, 2*time.Second); err == io.EOF {
++		t.Error("the app took the cut for an ordinary end")
++	}
++	ends(t, "the peer", peer, 2*time.Second)
++	select {
++	case err := <-waiting:
++		if err == nil {
++			t.Error("connected after off")
++		}
++	case <-time.After(3 * time.Second):
++		t.Error("the one being connected still waits")
++	}
++	r.gone(2 * time.Second)
++}
++
++// A rule that no longer allows the peer ends the connection on both sides with its next byte, and leaves nothing that
++// another one from the same port could meet.
++func TestIncomingRelayEndsWithItsPermission(t *testing.T) {
++	r := newRelayRig(t)
++	for _, peerSpeaks := range []bool{true, false} {
++		peer, app := r.pair()
++		app.Write([]byte("0")) // connected all the way
++		peer.Read(make([]byte, 1))
++		port := peer.LocalAddr().(*net.TCPAddr).Port
++		r.forbidden.Store(true)
++		r.revision.Add(1)
++		if peerSpeaks {
++			peer.Write([]byte("x"))
++		} else {
++			app.Write([]byte("x"))
++		}
++		if err := ends(t, fmt.Sprint("the app, the peer speaking: ", peerSpeaks), app, 2*time.Second); err == io.EOF {
++			t.Error("the app took the cut for an ordinary end, the peer speaking: ", peerSpeaks)
++		}
++		r.gone(2 * time.Second)
++		peer.SetReadDeadline(time.Now().Add(50 * time.Millisecond))
++		if n, _ := peer.Read(make([]byte, 1)); n != 0 {
++			t.Error("the app's byte arrived")
++		}
++		peer.(*gonet.TCPConn).Close()
++		r.peer.CleanupEndpoints()
++		r.forbidden.Store(false)
++		r.revision.Add(1)
++		for _, endpoint := range r.peer.RegisteredEndpoints() {
++			endpoint.Abort()
++		}
++		if again, err := r.connectFrom(uint16(port)); err != nil {
++			t.Fatal("the next one from that port: ", err)
++		} else if app, err = r.app.Accept(); err != nil {
++			t.Fatal(err)
++		} else {
++			again.Close()
++			app.Close()
++		}
++		r.gone(12 * time.Second)
++	}
++}
++
++// Also when the peer hasn't had its answer yet.
++func TestIncomingRelayEndsWhileConnecting(t *testing.T) {
++	r := newRelayRig(t)
++	r.leave.Lock() // the answer waits
++	go r.connect()
++	app, err := r.app.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	r.forbidden.Store(true)
++	r.revision.Add(1)
++	ends(t, "the app", app, 4*time.Second) // with the peer's next try
++	r.leave.Unlock()
++}
++
++// While a peer leaves, nothing can be sent to it, and the engine waits for the goroutine that receives from it.
++func TestIncomingRelayNeverKeepsTheReceiver(t *testing.T) {
++	r := newRelayRig(t)
++	r.hang.Store(true)
++	go r.connect()
++	flow := <-r.flows
++	stray := makeRelaySyn() // to a connection that isn't there yet: it gets a reset
++	ip, segment := header.IPv4(stray), header.TCP(stray[header.IPv4MinimumSize:])
++	segment.Encode(&header.TCPFields{SrcPort: flow.Remote.Port(), DstPort: relaySelf.Port(), SeqNum: 5, AckNum: 5, DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagAck})
++	segment.SetChecksum(^segment.CalculateChecksum(header.PseudoHeaderChecksum(header.TCPProtocolNumber, ip.SourceAddress(), ip.DestinationAddress(), header.TCPMinimumSize)))
++	ip.SetChecksum(^ip.CalculateChecksum())
++	r.leave.Lock()
++	defer r.leave.Unlock()
++	received := make(chan bool)
++	go func() {
++		for range 2 * incomingRelayQueue {
++			r.Offer(bytes.Clone(stray), 1, func() bool { return true })
++		}
++		close(received)
++	}()
++	select {
++	case <-received:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the receiver waits for the peer")
++	}
++}
++
++// The app breaks off in the middle of what the peer sends.
++func TestIncomingRelayBreakWhileReceiving(t *testing.T) {
++	r := newRelayRig(t)
++	for range 60 {
++		peer, app := r.pair()
++		go io.Copy(peer, neverEnding{})
++		io.CopyN(io.Discard, app, 100<<10)
++		app.(*net.TCPConn).SetLinger(0)
++		app.Close()
++		ends(t, "the peer", peer, 2*time.Second) // which error is no use here: its sending may have got the reset
++		if r.fins.Load() != 0 {
++			t.Fatal("the app's reset became an ordinary end")
++		}
++	}
++}
++
++type neverEnding struct{}
++
++func (neverEnding) Read(p []byte) (int, error) { return len(p), nil }
++
++func TestIncomingRelayBreaksAreNoEnds(t *testing.T) {
++	r := newRelayRig(t)
++	peer, app := r.pair()
++	peer.(*gonet.TCPConn).SetDeadline(time.Time{})
++	app.(*net.TCPConn).SetLinger(0)
++	app.Close()
++	if err := ends(t, "the peer", peer, 2*time.Second); err == io.EOF {
++		t.Error("the peer took the app's reset for an ordinary end")
++	}
++	_, app = r.pair()
++	r.relay.close()
++	if err := ends(t, "the app", app, 2*time.Second); err == io.EOF {
++		t.Error("the app took the engine's end for an ordinary end")
++	}
++	if r.relay.WriteReturnPackets([][]byte{makeRelaySyn()}) == nil {
++		t.Error("a closed relay took a packet")
++	}
++}
++
++// The peer breaks off while the app sends. The stack tells the break only once, to the side that writes or to the side
++// that reads; the other one sees an end, which must not reach the app, not even for a moment.
++func TestIncomingRelayBreakWhileSending(t *testing.T) {
++	r := newRelayRig(t)
++	const rounds = 300
++	for range rounds {
++		peer, app := r.pair()
++		<-r.flows
++		go app.Write(make([]byte, 200<<10))
++		io.CopyN(io.Discard, peer, 4<<10)
++		for _, endpoint := range r.peer.RegisteredEndpoints() {
++			endpoint.Abort()
++		}
++		if ends(t, "the app", app, 2*time.Second) == io.EOF {
++			t.Error("the app took a break for an ordinary end")
++		}
++		app.Close()
++		r.gone(2 * time.Second)
++	}
++	if n := r.appEnds.Load(); n != 0 {
++		t.Errorf("%d of %d breaks went to the app as an ordinary end first", n, rounds)
++	}
++}
++
++// The peer says it is done and breaks off while its last data is still on its way: an end only after all of the data.
++func TestIncomingRelayBreakAfterTheEnd(t *testing.T) {
++	r := newRelayRig(t)
++	r.slow.Store(true)
++	const rounds, size = 200, 200 << 10
++	cut := 0
++	for round := range rounds {
++		r.passed.Store(0)
++		r.appEnds.Store(0)
++		peer, app := r.pair()
++		<-r.flows
++		go io.Copy(io.Discard, app)
++		peer.Write(make([]byte, size))
++		peer.(*gonet.TCPConn).CloseWrite()
++		time.Sleep(time.Duration(round%8) * time.Millisecond)
++		for _, endpoint := range r.peer.RegisteredEndpoints() {
++			endpoint.Abort()
++		}
++		r.gone(2 * time.Second)
++		if r.appEnds.Load() != 0 && r.passed.Load() != size {
++			cut++
++		}
++		app.Close()
++	}
++	if cut != 0 {
++		t.Errorf("%d of %d broken connections went to the app as an ordinary end, with data missing", cut, rounds)
++	}
++}
++
++// countEnds is the engine's connection to the app; it counts the data and the ordinary ends sent on it.
++type countEnds struct {
++	*net.TCPConn
++	rig *relayRig
++}
++
++func (c countEnds) Write(p []byte) (int, error) {
++	if c.rig.slow.Load() {
++		time.Sleep(time.Millisecond)
++	}
++	n, err := c.TCPConn.Write(p)
++	c.rig.passed.Add(int64(n))
++	return n, err
++}
++
++func (c countEnds) CloseWrite() error {
++	c.rig.appEnds.Add(1)
++	return c.TCPConn.CloseWrite()
++}
++
++// Everything but IPv4 TCP goes to the tunnel, as without the relay.
++func TestIncomingRelayLeavesTheRest(t *testing.T) {
++	r := newRelayRig(t)
++	udp := makeRelaySyn()
++	udp[9] = byte(header.UDPProtocolNumber)
++	for _, packet := range [][]byte{udp, make([]byte, 60), {0x45}, nil} {
++		before := r.tunnel()
++		if err := r.relay.WriteReturnPackets([][]byte{packet}); err != nil || r.tunnel() != before+1 {
++			t.Fatalf("% x: %v", packet, err)
++		}
++	}
++	if r.relay.link != nil {
++		t.Fatal("a stack was made for nothing")
++	}
++}
++
++func makeRelaySyn() []byte {
++	packet := make([]byte, header.IPv4MinimumSize+header.TCPMinimumSize)
++	header.IPv4(packet).Encode(&header.IPv4Fields{TotalLength: uint16(len(packet)), TTL: 64, Protocol: uint8(header.TCPProtocolNumber), SrcAddr: AddressFromAddr(relayPeer), DstAddr: AddressFromAddr(relaySelf.Addr())})
++	header.TCP(packet[header.IPv4MinimumSize:]).Encode(&header.TCPFields{SrcPort: 4000, DstPort: relaySelf.Port(), DataOffset: header.TCPMinimumSize, Flags: header.TCPFlagSyn})
++	return packet
++}
++
++// A peer may use a port again as soon as its connection has ended; the stack must not ignore it for a minute, nor keep
++// each connection that long.
++func TestIncomingRelaySamePortAgain(t *testing.T) {
++	r := newRelayRig(t)
++	const port = 40123
++	for n := range 3 {
++		peer, err := r.connectFrom(port)
++		if err != nil {
++			t.Fatalf("connection %d from the same port: %v", n+1, err)
++		}
++		app, err := r.app.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		app.Close() // first, so the waiting is on this side
++		ends(t, "peer", peer, time.Second)
++		peer.Close()
++		r.gone(time.Second)
++	}
++	for deadline := time.Now().Add(3 * time.Second); len(r.relay.stack.RegisteredEndpoints()) != 0; time.Sleep(20 * time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("the stack keeps connections that have ended")
++		}
++	}
++}
+diff --git a/stack_gvisor.go b/stack_gvisor.go
+index 09b7d5d..20d6046 100644
+--- a/stack_gvisor.go
++++ b/stack_gvisor.go
+@@ -44,6 +44,8 @@ type GVisor struct {
+ 	endpoint             stack.LinkEndpoint
+ 	dispatcher           *ForwardDispatcher
+ 	incoming             *Incoming
++	writeback            ForwardWriteback
++	relay                *incomingRelay
+ 	transportDecisions   [3]flowDecisionQueue
+ 	icmpForwarder        *ICMPForwarder
+ 	udpForwarder         *UDPForwarder
+@@ -96,7 +98,12 @@ func NewGVisor(
+ 		broadcastAddr: BroadcastAddr(options.TunOptions.Inet4Address),
+ 		handler:       options.Handler,
+ 		logger:        options.Logger,
+-		incoming:      newIncoming(incomingShared, &gvisorWriteback{tun: gTun}),
++		writeback:     &gvisorWriteback{tun: gTun},
++	}
++	gStack.incoming = newIncoming(incomingShared, gStack.writeback)
++	if options.IncludeAllNetworks {
++		gStack.relay = newIncomingRelay(gStack.incoming, options.TunOptions.MTU)
++		gStack.incoming.writeback = gStack.relay
+ 	}
+ 	return gStack, nil
+ }
+@@ -109,7 +116,7 @@ func (t *GVisor) Start() error {
+ 		return err
+ 	}
+ 	if t.handler != nil {
+-		t.dispatcher = NewForwardDispatcher(t.handler, t.incoming.writeback, t.logger, t.udpNATOptions.Timeout, t.icmpTimeout)
++		t.dispatcher = NewForwardDispatcher(t.handler, t.writeback, t.logger, t.udpNATOptions.Timeout, t.icmpTimeout)
+ 	}
+ 	linkEndpoint = &LinkEndpointFilter{
+ 		LinkEndpoint:         linkEndpoint,
+@@ -243,6 +250,9 @@ func (t *GVisor) Close() error {
+ 		t.incoming.Retire()
+ 		t.incoming.writes.Wait() // the tunnel's descriptor is closed next
+ 	}
++	if t.relay != nil {
++		t.relay.close()
++	}
+ 	t.retireDecisions(true, false)
+ 	if t.dispatcher != nil {
+ 		t.dispatcher.decisions.workers.Wait()

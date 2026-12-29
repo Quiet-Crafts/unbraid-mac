@@ -1,7 +1,7 @@
 @preconcurrency import UserNotifications
 
-/// User notifications for what must not pass unnoticed: the VPN stopping on its own, and a profile that didn't switch by
-/// itself. Nothing else is notified.
+/// User notifications for what must not pass unnoticed: the VPN stopping on its own, a profile that didn't switch by
+/// itself, files that came in, and a Tailscale sign-in that ends tomorrow. Nothing else is notified.
 /// A notification is an extra: whether it shows (allowed, alerts on, Focus) isn't known here, so anything the user must
 /// learn is also said in the window.
 enum Notifier {

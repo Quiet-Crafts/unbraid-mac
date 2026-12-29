@@ -4,14 +4,6 @@ import Network
 import NetworkExtension
 import Observation
 
-/// A Tailscale peer offering itself as an exit node.
-nonisolated struct TsNode: Hashable, Sendable {
-    var name: String
-    var ip: String
-    var online: Bool
-    var id = ""
-}
-
 /// What the UI shows about the connection.
 nonisolated struct VpnState: Equatable, Sendable {
     typealias Phase = Snapshot.Phase
@@ -24,8 +16,8 @@ nonisolated struct VpnState: Equatable, Sendable {
     /// Routes whose tunnel stopped answering and that unbraid can't move to another server: the user's own servers,
     /// pinned servers and dedicated addresses. Their apps time out until the server answers again.
     var silent: [String] = []
-    /// Routes whose tunnel answered its last check in this engine run and on this network: the only ones the widgets
-    /// call working. A route that isn't checked, or not yet, is in neither list.
+    /// Routes whose tunnel answered its last check in this engine run and on this network (at most an hour ago if the
+    /// Mac slept since): the only ones the widgets call working. A route that isn't checked, or not yet, is in neither list.
     var answering: [String] = []
     /// Automatic routes that switched to OpenVPN TCP on this network (`AutoProtocol`): shown as "Using OpenVPN TCP".
     var autoTcp: [String] = []
@@ -68,6 +60,7 @@ final class Connection {
             if state.runState != runIdentity { state.runState = runIdentity }
             if state.phase != .on {
                 if oldValue.phase == .on {
+                    stopNetbirdWatch()
                     clearTailscaleDevices()
                     clearEnrolmentChecks()
                     closeKeyWaitObservation()
@@ -118,6 +111,15 @@ final class Connection {
     var routing: Compiler.Routing? {
         guard let committed, !committed.held else { return nil }
         return committed.routing
+    }
+
+    /// The engine runs the final setup without Tailscale, and that is what the running record holds: not an interim, a
+    /// deny-all or a test, which leave the record of the setup before, and with it an auth key still unused there.
+    var leftTailscale: Bool {
+        guard state.phase == .on, let committed else { return false }
+        return !committed.held && !committed.blocking && !committed.interim && committed.routing?.tailscale == false &&
+            committed.input.setup.testing.isEmpty && !committed.input.setup.tailscaleConfigured &&
+            committed.input.setup.home.tsAuthKey == nil
     }
 
     func hasDefaultLocalNamesTunnel(for route: String) -> Bool {
@@ -200,6 +202,15 @@ final class Connection {
     }
     private var applied: Setup? { committed?.accounts == nil ? nil : running }
     private var appliedAccounts: [String: String] { committed?.accounts ?? [:] }
+    /// What runs, while it is the saved setup: all the way in is opened for. `watch`: the engine watch it goes with.
+    var inboundRunning: (input: Compiler.Input, revision: String, watch: Int)? {
+        guard profileSwitchEngine != nil, store.pause == nil, !store.setupStandIn, let c = committed, !c.blocking, !c.held,
+              c.accounts == store.accounts, c.revision == revision(), let engine = committedEngine else { return nil }
+        return (c.input, engine, tsGeneration)
+    }
+    /// The engine that runs offers this Mac as an exit node, whatever the setup says by now: an edit it hasn't taken yet, or
+    /// refused, stops nothing.
+    var offersExitNode: Bool { state.phase == .on && committed?.blocking == false && committed?.input.exitNode == true }
     /// Everything an engine config is built from: a change in any part needs a reload.
     nonisolated private struct Revision: Equatable, Sendable {
         var setup: Setup
@@ -209,13 +220,25 @@ final class Connection {
         /// An app installed again where it was remembered keeps its patterns but needs a reload (see `Compiler.Input`).
         var remembered: Set<String>
         var tsLoginPending: Bool
+        var signInBrowser: Compiler.Browser?
+        var inbound: String?
+        var files: Bool
+        var exitNode: Bool
+        var networks: [String]
+        var netbird = NbStatus.Rules()
 
-        init(setup: Setup, accounts: [String: String], suffix: String?, apps: [String: [String]], remembered: Set<String>, tsLoginPending: Bool) {
+        init(setup: Setup, accounts: [String: String], suffix: String?, apps: [String: [String]], remembered: Set<String>, tsLoginPending: Bool, inbound: String?, files: Bool, exitNode: Bool, networks: [String]) {
+            self.inbound = inbound
+            self.files = files
+            self.exitNode = exitNode
+            self.networks = networks
             self.setup = setup.operationalTailscaleName
             self.accounts = accounts; self.suffix = suffix; self.apps = apps; self.remembered = remembered; self.tsLoginPending = tsLoginPending
         }
         init(_ input: Compiler.Input, _ accounts: [String: String]) {
-            self.init(setup: input.setup, accounts: accounts, suffix: input.tsSuffix, apps: input.apps, remembered: input.remembered, tsLoginPending: input.tsLoginPending)
+            self.init(setup: input.setup, accounts: accounts, suffix: input.tsSuffix, apps: input.apps, remembered: input.remembered, tsLoginPending: input.tsLoginPending, inbound: input.inbound, files: input.taildrop, exitNode: input.exitNode, networks: input.networks)
+            signInBrowser = input.tsLoginPending ? input.signInBrowser : nil
+            netbird = NbStatus.Rules(input).used(in: input.setup)
         }
     }
     /// The store's revision now, with the app paths of its setup as the catalog knows them.
@@ -229,7 +252,12 @@ final class Connection {
         let keys = Array(store.setup.apps.keys), apps = AppCatalog.shared
         var setup = store.setup
         if !Lifecycle.endTesting(base: testingBase, accounts: testingAccounts, setup: setup, currentAccounts: store.accounts) { setup.testing = testingOwner.routes }
-        return Revision(setup: setup, accounts: store.accounts, suffix: store.tsSuffix, apps: apps.patterns(for: apps.routingKeys(setup)), remembered: apps.remembered(keys), tsLoginPending: tsLoginPending)
+        var revision = Revision(setup: setup, accounts: store.accounts, suffix: store.tsSuffix, apps: apps.patterns(for: apps.routingKeys(setup)), remembered: apps.remembered(keys), tsLoginPending: tsLoginPending,
+                        inbound: InboundControl.shared.address(for: setup), files: FilesControl.shared.receives(setup), exitNode: ExitNodeControl.shared.offers(setup),
+                        networks: LocalNetworksControl.shared.offers(setup))
+        revision.signInBrowser = signInRule
+        revision.netbird = netbirdWatch.rules(for: setup, saved: store.setup).used(in: setup)
+        return revision
     }
     /// What the committed config was built from.
     private var appliedRevision: Revision? { committed?.interim == true ? nil : committed?.revision }
@@ -247,11 +275,16 @@ final class Connection {
     /// Later health and port policies can discard observations from the previous network.
     var onNetworkChange: (() -> Void)?
     private var healthReset = 0
+    /// Those of `healthReset` where the Mac only slept: the last results stay on screen until the next check.
+    private var healthSleeps = 0
+    /// When a check was last answered or failed, on the clock that runs on while the Mac sleeps.
+    private var healthChecked: ContinuousClock.Instant?
     /// Ports that failed so far, by tunnel (`LinkPicker.serverKey`).
     private var portStep: [String: Int] = [:]
     private var failing: Set<String> = []
     private var sleepObserver: NSObjectProtocol?
     private var wakeObserver: NSObjectProtocol?
+    private var dayObserver: NSObjectProtocol?
 
     private struct NetworkIdentity: Equatable, Sendable {
         var interfaces: [String]
@@ -262,9 +295,22 @@ final class Connection {
         /// No Wi-Fi, Ethernet or other real network at all (a tunnel's own interface doesn't count): a drop that a
         /// reload of unbraid's own tunnel never causes, and a move to another network always does.
         var down = false
+        /// How many Wi-Fi sign-in pages were done with (`WifiSignIn`): what was blocked before one may work now, as on
+        /// another network.
+        var signIns = 0
+    }
+
+    private let wifiSignIn = WifiSignIn()
+    private var network: NetworkIdentity?
+
+    private func wifiSignedIn() {
+        guard var identity = network else { return }
+        identity.signIns += 1
+        observeNetwork(identity)
     }
 
     private func observeNetwork(_ identity: NetworkIdentity) {
+        network = identity
         networkChanges.observe(identity, down: identity.down, now: .now)
         armNetworkWake()
     }
@@ -279,6 +325,7 @@ final class Connection {
             guard self.networkChanges.take(now: .now) else { return self.armNetworkWake() }
             // Taken: a later change must not cancel the reloads this wake is about to start (one may have stopped the tunnel).
             self.networkWake = nil
+            self.routeRetry.networkChanged(now: .now)
             let changed = ContinuousClock.now
             self.healthReset += 1
             // An Automatic route that went over OpenVPN TCP tries WireGuard again: what was blocked on the last network may not be here.
@@ -329,6 +376,8 @@ final class Connection {
     private var pauseRetry = Retry<PauseKey>()
     /// Resuming an expired timed pause that failed, keyed by its deadline (`armResume`).
     private var resumeRetry = Retry<Date>()
+    /// The other VPNs that ran when the pause began, nil when that isn't known (`OtherVpn`).
+    private var vpnsBeforePause: Set<String>?
     /// Wakes reconciliation when a failed change is due again.
     private var wake: Task<Void, Never>?
     /// Taking over a running tunnel failed: tried again later rather than stopping a tunnel macOS would start again.
@@ -350,10 +399,13 @@ final class Connection {
     private var healthWatch: Task<Void, Never>?
     @ObservationIgnored private lazy var changes = ChangeObserver(read: { [weak self] in
         guard let self else { return }
-        _ = (store.setup, store.accounts, store.tsSuffix, AppCatalog.shared.patternRevision, state.phase, tunnel.status)
+        _ = (store.setup, store.accounts, store.tsSuffix, AppCatalog.shared.patternRevision, state.phase, tunnel.status,
+             InboundControl.shared.address(for: store.setup), FilesControl.shared.receives(store.setup),
+             ExitNodeControl.shared.offers(store.setup), LocalNetworksControl.shared.offers(store.setup))
     }, reconcile: { [weak self] in await self?.reconcile() })
     private var resume: Task<Void, Never>?
     private var tsWatch: EngineLink.Stream?
+    @ObservationIgnored private let netbirdWatch = NetbirdWatch()
     /// Serialises connect, reload and pause: one engine change at a time.
     private var busy = false
     private var waiting: [(UUID, CheckedContinuation<Void, Error>)] = []
@@ -421,6 +473,14 @@ final class Connection {
     }
 
     func clearTailscaleDevices() { tsDirectory.clear() }
+
+    /// At each device report, and as the day changes: a report that says the same isn't told again.
+    private func noteSignInEnd() {
+        let key = "tailscaleSignInEndTold" + (store.setup.home.tsAccount ?? ""), end = tsDevices?.signInEnds
+        guard let notice = SignInEnd.notice(end, told: UserDefaults.standard.object(forKey: key) as? Int64) else { return }
+        UserDefaults.standard.set(end, forKey: key)
+        Notifier.post(title: notice.title, body: notice.body)
+    }
     private var tsRetry: Task<Void, Never>?
     /// Subscriptions lost in a row since the last status arrived.
     private var tsLost = 0
@@ -489,13 +549,18 @@ final class Connection {
             MainActor.assumeIsolated {
                 self?.suspendKeyWaitForSleep()
                 self?.enrolmentSuspended = true
+                self?.stopNetbirdWatch()
                 self?.clearEnrolmentChecks()
             }
+        }
+        dayObserver = NotificationCenter.default.addObserver(forName: .NSCalendarDayChanged, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.noteSignInEnd() }
         }
         wakeObserver = workspace.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.enrolmentSuspended = false
+                self.refreshNetbirdWatch()
                 // A new subscription supplies a fresh status even if the backend did not change during sleep.
                 if self.tsWatch != nil || self.tsRetry != nil {
                     let waiting = self.keyWaitSleeping
@@ -506,10 +571,12 @@ final class Connection {
                 }
             }
             Task { @MainActor in
-                self?.healthReset += 1
-                if self?.state.dropping.isEmpty == false { self?.state.dropping = [] }
-                if self?.state.silent.isEmpty == false { self?.state.silent = [] }
-                self?.forgetAnswers()
+                guard let self else { return }
+                self.healthReset += 1
+                if HealthSchedule.stands(checked: self.healthChecked, now: .now) { self.healthSleeps += 1; return }
+                if !self.state.dropping.isEmpty { self.state.dropping = [] }
+                if !self.state.silent.isEmpty { self.state.silent = [] }
+                self.forgetAnswers()
             }
         }
         pathMonitor.pathUpdateHandler = { [weak self] path in
@@ -519,15 +586,25 @@ final class Connection {
                 constrained: path.isConstrained, gateways: path.gateways.map { String(describing: $0) }.sorted(),
                 down: !path.availableInterfaces.contains { $0.type != .other })
             let up = path.status == .satisfied && path.availableInterfaces.contains { $0.type != .other }
-            Task { @MainActor in self?.networkUp = up; self?.observeNetwork(identity) }
+            Task { @MainActor in
+                guard let self else { return }
+                var identity = identity
+                identity.signIns = self.network?.signIns ?? 0
+                self.networkUp = up
+                self.observeNetwork(identity)
+            }
         }
         pathMonitor.start(queue: DispatchQueue(label: "app.unbraid.network"))
+        routeRetry.networkChanged(now: .now)
+        // The test copy never reads this Mac's network.
+        if getenv("UNBRAID_PERF") == nil { wifiSignIn.start { [weak self] in Task { @MainActor in self?.wifiSignedIn() } } }
         // Every renewed setup stamp goes to the extension, and the current one once at launch (`SetupStamp`).
         store.onStamp = { [weak self] in self?.noteSetup() }
         noteSetup()
         tunnel.onStatusChange = { [weak self] in
             // Before anything queued reads the status again: it reads what shows by then (`ReplacedReady.observe`).
             if let self { replacedReady.observe(Self.status(tunnel.status), replacement: tunnel.replacements) }
+            if self?.tunnel.status != .connected { self?.stopNetbirdWatch() }
             self?.noteStop()
             Task { await self?.statusChanged() }
         }
@@ -580,7 +657,7 @@ final class Connection {
             if !(await Running.taint()) { Log.error("pause: the running record couldn't be marked unusable") }
             Running.save(nil)
         }
-        if let pause = store.pause, let until = pause.until, Self.remaining(pause, until: until) <= 0 { await connect(); return }
+        if let pause = store.pause, let until = pause.until, Self.remaining(pause, until: until) <= 0 { await connectUnasked(.resume); return }
         await reconcilePause(launch: true)
         guard g == generation else { return }
         // Said once the pause is rebuilt (which clears the error line), and only if it was.
@@ -603,6 +680,10 @@ final class Connection {
                 case .wait:
                     do { try await Task.sleep(for: .milliseconds(25)) } catch { return }
                 case .resume:
+                    if await staysPaused() { return }
+                    // Something newer came while macOS was asked: looked at again.
+                    guard !Task.isCancelled, Lifecycle.quitPause(phase: state.phase, timed: store.pause?.until != nil,
+                                                                 current: generation, expected: before) == .resume else { continue }
                     expected = before + 1
                     started = true
                     await connect()
@@ -611,7 +692,8 @@ final class Connection {
                 }
             }
         }
-        let finished = await bounded(7) { await attempt.value }
+        // Two seconds more than connecting gets: asking macOS about the other VPNs may take those.
+        let finished = await bounded(9) { await attempt.value }
         if !finished {
             attempt.cancel()
             // Prevent a late provider or staging answer from starting this resume after the quit stopped waiting.
@@ -807,10 +889,10 @@ final class Connection {
     /// [still]: for a caller that already requested the erase (`requestErase`). Nothing is stopped before the queue is
     /// ours, and once it is, nothing is stopped or erased unless [still] holds: something set up and started meanwhile
     /// stays (the request stays pending, so the next start erases first unless that one already did). `deferred` then.
-    func eraseExtension(while still: (() -> Bool)? = nil) async -> EraseOutcome {
+    func eraseExtension(account: String? = nil, while still: (() -> Bool)? = nil) async -> EraseOutcome {
         if still == nil {
             // Before the first await: a start under way either erases first or is cancelled by the new generation.
-            requestErase()
+            requestErase(account: account)
             cancelResume()
             changes.stop()
             _ = try? await tunnel.stop(userInitiated: true)
@@ -826,7 +908,7 @@ final class Connection {
                 cancelResume()
                 // Stop and erase in one turn of the queue: no connect gets in between. An operation admitted before this
                 // turn may have erased and then written a config of its own: this turn erases again whatever happened.
-                store.extensionWipePending = true
+                store.oweErase(account: account)
                 eraseRequest += 1
                 outside.operation()
                 // Another user's tunnel (fast user switching) is theirs: neither stopped nor waited for. A stop that
@@ -849,12 +931,21 @@ final class Connection {
     /// Records, before the caller's first wait, that the extension's copy must go: whatever happens next (a quit, a
     /// crash), the next start erases first, and an erase already under way doesn't count for this request.
     /// A connect under way gives way (see `apply`): it must not start what it read before the request.
-    func requestErase() {
+    /// The result names the request, for `eraseRetired`.
+    @discardableResult
+    func requestErase() -> Int { requestErase(account: store.setup.home.tsAccount ?? "") }
+
+    /// The erase [request] asked for isn't owed any more and the VPN stays on: a stop from outside counts again.
+    func eraseRetired(_ request: Int) { settle(request) }
+
+    @discardableResult
+    func requestErase(account: String?) -> Int {
         endKeyWait()
         clearTailscaleDevices()
-        store.extensionWipePending = true
+        store.oweErase(account: account)
         eraseRequest += 1
         generation += 1
+        return generation
     }
 
     /// Inside `exclusive` only, for a stop or erase that turned out not to be wanted: a connect its generation bump
@@ -889,7 +980,7 @@ final class Connection {
             _ = await disarmBeforeDrop()
             // Another user's tunnel never stops for this app, and the extension's reset leaves it running anyway.
             if !(await tunnel.runsForAnotherUser()) { try await tunnel.waitStopped() }
-            try await tunnel.resetTailscale()
+            for account in store.pendingErasures { try await tunnel.resetTailscale(account: account) }
             // While another user's engine runs, the reset removes only this user's Tailscale identity and leaves the sealed
             // copy, which may be this user's: dropped on its own (the extension checks whose it is). That answers every drop
             // a sign-out owed until now (a later one stays owed). Named as it is now: whatever of this user's is there goes.
@@ -929,7 +1020,7 @@ final class Connection {
 
     /// User stops serialize with engine changes.
     private func stopAndClear(while still: (() -> Bool)? = nil) async throws {
-        if still == nil { endKeyWait() }
+        if still == nil { endKeyWait(); PauseAsk.shared.close() }
         testingOwner.clear(); testingBase = nil; testingAccounts = nil
         generation += 1
         let g = generation
@@ -1018,6 +1109,7 @@ final class Connection {
     /// with any, the engine keeps running with every other app direct; without, the tunnel stops.
     func pause(minutes: Int) async {
         guard state.phase == .on else { return }
+        stopNetbirdWatch()
         testingOwner.clear(); testingBase = nil; testingAccounts = nil
         generation += 1
         let g = generation
@@ -1039,6 +1131,10 @@ final class Connection {
                 // The sealed copy is the full configuration again (connect sealed it): nothing sealed for a pause yet.
                 pauseSealed = nil; sealRetry.clear(); sealWarning = nil
                 Running.pauseBaseline(old?.setup)
+                // Read while unbraid still runs: what shares the Mac with it now may do so again when the pause ends.
+                let others = await OtherVpn.running()
+                guard g == generation else { return }
+                vpnsBeforePause = others
                 var stopFailure: String?
                 do {
                     while true {
@@ -1047,7 +1143,8 @@ final class Connection {
                         try Task.checkCancellation()
                         guard g == generation else { return }
                         let latest = makePausedInput()
-                        if input.setup != latest.setup || input.apps != latest.apps || input.remembered != latest.remembered { input = latest; continue }
+                        if input.setup != latest.setup || input.apps != latest.apps || input.remembered != latest.remembered
+                            || input.heldNetbird != latest.heldNetbird { input = latest; continue }
                         if input.needsPauseTunnel {
                             let json = try compiled.get(), searched = search(input)
                             try await apply(input, json, g, persist: false, search: searched)
@@ -1354,9 +1451,12 @@ final class Connection {
             let domain = Sites.tailnet(of: setup)
             let ids = Set(setup.activeRoutes(tailnet: domain).map(\.id))
             // Apps only remembered count as in `makeInput`: the copy run unattended refuses what the running one refuses.
-            let input = Compiler.Input(setup: setup, links: record.links.filter { ids.contains($0.key) && !blocked.contains($0.key) }, blocked: blocked.intersection(ids), apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(setup)),
+            var input = Compiler.Input(setup: setup, links: record.links.filter { ids.contains($0.key) && !blocked.contains($0.key) }, blocked: blocked.intersection(ids), apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(setup)),
                                        remembered: AppCatalog.shared.remembered(Array(setup.apps.keys)), selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath),
                                        tsSuffix: setup.tailscale ? Compiler.trustedStoredSuffix(setup.home) : nil, siteDomain: .given(domain), probe: nil, ownerless: .refusedWhileSplit)
+            input.tsPort = tsPort
+            // Nothing for a setup whose NetBird is another account than the one signed in now.
+            netbirdWatch.rules(for: setup, saved: store.setup).write(to: &input)
             return Lifecycle.pausedSeal(input, desired: store.setup)
         }
         // What holds now (`Lifecycle.sealAdmission`): the record read above, the setup and the accounts as they are.
@@ -1483,30 +1583,39 @@ final class Connection {
     /// Health failover passes the routes to move ([dead]: route id → the server found dead) and [avoid]; while the edited
     /// setup may not be tried (refused, or not yet due again), those routes move within the running setup instead, and
     /// the edit stays pending.
-    private func reload(dead: [String: String] = [:], avoid: Set<String> = [], checked: Int? = nil, retrying: Set<String> = [], healthAction: Bool = false, revokedAction: Bool = false, waitForProviders: Bool = true) async {
+    private func reload(dead: [String: String] = [:], avoid: Set<String> = [], checked: Int? = nil, retrying: Set<String> = [], nordPins: Set<String> = [], pinsOnly: Bool = false, healthAction: Bool = false, revokedAction: Bool = false, waitForProviders: Bool = true) async {
         let g = generation
         var flight: UUID?
         var handedOff = false
         defer { if !handedOff, let flight { finishReload(flight, g) } }
         do {
-            let lookupWork: (@MainActor () async -> Void)? = try await exclusive {
+            let lookupWork: (@MainActor () async -> Void)? = try await exclusive { () -> (@MainActor () async -> Void)? in
                 // [checked]: the configuration the failed checks ran under; another one since may well answer.
                 // An erase pending with the VPN on: a sign-out or server change is tearing down, and its own disconnect or
                 // erase follows. Applying the old setup now would restart it, and use up that erase.
                 guard g == generation, state.phase == .on, let old = committed, checked.map({ $0 == commits }) ?? true,
                       !store.extensionWipePending, !outside.pending else { return nil }
+                let needsNetbirdSetup = old.input.setup.netbird || old.input.setup.home.nbSignInHost != nil
+                guard !needsNetbirdSetup || !store.setupStandIn else { return nil }
                 let wanted = revision()
+                @MainActor func staleNetbird() -> Bool {
+                    guard let input = committed?.input else { return false }
+                    return !LinkPicker.netbirdAccountCurrent(input.setup, saved: store.setupStandIn ? nil : store.setup)
+                }
+                let staleGrant = LinkPicker.netbirdGrantStale(old.input.setup, saved: store.setupStandIn ? nil : store.setup)
+                let erase = eraseRequest
                 if !waitForProviders && reloadFlight.contains(wanted) { return nil }
                 let testChange = Lifecycle.testTransition(from: old.input.setup, to: wanted.setup, sameAccounts: old.accounts == store.accounts)
                 let health = !dead.isEmpty || healthAction
                 let pending = wanted != old.revision || old.interim
-                let due = Lifecycle.retryEdit(interim: old.interim, health: health, allowed: retry.allows(wanted, now: .now))
+                let due = Lifecycle.retryEdit(interim: old.interim, health: health, allowed: staleGrant || retry.allows(wanted, now: .now))
                 guard Lifecycle.mayRetryCommitted(interim: old.interim, allowed: due) else { return nil }
                 if !retrying.isEmpty && pending && !due && old.accounts != store.accounts { return nil }
                 // Only routes still on the server found dead: an earlier move may have replaced it already.
                 let moving = dead.filter { id, key in old.input.setup.route(id).flatMap { r in old.input.links[id].map { LinkPicker.serverKey(r, $0) } } == key }
                 if health { guard !moving.isEmpty || healthAction else { return nil } } else { guard (pending && due) || !retrying.isEmpty else { return nil } }
-                guard let fallback = Lifecycle.withinRunning(health: health, retrying: !retrying.isEmpty, pending: pending, due: due, blocking: old.blocking) else { return nil }
+                guard let withinRunning = Lifecycle.withinRunning(health: health, retrying: !retrying.isEmpty, pending: pending, due: due, blocking: old.blocking) else { return nil }
+                let fallback = withinRunning && !staleNetbird() && !staleGrant
                 reloadRequest += 1
                 let request = reloadRequest
                 let token = reloadFlight.begin(wanted, fallback: fallback ? old.revision : nil)
@@ -1528,18 +1637,22 @@ final class Connection {
                 // The running setup again, with the tailnet domain as accepted now: the picker then needs the same routes
                 // for websites as the compiler input (`makeInput`), which judges them by that domain.
                 let s = fallback ? Sites.withDomain(old.input.setup, of: store.setup) : wanted.setup, accounts = store.accounts
+                let nbRules = netbirdWatch.rules(for: s, saved: store.setup)
                 // Inputs read after a suspension must still be the ones this attempt was built from.
                 @MainActor func fits(_ input: Compiler.Input) -> Bool {
                     guard g == generation, request == reloadRequest, state.phase == .on, revision() == wanted, accounts == store.accounts,
-                          !store.extensionWipePending else { return false }
+                          !store.extensionWipePending, !needsNetbirdSetup || !store.setupStandIn else { return false }
                     return fallback ? input.apps == AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(s)) && input.remembered == AppCatalog.shared.remembered(Array(s.apps.keys))
                                     : Revision(input, accounts) == wanted
                 }
                 let signOut = Lifecycle.signOutChange(running: running, linked: Set(old.input.links.keys), applied: committed?.accounts, accounts: accounts)
                 if signOut == .teardown { await revokeAccounts(g); return nil }
                 let signOutRequests = owedRequests
+                let refresh = Set(nordPins).filter { !fallback && s == old.input.setup && old.accounts != nil && accounts == (old.accounts ?? [:]) && old.input.links[$0] != nil }
+                let refreshOnly = pinsOnly && !refresh.isEmpty
                 let keep = old.input.links.filter { moving[$0.key] == nil }
-                let deferred = !retrying.isEmpty && (!pending || fallback) ? blockedReasons.filter { !retrying.contains($0.key) } : [:]
+                let onlineKeep = keep.filter { !refresh.contains($0.key) }
+                let deferred = refreshOnly ? blockedReasons : (!retrying.isEmpty && (!pending || fallback) ? blockedReasons.filter { !retrying.contains($0.key) } : [:])
                 let applied = self.applied, appliedAccounts = self.appliedAccounts
                 let last = await store.lastLinks(), avoided = avoid.union(failing), ports = portStep
                 let refused = refusedAccounts.filter { accounts[$0.key] == $0.value.account }.mapValues(\.reason)
@@ -1563,7 +1676,8 @@ final class Connection {
                         var json = try compiled.get()
                         // A favourite, a rename or another sign-in changes the setup, not what the engine runs; while the
                         // tunnel holds traffic, the same configuration is applied again.
-                        let same = Lifecycle.runsAlready(same: json == lastGood && tunnel.profile == profile(input), held: committed?.held == true)
+                        let nbSignedInAgain = LinkPicker.netbirdSignedInAgain(s, committed: lastInput?.setup)
+                        let same = Lifecycle.runsAlready(same: json == lastGood && tunnel.profile == profile(input) && !nbSignedInAgain, held: committed?.held == true)
                         var keyHandoff: KeyWaitAttachment?
                         var keyEvent: UUID?
                         if Lifecycle.needsApply(signOut: signOut, sealedInterim: sealedInterim, changed: !same) {
@@ -1582,13 +1696,29 @@ final class Connection {
                                 keyHandoff = suspendKeyWait(in: session, transaction: event)
                             }
                             do {
-                                try await apply(input, json, g, persist: persist, requireDurable: Lifecycle.requiresDurable(signOut) || (revokedAction),
+                                try await apply(input, json, g, persist: persist, requireDurable: Lifecycle.requiresDurable(signOut) || revokedAction || staleNetbird(),
                                                 preserveKeyWait: keyHandoff != nil)
-                            } catch {
+                            } catch let applyError {
                                 discardKeyWaitReload(flight: token)
+                                var error = applyError
+                                let saved = store.setupStandIn ? nil : store.setup
+                                let interrupted = state.phase == .connecting && !LinkPicker.netbirdCanInstall(input.setup, saved: saved)
+                                if interrupted {
+                                    let owns = { g == self.generation && erase == self.eraseRequest && request == self.reloadRequest && !self.outside.pending && !Task.isCancelled }
+                                    guard owns() else { return }
+                                    if LinkPicker.netbirdMayRetryInstall(input.setup, saved: saved, ownsOperation: owns()) {
+                                        do {
+                                            try await retryNetbirdInstall(g, requireDurable: Lifecycle.requiresDurable(signOut) || revokedAction, while: owns)
+                                            return
+                                        } catch let retryError { error = retryError }
+                                    }
+                                    guard owns() else { return }
+                                    if TunnelControl.foreign(error) { return await teardown(error: Ownership.otherUser, stop: false, g) }
+                                }
                                 // Refused before anything changed: the engine still runs the committed config.
-                                if error is TunnelControl.Unstaged || error is CancellationError { throw error }
+                                if !interrupted && (error is TunnelControl.Unstaged || error is CancellationError) { throw error }
                                 if revokedAction { return await teardown(error: message(error, "Sign in again"), revoke: true, g) }
+                                if staleNetbird() { return await teardown(error: Self.signedOut, revoke: true, stop: !TunnelControl.foreign(error), g) }
                                 guard g == generation else { return }
                                 if TunnelControl.foreign(error) { throw error }
                                 if Lifecycle.revokeAfterApplyFailure(signOut, revokes: revokes()) { return await revokeAccounts(g) }
@@ -1598,10 +1728,10 @@ final class Connection {
                                 }
                                 let shown = state.error
                                 let restricts = LinkPicker.restricts(from: recovery.input.setup, to: s)
-                                let replacingRemovedHop = removedPins.hasAppliedRemovedNativeEntry(in: recovery.input)
+                                let replacingRemovedPin = removedPins.appliedRemovedPins(in: recovery.input)
                                 let steps = Lifecycle.recovery(blocking: recovery.blocking, restricts: restricts, testChange: testChange)
                                 let recovered = await recover(recovery.input, recovery.accounts, blocking: recovery.blocking, steps: steps,
-                                                              interim: recovery.interim, keepOnFailure: replacingRemovedHop, error: error, g)
+                                                              interim: recovery.interim, keepOnFailure: replacingRemovedPin, error: error, g)
                                 guard g == generation, state.phase == .on else { return }
                                 if recovered == .unreplaced { return retryRemovalInstall(wanted, error) }
                                 // Everything blocked is never quiet: whoever asked, it is said.
@@ -1626,6 +1756,9 @@ final class Connection {
                                 if fits(input) { await armOnDemand(input.setup.prefs.alwaysOn, durable: true, g) }
                             }
                         }
+                        if !LinkPicker.netbirdAccountCurrent(input.setup, saved: store.setupStandIn ? nil : store.setup) {
+                            return await teardown(error: Self.signedOut, revoke: true, g)
+                        }
                         // What runs is recorded even when overtaken: the operation that overtook this one reads it.
                         commit(input, json, accounts, interim: interim)
                         guard g == generation else { return }
@@ -1633,7 +1766,9 @@ final class Connection {
                         state.servers = runningServers
                         syncAutoTcp()
                         state.blocked = picked.blocked.mapValues(\.text)
-                        scheduleRoutes(picked.blocked, revision: fallback ? old.revision : wanted, attempted: retrying)
+                        if LinkPicker.renewBlockedRetry(refreshOnly, blockedReasons, picked.blocked) {
+                            scheduleRoutes(picked.blocked, revision: fallback ? old.revision : wanted, attempted: retrying)
+                        }
                         if !interim && !fallback && !testChange { retry.clear(); state.error = nil }
                         if let event = keyEvent {
                             // Consume only the URL event this exact install claimed, including on an uncertain confirmation.
@@ -1655,6 +1790,7 @@ final class Connection {
                         // A route lost its account: never keep running a config holding those credentials, and never let
                         // on-demand bring it back from the extension's sealed copy.
                         if revokedAction { return await teardown(error: message(error, "Sign in again"), revoke: true, g) }
+                        if staleNetbird() { return await teardown(error: Self.signedOut, revoke: true, stop: !TunnelControl.foreign(error), g) }
                         if revokes(), TunnelControl.foreign(error) { return await teardown(error: Ownership.otherUser, stop: false, g) }
                         if revokes() { return await teardown(error: error is AuthError ? message(error, "Sign in again") : Self.signedOut, revoke: true, g) }
                         if !retrying.isEmpty, !pending || fallback, let blocked = error as? BlockedPick {
@@ -1668,7 +1804,7 @@ final class Connection {
                         let shown = state.error
                         if !TunnelControl.foreign(error) {
                             let restricts = LinkPicker.restricts(from: recovery.input.setup, to: s)
-                            if let steps = Lifecycle.removedEntryRecovery(appliedHopRemoved: removedPins.hasAppliedRemovedNativeEntry(in: recovery.input),
+                            if let steps = Lifecycle.removedEntryRecovery(appliedHopRemoved: removedPins.appliedRemovedPins(in: recovery.input),
                                                                           blocking: recovery.blocking, restricts: restricts, testChange: testChange) {
                                 reblocked = await recover(recovery.input, recovery.accounts, blocking: recovery.blocking, steps: steps,
                                                             interim: recovery.interim, keepOnFailure: true, error: error, g)
@@ -1689,11 +1825,11 @@ final class Connection {
                 }
                 // Install the new app rules from local links before asking any provider. Missing routes reject traffic.
                 if LinkPicker.needsInterim(from: old.input.setup, to: s, revoking: signOut == .replace || revokedAction,
-                                           suffixes: (old.input.tsSuffix, store.tsSuffix)) {  // `makeInput` hands the engine `store.tsSuffix`
+                                           suffixes: (old.input.tsSuffix, store.tsSuffix)) || staleNetbird() || staleGrant {  // `makeInput` hands the engine `store.tsSuffix`
                     do {
                         let ready = try await LinkPicker.pick(s, keep: keep, applied: applied, appliedAccounts: appliedAccounts,
                             accounts: accounts, last: last, avoid: avoided, refused: refused, gone: gone, deferred: deferred, portStep: ports,
-                            offline: true, providers: Providers.get)
+                            offline: true, offeredNetbirdExits: nbRules.offered, providers: Providers.get)
                         await install(.success(ready), interim: true)
                     } catch { await install(.failure(error), interim: true) }
                     guard installed, let committed else { return nil }
@@ -1711,18 +1847,27 @@ final class Connection {
                     let result: Result<LinkPicker.Result, Error>
                     do {
                         result = .success(try await self.lookUp(wanted) {
-                            try await LinkPicker.pick(s, keep: keep, applied: applied, appliedAccounts: appliedAccounts,
+                            try await LinkPicker.pick(s, keep: onlineKeep, applied: applied, appliedAccounts: appliedAccounts,
                                 accounts: accounts, last: last, avoid: avoided, refused: refused, gone: gone, deferred: deferred,
-                                portStep: ports, providers: Providers.get)
+                                portStep: ports, offeredNetbirdExits: nbRules.offered, providers: Providers.get)
                         })
                     } catch { result = .failure(error) }
                     do {
                         try await self.exclusive {
                             guard fits(prepared), self.commits == expectedCommits, !self.outside.pending else { return }
-                            let accepted = result.flatMap { picked in
-                                Result { try self.acceptPick(picked, setup: s, accounts: accounts, allowBlocked: revokedAction) }
+                            do {
+                                let picked = try result.get()
+                                if refreshOnly && refresh.allSatisfy({ LinkPicker.samePeer(picked.links[$0], self.links[$0]) }) { return }
+                                let netbirdChanged = nbRules.offered != old.input.offeredNetbirdExits || s.home.nbRefused != old.input.setup.home.nbRefused
+                                let holdsNetbirdExit = netbirdChanged && picked.blocked.keys.contains { s.route($0)?.nbExit != nil }
+                                // Also on every later change while the sign-in is refused: the new one goes through this engine.
+                                let waitsForExit = !LinkPicker.heldNetbirdExits(picked.blocked, in: s).isEmpty
+                                let accepted = try self.acceptPick(picked, setup: s, accounts: accounts,
+                                    allowBlocked: revokedAction || staleNetbird() || holdsNetbirdExit || waitsForExit)
+                                await install(.success(accepted), interim: false)
+                            } catch {
+                                await install(.failure(error), interim: false)
                             }
-                            await install(accepted, interim: false)
                         }
                     } catch is CancellationError {} catch { self.state.error = self.message(error, "Change not applied") }
                 }
@@ -1734,6 +1879,29 @@ final class Connection {
                 reloadWork = Task { await lookupWork() }
             }
         } catch is CancellationError {} catch { state.error = message(error, "Change not applied") }
+    }
+
+    /// The stopped tunnel still belongs to this reload. Try the saved setup once before its ordinary recovery.
+    private func retryNetbirdInstall(_ g: Int, requireDurable: Bool, while owns: () -> Bool) async throws {
+        let wanted = revision(), s = wanted.setup, accounts = wanted.accounts
+        let picked = try await pickLinks(s, accounts: accounts)
+        guard owns(), wanted == revision(), !store.setupStandIn else { throw Fail("NetBird settings changed") }
+        let input = makeInput(s, picked.links, blocked: Set(picked.blocked.keys), probe: newProbe())
+        let json = try await Self.compile(input).get()
+        guard owns(), current(input, accounts), !store.setupStandIn else { throw Fail("NetBird settings changed") }
+        let persist = s.testing.isEmpty
+        let stale = lastInput.map { !LinkPicker.netbirdAccountCurrent($0.setup, saved: store.setup) } ?? false
+        try await apply(input, json, g, persist: persist, requireDurable: requireDurable || stale)
+        guard owns() else { return }
+        commit(input, json, accounts)
+        state.phase = .on
+        state.servers = runningServers
+        state.blocked = picked.blocked.mapValues(\.text)
+        state.error = nil
+        retry.clear()
+        scheduleRoutes(picked.blocked, revision: revision())
+        syncAutoTcp()
+        watchTailscale()
     }
 
     private func finishReload(_ token: UUID, _ g: Int) {
@@ -1804,12 +1972,12 @@ final class Connection {
     }
     static let gaveUp = "unbraid stopped the VPN so your Mac stays online. Connect again to try once more."
 
-    /// Installing the block can be retried even though a route on a removed entry cannot.
+    /// Installing the block can be retried even though a route using a removed pin cannot.
     private func retryRemovalInstall(_ wanted: Revision, _ error: Error) {
         watchTailscale()
         state.error = message(error, "Could not block VPN apps")
         if let wait = retry.failed(wanted, disrupted: false, blocking: true, now: .now) {
-            wakeAfter(wait, removingNativeEntry: true)
+            wakeAfter(wait, removingPin: true)
         }
     }
 
@@ -1844,6 +2012,13 @@ final class Connection {
             await self.connect()
         }
     }
+    /// A connect nobody asked for: one that fails is named in a diagnostics report.
+    private func connectUnasked(_ why: Diagnostics.Restart) async {
+        await connect()
+        if state.phase != .on, state.error != nil { Diagnostics.noteRestart(why) }
+    }
+    /// The routes without a tunnel for want of a sign-in, for a diagnostics report.
+    var needingSignIn: Set<String> { Set(blockedReasons.filter { $0.value.needsSignIn && state.blocked[$0.key] != nil }.keys) }
     private static let locked = "unbraid can't read its keychain right now, so it can't use your setup yet. Unlock the keychain, then try again."
     static let newer = "These settings were saved by a newer unbraid. Update unbraid to use them, or start fresh."
 
@@ -1852,14 +2027,14 @@ final class Connection {
     }
 
     /// Reconciliation again once a failed change is due.
-    private func wakeAfter(_ wait: Duration, removingNativeEntry: Bool = false) {
+    private func wakeAfter(_ wait: Duration, removingPin: Bool = false) {
         wake?.cancel()
         let g = generation
         wake = Task {
             do { try await Task.sleep(for: wait) } catch { return }
             guard g == generation else { return }
             wake = nil
-            if removingNativeEntry && removedPins.hasAppliedRemovedNativeEntry(in: committed?.input) {
+            if removingPin && removedPins.appliedRemovedPins(in: committed?.input) {
                 await reload(healthAction: true, waitForProviders: false)
             } else {
                 await reconcile()
@@ -1902,6 +2077,7 @@ final class Connection {
         // Before anything waits: the setup this configuration was built from, as it is now.
         let setupStamp = stamp(for: input.setup)
         engineChanges += 1
+        stopNetbirdWatch()
         #if DEBUG
         let json = DebugHooks.engineConfig(json)
         #endif
@@ -1909,12 +2085,13 @@ final class Connection {
         let request = since ?? eraseRequest
         // Checked right before each step that starts or swaps an engine (staging and the erase wait).
         let ping = try Compiler.PingPermission(input)
+        let currentSetup = { self.store.setupStandIn ? nil : self.store.setup }
         let ownsChange = {
             g == self.generation && request == self.eraseRequest
+                && LinkPicker.netbirdCanInstall(input.setup, saved: currentSetup())
                 && (!replayingPrevious || self.store.setupStandIn
                     || LinkPicker.canReplayLocalDNS(input.protectedScope, replaying: input.setup, saved: self.store.setup))
         }
-        let currentSetup = { self.store.setupStandIn ? nil : self.store.setup }
         let wanted = { ownsChange() && ping.allows(currentSetup()) }
         func check() throws { try ping.check(currentSetup(), ownsChange: ownsChange()) }
         // Its status callback runs first: a stop since an earlier change's restart came up (one this change is about to
@@ -1922,8 +2099,12 @@ final class Connection {
         try await tunnel.initialize()
         try check()
         let search = searched ?? search(input)
-        let safeSeal = persist ? try Compiler.unattended(input).map(Compiler.compile) : nil
+        var unattended = persist ? Compiler.unattended(input) : nil
+        if persist { unattended = Compiler.withoutSignIn(unattended ?? input) ?? unattended }
+        let safeSeal = try unattended.map(Compiler.compile)
         let stagePersist = persist && safeSeal == nil
+        // What the extension runs once what a sign-in let out has to go back and this app can't see to it.
+        let back = try Compiler.withoutSignIn(input).map(Compiler.compile)
         func durableSeal(_ durable: Bool) async throws -> Bool {
             if ownsChange() { try check() }
             guard let safeSeal else { return durable }
@@ -1948,16 +2129,24 @@ final class Connection {
         // An erase still pending: never reload the running engine in place, restart it so the erase comes first.
         if tunnel.status == .connected, previous?.routing == target.routing, !store.extensionWipePending {
             // Seamless: the phase stays as it is, so statistics keep their session and the dock doesn't flash Cancel.
-            let appliedDurable = try await tunnel.reload(config: json, persist: stagePersist, search: search, setup: setupStamp, while: wanted) { told($0.revision) }
+            // An app that starts and finds its own setup running restarts nothing.
+            let kept = takeover ? await tunnel.keep(config: json, persist: stagePersist, search: search, setup: setupStamp) : nil
+            if kept != nil { try check(); Log.info("takeover: what runs is kept") }
+            let appliedDurable = if let kept { kept } else {
+                try await tunnel.reload(config: json, back: back, persist: stagePersist, search: search, setup: setupStamp, while: wanted) { told($0.revision) }
+            }
             let durable = try await durableSeal(appliedDurable)
-            if json != (persist ? lastGood : (pausedJSON ?? lastGood)) { recordRun { $0.freshEngine() } }
+            if kept == nil, json != (persist ? lastGood : (pausedJSON ?? lastGood))
+                || LinkPicker.netbirdSignedInAgain(input.setup, committed: lastInput?.setup) {
+                recordRun { $0.freshEngine() }
+            }
             if persist { sealed(durable ? input.setup : nil, linked: Set(input.links.keys)) }
             if persist { await armOnDemand(target.onDemand, durable: durable, g, while: wanted) }
             if requireDurable && !durable { throw Fail("The tunnel couldn't save its configuration") }
         } else {
             // Checked and held by the extension before anything stops: one that can't be reached (not approved, being
             // replaced) leaves the running tunnel alone.
-            let staged = try await tunnel.stage(json, persist: stagePersist, search: search, setup: setupStamp)
+            let staged = try await tunnel.stage(json, back: back, persist: stagePersist, search: search, setup: setupStamp)
             try check()
             told(staged.revision)
             // Staging waits too: a takeover whose tunnel was stopped meanwhile starts nothing.
@@ -1988,7 +2177,7 @@ final class Connection {
                 var staged = staged
                 if erasing {
                     // The tunnel has stopped by now: a failure here is no longer "nothing changed".
-                    do { staged = try await tunnel.stage(json, persist: stagePersist, search: search, setup: setupStamp) } catch let u as TunnelControl.Unstaged {
+                    do { staged = try await tunnel.stage(json, back: back, persist: stagePersist, search: search, setup: setupStamp) } catch let u as TunnelControl.Unstaged {
                         throw u.foreign ? TunnelControl.Foreign() : Fail(u.errorDescription ?? "")
                     }
                 }
@@ -2027,6 +2216,7 @@ final class Connection {
         }
         // The engine may have answered after withdrawal. Treat this as a failed apply so the
         // recovery path installs the stricter rules instead of recording the old grant as current.
+        guard LinkPicker.netbirdCanInstall(input.setup, saved: currentSetup()) else { throw Fail("NetBird settings changed") }
         if ownsChange() { try check() }
         guard tunnel.status == .connected else {
             if reached { _ = tunnel.refreshStatus() }
@@ -2603,6 +2793,16 @@ final class Connection {
                 }
                 input.probe = newProbe()
                 input.tsLoginPending = input.tsLoginPending && tsLoginPending
+                if LinkPicker.netbirdGrantStale(input.setup, saved: store.setupStandIn ? nil : store.setup) {
+                    input.setup.home.nbSignInHost = nil
+                    input.setup.home.nbSignInApp = nil
+                    input.nbSignInBrowser = nil
+                }
+                if input.signInBrowser != signInRule { input.signInBrowser = nil }
+                if input.setup.netbird {
+                    let rules = netbirdWatch.rules(for: input.setup, saved: store.setup)
+                    if rules.hasReport { rules.write(to: &input) }
+                }
                 // Never restore permission from an interim copy or an unreadable or superseded setup.
                 input.holdDirectPing = input.holdDirectPing || interim || store.setupStandIn || input.setup != store.setup
                 // Never a plainer recovery: a tunnel that ran plain for a provider whose page asks for a disguise now
@@ -2612,7 +2812,7 @@ final class Connection {
                     let routes = input.setup.activeRoutes(tailnet: input.websiteDomain)
                     input.blocked.formUnion(LinkPicker.plainRoutes(saved: store.setup, links: input.links, replaying: routes, installedSetup: input.setup))
                 }
-                let removedEntries = removedPins.holdRemovedNativeEntries(in: &input)
+                let removedEntries = removedPins.holdRemovedPins(in: &input)
                 let json = try await Self.compile(input).get()
                 guard g == generation else { return .off }
                 // A sign-out meanwhile (a partial one bumps no generation): a route holding its account never comes back.
@@ -2623,6 +2823,10 @@ final class Connection {
                 try await Task {
                     try await self.apply(input, json, g, persist: current, since: request, takeover: takeover, replayingPrevious: true)
                 }.value
+                guard LinkPicker.netbirdAccountCurrent(input.setup, saved: store.setupStandIn ? nil : store.setup) else {
+                    await teardown(error: Self.signedOut, revoke: true, g)
+                    return .off
+                }
                 commit(input, json, accounts, interim: interim)
                 guard g == generation else { return .restored }
                 // A partial sign-out that landed while the previous rules went back in (it bumps no generation): ended as
@@ -2656,6 +2860,10 @@ final class Connection {
         }
         // Nothing left to try because an account was signed out meanwhile: stopped as a sign-out is, so Connect on Demand
         // can't start the copy that holds it again.
+        if let old, !LinkPicker.netbirdAccountCurrent(old.setup, saved: store.setupStandIn ? nil : store.setup) {
+            await teardown(error: Self.signedOut, revoke: true, g)
+            return .off
+        }
         if revoked { await revokeAccounts(applied: accounts, g); return .off }
         // While blocking, a tunnel still up is held rather than stopped: its engine down, it lets nothing out, where a stop
         // would let VPN apps out without the VPN. The caller tries the setup again (`failed`, `Committed.held`).
@@ -2759,7 +2967,8 @@ final class Connection {
             recordRun { $0.committed(revision: RunState.revision(s), setup: s, fresh: true, interim: interim) }
         }
         if !blocking && !interim && input.setup.testing.isEmpty {
-            Running.save(.init(setup: s, links: links, accounts: accounts.map(Running.fingerprints))) { [weak self] in
+            let probe = input.probe.map { Running.Probe(port: $0.port, password: $0.password) }
+            Running.save(.init(setup: s, links: links, accounts: accounts.map(Running.fingerprints), probe: probe, tsPort: input.tsPort)) { [weak self] in
                 Task { await self?.settleOwed() }
             }
             Running.blocker(nil)
@@ -2797,6 +3006,7 @@ final class Connection {
         engineChanges += 1
         changes.stop()
         healthWatch?.cancel(); healthWatch = nil
+        stopNetbirdWatch()
         closeTailscaleWatch()
         wake?.cancel(); wake = nil
         committed = nil
@@ -2864,10 +3074,34 @@ final class Connection {
                 }
                 try Task.checkCancellation()
                 guard timer == resumeGeneration, store.pause != nil else { return }
+                if await staysPaused() { return }
+                try Task.checkCancellation()
+                guard timer == resumeGeneration, store.pause != nil else { return }
                 resume = nil
-                await connect()
+                await connectUnasked(.resume)
             } catch {}
         }
+    }
+
+    /// Another VPN app came on during a pause that holds no tunnel: connecting by itself would turn it off, so the pause
+    /// stays until the user resumes, with the reason. A pause with a tunnel (for blocked apps) is ended by macOS then.
+    /// In turn with the engine changes: one being made for a blocked app would put the old deadline back.
+    private func staysPaused() async -> Bool {
+        (try? await exclusive { await self.keepPaused() }) ?? false
+    }
+
+    private func keepPaused() async -> Bool {
+        let g = generation
+        guard state.phase == .paused, pausedInput == nil, let pause = store.pause, vpnsBeforePause != nil else { return false }
+        let now = await OtherVpn.running()
+        guard !Task.isCancelled, g == generation, state.phase == .paused, pausedInput == nil, store.pause?.since == pause.since,
+              OtherVpn.tookOver(before: vpnsBeforePause, now: now) else { return false }
+        store.pause = (nil, pause.since, nil, nil)
+        state.pausedUntil = nil
+        state.error = Lifecycle.otherVpnText
+        cancelResume()   // the timer may be waiting behind a quit's check, and would resume after it
+        Log.info("pause: another VPN is on, not resumed")
+        return true
     }
 
     /// One engine change at a time; cancelled waiters leave the queue without running their operation.
@@ -2900,6 +3134,78 @@ final class Connection {
 
     // MARK: Watching
 
+    private func netbirdContext() -> NetbirdWatch.Context? {
+        let saved = store.setup
+        guard !enrolmentSuspended, !store.setupStandIn, !store.extensionWipePending, let current = committed,
+              current.input.setup.home.netbird || current.routing?.tags.values.contains(Compiler.nbTag) == true
+                || Compiler.waitsForNetbirdExit(current.input.setup,
+                    chosen: Compiler.netbirdExitChoice(current.input.setup, current.input.setup.activeRoutes(tailnet: current.input.websiteDomain)),
+                    offered: current.input.offeredNetbirdExits),
+              !NetbirdSignIn.shared.signingOut,
+              let ask = NbStatus.ask(on: state.phase == .on, paused: store.pause != nil,
+                  owner: tunnel.status == .connected && !current.held && !current.blocking,
+                  engine: profileSwitchEngine, generation: engineChanges, running: current.input.setup, saved: saved) else { return nil }
+        let changing = busy || lookup != nil || reloadFlight.contains(revision()) || reloadFlight.contains(current.revision)
+        let canChange = !changing && saved.pendingSwitch == nil && testingOwner.token == nil
+            && current.input.setup.testing.isEmpty && !SpeedTest.shared.testing
+        return .init(ask: ask, running: current.input, saved: saved, canChange: canChange)
+    }
+
+    func refreshNetbirdWatch() {
+        netbirdWatch.follow(account: store.setup.home.nbAccount, context: { [weak self] in self?.netbirdContext() },
+                            show: { [weak self] in self?.showNetbird($0) }, changed: { [weak self] in self?.netbirdChanged($0) })
+    }
+
+    private func stopNetbirdWatch() { netbirdWatch.stop { [weak self] in self?.showNetbird($0) } }
+    private func showNetbird(_ status: NbStatus?) { recordRun { $0.netbirdStatus(status) } }
+
+    private func netbirdChanged(_ change: NbStatus.Change) {
+        guard netbirdContext()?.ask == change.ask, store.setup.home == change.before, var current = committed else { return }
+        if change.before != change.after {
+            var remembered = current.input
+            change.remember(in: &remembered)
+            if remembered.setup != current.input.setup {
+                current.input = remembered
+                current.revision = Revision(remembered, current.accounts ?? store.accounts)
+                if let json = try? Compiler.compile(remembered) { current.json = json }
+                committed = current
+                if change.before.nbSetupKey != change.after.nbSetupKey {
+                    let probe = remembered.probe.map { Running.Probe(port: $0.port, password: $0.password) }
+                    Running.save(.init(setup: remembered.setup, links: remembered.links, accounts: current.accounts.map(Running.fingerprints), probe: probe, tsPort: remembered.tsPort))
+                }
+            }
+            store.update { if !store.setupStandIn, $0.home == change.before { $0.home = change.after } }
+            if change.before.nbSetupKey != change.after.nbSetupKey, store.setup.home == change.after {
+                let g = generation, version = commits
+                Task { try await exclusive { await resealNetbirdRegistration(g, version: version) } }
+            }
+        }
+        if change.reload { Task { if netbirdContext()?.canChange == true { await reconcile() } } }
+    }
+
+    private func resealNetbirdRegistration(_ g: Int, version: Int) async {
+        guard let current = committed, current.input.setup.netbird, current.input.setup.testing.isEmpty,
+              current.accounts == store.accounts else { return }
+        let input = current.input, stamp = store.setupStamp
+        func still() -> Bool {
+            g == generation && commits == version && state.phase == .on && tunnel.status == .connected
+                && !store.setupStandIn && !store.extensionWipePending && !outside.pending && stamp == store.setupStamp
+                && input.setup.operationalTailscaleName == store.setup.operationalTailscaleName
+        }
+        guard still() else { return }
+        let unattended = Compiler.unattended(input) ?? input
+        guard let json = try? Compiler.compile(Compiler.withoutSignIn(unattended) ?? unattended), await Running.unsealed(), still() else { return }
+        do {
+            _ = try await tunnel.seal(json, search: search(input), setup: stamp)
+            guard still() else { return }
+            sealed(input.setup, linked: Set(input.links.keys))
+            await armOnDemand(input.setup.prefs.alwaysOn, durable: true, g, while: still)
+        } catch {
+            guard still() else { return }
+            if (error as? TunnelControl.Unsealed)?.withdrawn == true { await armOnDemand(input.setup.prefs.alwaysOn, durable: false, g, while: still) }
+        }
+    }
+
     private func startWatching(keyWait: KeyWaitAttachment? = nil) {
         healthWatch?.cancel(); healthWatch = nil
         changes.start()
@@ -2911,6 +3217,7 @@ final class Connection {
     /// `reload` and `reconcilePause` retain their generation checks, share the engine's exclusive queue, and decide again
     /// there whether a change is still due.
     private func reconcile() async {
+        refreshNetbirdWatch()
         // A scan that found an app changes no setup and no stamp, and the note (`noteSetup`) names every app: without this
         // the extension would keep a fallback that lets the new one out Direct on an unattended start.
         noteSetup()
@@ -3042,23 +3349,33 @@ final class Connection {
     private var idleHoldAt: ContinuousClock.Instant?
     private let launchedAt = ContinuousClock.now
 
+    private var healthRound: HealthRound { .init(engine: engineEpoch, resets: healthReset, speedTests: SpeedTest.shared.tests) }
+    /// Asked after every wait in a round of checks: does what it found still count?
+    private func stands(_ round: HealthRound) -> Bool { round.stands(healthRound, on: state.phase == .on, testing: SpeedTest.shared.testing) }
+
     /// Checks provider tunnels in rounds; only results from the same engine and network count.
     private func watchHealth() async {
         var plan = HealthSchedule()
-        var basis = (runIdentity.engineStarts, healthReset)
+        var basis = HealthSchedule.Basis(engine: runIdentity.engineStarts, resets: healthReset, sleeps: healthSleeps)
+        var choices: [String: (String, String?)] = [:]
         while !Task.isCancelled {
             do { try await Task.sleep(for: .seconds(1)) } catch { return }
-            let current = (runIdentity.engineStarts, healthReset)
+            let current = HealthSchedule.Basis(engine: runIdentity.engineStarts, resets: healthReset, sleeps: healthSleeps)
             if current != basis {
+                let slept = current.onlySlept(since: basis)
                 basis = current
-                plan.restart(now: .now)
-                if !state.dropping.isEmpty { state.dropping = [] }
-                if !state.silent.isEmpty { state.silent = [] }
-                forgetAnswers()
+                plan.restart(now: .now, slept: slept)
+                if !slept {
+                    if !state.dropping.isEmpty { state.dropping = [] }
+                    if !state.silent.isEmpty { state.silent = [] }
+                    forgetAnswers()
+                }
                 failing.removeAll()
             }
             guard state.phase == .on, !SpeedTest.shared.testing, let setup = running else { continue }
             let exits = healthExits()
+            let changed = HealthSchedule.changedProviderOrProtocol(setup, groups: exits.mapValues { Array($0.keys) }, previous: &choices)
+            if !changed.isEmpty { plan.changed(changed) }
             // A route whose checks were turned off, or that left the setup, is no longer said to be silent: nothing
             // would ever say it answers again.
             let watched = Set(exits.values.flatMap(\.keys))
@@ -3084,7 +3401,7 @@ final class Connection {
                 if regular { _ = plan.finish([:], regular: true, now: .now, draw: Double.random(in: HealthSchedule.every)) }
                 continue
             }
-            let c = commits, t = SpeedTest.shared.tests, epoch = engineEpoch, reset = healthReset
+            let c = commits, round = healthRound
             let endpoint = probe, dns = routing?.probeDNS ?? [:]
             var answers: [String: Bool] = [:]
             // In a random order, each after a random wait: checks of different exits don't go out together, so whoever
@@ -3104,13 +3421,12 @@ final class Connection {
                     for await (id, ok) in group { answers[id] = ok }
                 }
             }
-            guard !Task.isCancelled, state.phase == .on, commits == c, engineEpoch == epoch, healthReset == reset,
-                  SpeedTest.shared.tests == t, !SpeedTest.shared.testing else { continue }
+            guard !Task.isCancelled, stands(round) else { continue }
             if answers.values.contains(false) {
                 let engine = await tunnel.revisions(timeout: 3)
-                guard commits == c, engineEpoch == epoch, healthReset == reset, state.phase == .on,
-                      let engine, !engine.foreign, engine.running != nil else { continue }
+                guard stands(round), let engine, !engine.foreign, engine.running != nil else { continue }
             }
+            healthChecked = .now
             let deadTags = plan.finish(answers, regular: regular, now: .now, draw: Double.random(in: HealthSchedule.every), networkUp: networkUp)
             // Servers to avoid when picking again: providers' only. An own server is no provider's, and its name could
             // read like one of theirs.
@@ -3140,8 +3456,8 @@ final class Connection {
                 }
                 if removed { revoked[p] = account }
             }
-            guard !Task.isCancelled, state.phase == .on, commits == c, engineEpoch == epoch, healthReset == reset,
-                  store.accounts == accounts else { continue }
+            // Never move a route under a speed test that started meanwhile: the next round looks again.
+            guard !Task.isCancelled, stands(round), store.accounts == accounts else { continue }
             for (p, account) in revoked {
                 let name = Providers.get(p)?.name ?? p
                 refusedAccounts[p] = (account, .removed(name))
@@ -3175,8 +3491,11 @@ final class Connection {
                 if route.movable { moved[id] = LinkPicker.serverKey(route, link) }
             }
             for (key, next) in stepped { portStep[key] = max(portStep[key] ?? 0, next) }
-            if !moved.isEmpty || !stepped.isEmpty || !revoked.isEmpty || switched {
-                await reload(dead: moved, avoid: Set(moved.values), checked: c, healthAction: true, revokedAction: !revoked.isEmpty)
+            let nordPins = LinkPicker.nordPinsToRefresh(setup, links, routeIds)
+            if !moved.isEmpty || !stepped.isEmpty || !revoked.isEmpty || switched || !nordPins.isEmpty {
+                let pinsOnly = !nordPins.isEmpty && moved.isEmpty && stepped.isEmpty && !switched && revoked.isEmpty
+                await reload(dead: moved, avoid: Set(moved.values), checked: c, nordPins: nordPins, pinsOnly: pinsOnly,
+                             healthAction: true, revokedAction: !revoked.isEmpty)
             }
         }
     }
@@ -3192,8 +3511,7 @@ final class Connection {
         if now != state.answering { state.answering = now }
     }
 
-    /// The network, the Mac's sleep or the engine changed: no earlier answer says anything about now.
-    /// Try Again on a route that doesn't answer: the checks start over now, as after the Mac wakes, so it is said to be
+    /// Try Again on a route that doesn't answer: the checks start over now, so it is said to be
     /// silent again only if it still doesn't answer. Nothing in the engine changes.
     func checkAgain() {
         healthReset += 1
@@ -3201,6 +3519,7 @@ final class Connection {
         forgetAnswers()
     }
 
+    /// The network or the engine changed, or the Mac slept for long: no earlier answer says anything about now.
     private func forgetAnswers() {
         passedChecks.removeAll()
         if !state.answering.isEmpty { state.answering = [] }
@@ -3242,6 +3561,7 @@ final class Connection {
     }
 
     private func watchTailscale(keyWait attachment: KeyWaitAttachment? = nil) {
+        refreshNetbirdWatch()
         guard state.phase == .on, routing?.tailscale == true else {
             if tsWatch != nil || tsRetry != nil { closeTailscaleWatch() }
             forgetTailscaleState()
@@ -3252,6 +3572,7 @@ final class Connection {
         guard tsWatch == nil, tsRetry == nil else { return }
         tsGeneration += 1
         let g = tsGeneration, epoch = tsDirectory.epoch
+        let account = running?.home.tsAccount
         let dnsRun = currentTailnetDNSRun()
         if let attachment { attachKeyWait(attachment) }
         // Refused, unanswered or dropped (the connection, or the extension's own subscription to the engine): closed and
@@ -3269,7 +3590,8 @@ final class Connection {
         // Preserve the subscription's order. A directory can immediately follow its Running status.
         let handler = TailscaleHandler({ [weak self] u in
             DispatchQueue.main.async {
-                guard let self, g == self.tsGeneration, self.state.phase == .on else { return }
+                guard let self, g == self.tsGeneration, self.state.phase == .on,
+                      self.store.setup.home.tsAccount == account, self.running?.home.tsAccount == account else { return }
                 if u.backendState == "NeedsLogin" || u.backendState == "NeedsMachineAuth",
                    let run = TsDns.Publication.Run.forWatch(g, openedWith: dnsRun, current: self.currentTailnetDNSRun) {
                     self.publishTailnetDNS(nil, backendState: u.backendState, from: run)
@@ -3278,10 +3600,12 @@ final class Connection {
             }
         }, devices: { [weak self] devices in
             DispatchQueue.main.async {
-                guard let self, g == self.tsGeneration else { return }
+                guard let self, g == self.tsGeneration, self.store.setup.home.tsAccount == account,
+                      self.running?.home.tsAccount == account else { return }
                 let running = self.state.phase == .on && self.tsStatus?.state == "Running" &&
                     self.routing?.tailscale == true && !self.store.extensionWipePending
                 self.tsDirectory.receive(devices, epoch: epoch, running: running)
+                self.noteSignInEnd()
             }
         }, dns: { [weak self] report in
             DispatchQueue.main.async {
@@ -3296,7 +3620,7 @@ final class Connection {
 
     private func currentTailnetDNSRun() -> TsDns.Publication.Run? {
         guard tunnel.status == .connected, profileSwitchEngine != nil, routing?.tailscale == true,
-              !store.setupStandIn, !store.extensionWipePending, let runningHome = running?.home else { return nil }
+              !store.setupStandIn, !store.extensionWipePending, let runningHome = running?.home, runningHome.tsAccount == store.setup.home.tsAccount else { return nil }
         // The engine's configuration, not the commit count: a rename or a favourite commits again without touching the
         // engine, and must not orphan the open watch's witness (its DNS reports would then be dropped).
         return .init(start: committed?.json.hashValue ?? 0, watch: tsGeneration, credentials: store.tailnetDNSIdentity,
@@ -3365,7 +3689,12 @@ final class Connection {
     /// that is listed under another address is known to be wrong.
     private func offRoute(_ u: TailscaleUpdate) -> Bool {
         guard let routing else { return false }
-        switch Lifecycle.offRoute(tailscale: routing.tailscale, exit: routing.tsExit, used: u.exitNode, nodes: u.nodes.map { ($0.id, $0.ip) },
+        // A device saved by its IPv6 address or by name goes by the listed one here.
+        let exit = routing.tsExit.map { saved in
+            let named = TsTestRecovery.target(saved, u.nodes.map { ($0.id, $0.ip, $0.name) }, dns: Dictionary(u.nodes.map { ($0.id, $0.dns) }) { $1 })
+            return u.nodes.first { $0.isExit(saved) || $0.id == named }?.ip ?? saved
+        }
+        switch Lifecycle.offRoute(tailscale: routing.tailscale, exit: exit, used: u.exitNode, nodes: u.nodes.map { ($0.id, $0.ip) },
                                   repairedAt: tsRepairedAt, now: .now) {
         case .fine: return false
         case .repair:
@@ -3402,8 +3731,8 @@ final class Connection {
     }
 
     private func currentEnrolmentOwner() -> EnrolmentOwner? {
-        guard !enrolmentSuspended, state.phase == .on, routing?.tailscale == true,
-              !store.extensionWipePending, !store.setupStandIn else { return nil }
+        guard !enrolmentSuspended, state.phase == .on, routing?.tailscale == true, running?.home.tsAccount == store.setup.home.tsAccount,
+              !store.extensionWipePending, store.retiringErase == nil, !store.setupStandIn else { return nil }
         return EnrolmentOwner(watch: tsGeneration, operation: generation, identity: store.tailscaleTimerIdentity, session: state.since)
     }
 
@@ -3467,7 +3796,7 @@ final class Connection {
             return
         }
         let control = store.setup.home.tsControlUrl
-        guard sealed.home.tsEnrolled == check.id, TsLogin.sameServer(sealed.home.tsControlUrl, control) else { return }
+        guard sealed.home.tsAccount == store.setup.home.tsAccount, sealed.home.tsEnrolled == check.id, TsLogin.sameServer(sealed.home.tsControlUrl, control) else { return }
         store.update {
             // Store may reload held files before calling this closure.
             guard still() else { return }
@@ -3508,7 +3837,7 @@ final class Connection {
     }
 
     /// Shown only while it is current: a status nothing updates any more is no status.
-    private func forgetTailscaleState() {
+    func forgetTailscaleState() {
         clearEnrolmentChecks()
         clearTailscaleDevices()
         tsStatus = nil
@@ -3522,10 +3851,99 @@ final class Connection {
     @ObservationIgnored private var tsBrowserChallenge = UUID()
 
     func browserOpenContext(for url: String) -> TsLogin.BrowserOpen? {
-        guard state.phase == .on, routing?.tailscale == true, !store.extensionWipePending, !store.setupStandIn,
+        guard running?.home.tsAccount == store.setup.home.tsAccount, state.phase == .on, routing?.tailscale == true, !store.extensionWipePending, !store.setupStandIn, !signInRulesDue,
               let status = TailscaleStatus(tsStatus?.state), status != .connected, status != .awaitingApproval, status != .stopped,
               state.tsLoginUrl.map({ Data($0.utf8) }) == Data(url.utf8) else { return nil }
         return .init(challenge: tsBrowserChallenge, identity: store.tailscaleTimerIdentity, operation: generation, watch: tsGeneration)
+    }
+
+    // MARK: The browser let out for a sign-in
+
+    func netbirdCutsOff(_ browser: Compiler.Browser) -> Bool {
+        state.phase == .on && lastInput.flatMap { Compiler.netbirdSignInExit($0, browser.app) } != nil
+    }
+
+    func netbirdLetsOut(_ browser: Compiler.Browser?) -> Bool {
+        guard let browser, let input = lastInput else { return false }
+        return input.nbSignInBrowser == browser && input.setup.home.nbSignInApp == browser.app && netbirdCutsOff(browser)
+    }
+
+    func withdrawNetbirdWayOut() async {
+        guard state.phase == .on else { return }
+        await reload(waitForProviders: false)
+    }
+
+    /// The browser that connects directly until its person is signed in, if they let one.
+    private(set) var signInBrowser: TsLogin.SignInBrowser?
+    /// The extension's hold on it: closed without a word, the extension puts the browser back itself (`letOut`).
+    @ObservationIgnored private var signInBrowserLink: EngineLink.Held?
+
+    /// It, as the rules have it now.
+    private var signInRule: Compiler.Browser? { tsLoginPending && signInBrowserStands ? signInBrowser?.rule : nil }
+
+    private var signInBrowserStands: Bool {
+        signInBrowser?.stands(store.setup, phase: state.phase, status: TailscaleStatus(tsStatus?.state), now: .now) == true
+    }
+
+    /// Whether [browser] can't open a sign-in page now: its own route is the Tailscale exit that waits for the sign-in.
+    func cutsOff(_ browser: Compiler.Browser) -> Bool {
+        state.phase == .on && tsLoginPending && signInRule == nil && Compiler.signInExit(store.setup, browser.app) != nil
+    }
+
+    /// Lets the browser connect directly until its person is signed in. Returns the link the engine then gives (each new
+    /// engine has its own), or nil when none came in time: the browser is on its route again.
+    func letOut(_ name: String, _ rule: Compiler.Browser) async -> String? {
+        guard cutsOff(rule), signInBrowser == nil, signInBrowserLink == nil else { return nil }
+        let link = EngineLink.Held(), account = store.setup.home.tsAccount
+        signInBrowserLink = link
+        // First: from here the extension can end it without this app.
+        guard await link.ask({ $0.letOut(reply: $1) }) == true, cutsOff(rule), store.setup.home.tsAccount == account else {
+            signInBrowserLink = nil
+            link.close()
+            return nil
+        }
+        let out = TsLogin.SignInBrowser(name: name, rule: rule, account: account, since: .now)
+        signInBrowser = out
+        Task { await watchSignInBrowser(out) }
+        await reconcile()
+        let giveUp = Date.now + TsLogin.SignInBrowser.linkWait
+        while signInBrowser == out, Date.now < giveUp {
+            // Only what the new engine reports counts, also a link that reads like the last one (`closeTailscaleWatch`).
+            if committed?.revision.signInBrowser == rule, let url = state.tsLoginUrl, browserOpenContext(for: url) != nil { return url }
+            try? await Task.sleep(for: .milliseconds(250))
+        }
+        await endSignInBrowser(out)
+        return nil
+    }
+
+    /// Looks every second rather than waiting for one end: what can end it comes from many places.
+    private func watchSignInBrowser(_ out: TsLogin.SignInBrowser) async {
+        while signInBrowser == out, signInBrowserStands { try? await Task.sleep(for: .seconds(1)) }
+        await endSignInBrowser(out)
+    }
+
+    /// The page it was let out for isn't opened after all.
+    func putBrowserBack() {
+        if let out = signInBrowser { Task { await endSignInBrowser(out) } }
+    }
+
+    private func endSignInBrowser(_ out: TsLogin.SignInBrowser) async {
+        guard signInBrowser == out, let link = signInBrowserLink else { return }
+        (signInBrowser, signInBrowserLink) = (nil, nil)
+        // A reload that waits for something else is asked again. What takes longer is left to the extension, which runs the
+        // same rules without the exception once the link closes.
+        let late = Task { try? await Task.sleep(for: .seconds(20)); link.close() }
+        for _ in 0..<20 where signInBrowser == nil && state.phase == .on && committed?.revision.signInBrowser != nil {
+            await reconcile()
+            if committed?.revision.signInBrowser != nil { try? await Task.sleep(for: .seconds(1)) }
+        }
+        late.cancel()
+    }
+
+    /// With a Tailscale exit in use, a sign-in that starts to wait changes the rules: the engine is about to start again,
+    /// and the link it gave won't sign this Mac in. Not after a change that failed: then the link is the one there is.
+    private var signInRulesDue: Bool {
+        tsLoginPending && routing?.tsExit != nil && committed?.revision.tsLoginPending == false && state.error == nil
     }
 
     func openedTailscaleBrowser(_ context: TsLogin.BrowserOpen, url: String) {
@@ -3704,6 +4122,10 @@ final class Connection {
         }
         tsLost = 0
         tsStatus = (u.backendState, u.exitNode, .now)
+        InboundControl.shared.report(state: u.backendState, engine: u.inbound, on: u.inboundOn, address: u.inboundAddress)
+        FilesControl.shared.report(on: u.filesOn, canShare: u.canShareFiles)
+        ExitNodeControl.shared.report(on: u.exitNodeOn, approved: u.exitNodeApproved)
+        LocalNetworksControl.shared.report(u.networks)
         observeKeyWait(TailscaleStatus(u.backendState))
         // Status arrives often with only peer counters changed: write the state, and so redraw, only when it differs.
         var t = state
@@ -3736,8 +4158,12 @@ final class Connection {
         let refused = refusedAccounts.mapValues(\.reason)
         removedPins.update(store.setup, accounts: store.accounts)
         let r = try await LinkPicker.pick(s, keep: [:], applied: applied, appliedAccounts: appliedAccounts, accounts: accounts,
-                                          last: await store.lastLinks(), avoid: failing, refused: refused, gone: removedPins, portStep: portStep, providers: Providers.get)
-        return try acceptPick(r, setup: s, accounts: accounts, allowBlocked: false)
+                                          last: await store.lastLinks(), avoid: failing, refused: refused, gone: removedPins, portStep: portStep,
+                                          offeredNetbirdExits: netbirdWatch.rules(for: s, saved: store.setup).offered, providers: Providers.get)
+        let learnsNetbird = s.home.netbird && r.blocked.keys.contains { s.route($0)?.nbExit != nil }
+            || Compiler.waitsForNetbirdExit(s, chosen: Compiler.netbirdExitChoice(s, s.activeRoutes),
+                offered: netbirdWatch.rules(for: s, saved: store.setup).offered)
+        return try acceptPick(r, setup: s, accounts: accounts, allowBlocked: learnsNetbird)
     }
 
     private func acceptPick(_ r: LinkPicker.Result, setup s: Setup, accounts: [String: String], allowBlocked: Bool) throws -> LinkPicker.Result {
@@ -3748,26 +4174,38 @@ final class Connection {
                   store.accounts[route.loc.provider] == account else { continue }
             refusedAccounts[route.loc.provider] = (account, reason)
         }
-        // A running VPN must install the block, not keep dialing a removed entry just because no exits remain.
+        // A running VPN must install a confirmed removal even when every route ends up blocked.
         if routeRetry.forgetRemovedNativeEntries(in: store.setup, removedPins: removedPins) {
             state.retryAt = routeRetry.dates
             armRouteRetry()
         }
-        let holdRemovedEntries = state.phase == .on && removedPins.hasAppliedRemovedNativeEntry(in: committed?.input)
-        if !allowBlocked && !holdRemovedEntries && LinkPicker.nothingRuns(r.blocked, active: s.activeRoutes.count) {
+        let holdRemovedPins = state.phase == .on && removedPins.appliedRemovedPins(in: committed?.input)
+        if !allowBlocked && !holdRemovedPins && LinkPicker.nothingRuns(r.blocked, active: s.activeRoutes.count) {
             throw BlockedPick(blocked: r.blocked)
         }
         store.rememberLinks(r.remember, from: accounts)
         return r
     }
 
+    /// Tailscale's port in every engine from here on: the one of the engine taken over, else this process's own.
+    private var tsPort = Compiler.tsPort
+
     /// Websites are judged by the tailnet domain the user accepted (`Sites.tailnet(of:)` of the saved setup), the same
     /// for every input: a speed test's, a recovery's, a pause's.
     private func makeInput(_ s: Setup, _ links: [String: Link], blocked: Set<String> = [], probe: (port: Int, password: String)?) -> Compiler.Input {
-        Compiler.Input(setup: s, links: links, portStep: portStep, blocked: blocked, apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(s)), remembered: AppCatalog.shared.remembered(Array(s.apps.keys)),
+        var input = Compiler.Input(setup: s, links: links, portStep: portStep, blocked: blocked, apps: AppCatalog.shared.patterns(for: AppCatalog.shared.routingKeys(s)), remembered: AppCatalog.shared.remembered(Array(s.apps.keys)),
                        // The app's own executable, not its bundle: anything else placed inside it doesn't go direct.
                        selfPattern: Compiler.pattern(forPath: Bundle.main.executablePath ?? Bundle.main.bundlePath), tsSuffix: store.tsSuffix, siteDomain: .given(Sites.tailnet(of: store.setup)), probe: probe, ownerless: .refusedWhileSplit, tsLoginPending: tsLoginPending,
                        socks5: Socks5Secrets.passwords(s))
+        input.tsPort = tsPort
+        input.signInBrowser = signInRule
+        if s.home.nbSignInApp != nil { input.nbSignInBrowser = NetbirdSignIn.shared.browserRule }
+        input.inbound = InboundControl.shared.address(for: s)
+        input.taildrop = FilesControl.shared.receives(s)
+        input.exitNode = ExitNodeControl.shared.offers(s)
+        input.networks = LocalNetworksControl.shared.offers(s)
+        netbirdWatch.rules(for: s, saved: store.setup).write(to: &input)
+        return input
     }
 
     /// What the paused engine is built from now (`PauseKey`).
@@ -3779,7 +4217,13 @@ final class Connection {
     private func makePausedInput() -> Compiler.Input {
         let s = store.setup
         var input = makeInput(Compiler.pausedSetup(s), [:], probe: nil)
-        input.protectsTailnetDNS = true
+        input.holdNamesWhilePaused(of: s)
+        input.signInBrowser = nil
+        // Nothing gets in while paused.
+        input.inbound = nil
+        input.taildrop = false
+        input.exitNode = false
+        input.networks = []
         // Every app's patterns, though only blocks are routed: an app here inside a blocked bundle that is only remembered
         // is refused by that bundle's rule, so the pause keeps the guards of a block (see `Compiler.Input.remembered`).
         let keys = Array(s.apps.keys)
@@ -3908,7 +4352,7 @@ final class Connection {
                 state.error = "Connect on Demand is off until you connect once: " + Self.resealNone
             }
             wakeWhenHeld(g) { await self.extensionReady(replaced: replaced, since: g, replacement: r) }
-        case .connect: await connect()
+        case .connect: await connectUnasked(.update)
         case .reseal: await resealIfRefused(record, stopped: stopped, g)
         }
     }
@@ -3933,7 +4377,7 @@ final class Connection {
         switch Lifecycle.reseal(engine: engine, ready: !store.setupStandIn, provenance: record.map(provenance), sealedBy: sealedBy, previous: previous,
                                 build: Running.build, wanted: store.setup.prefs.alwaysOn, stopped: stopped) {
         case .none: said = nil
-        case .connect: return await connect()
+        case .connect: return await connectUnasked(.update)
         case .tell(let updated): said = updated ? Self.resealRefused : Self.resealNone
         case .unknown: said = Self.resealUnknown
         }
@@ -4098,7 +4542,10 @@ final class Connection {
             return
         }
         // Whenever asked, whether or not a retry is due: a waiting takeover never keeps a signed-out account running.
-        if adopting, !locked, await revokeAdopted() { return }
+        if !locked, adopting || record.map({ !LinkPicker.netbirdAccountCurrent($0.setup, saved: store.setup) }) == true {
+            if !adopting { adopting = true }
+            if await revokeAdopted() { return }
+        }
         guard g == generation, locked || adoptRetry.allows(0, now: .now) else {
             // Given up: one that must not keep running is still looked at now and then, until the extension answers.
             if adopting, !locked, adoptWake == nil, revocation(record) != nil { wakeAdoption(after: Self.probe, g) }
@@ -4126,7 +4573,8 @@ final class Connection {
                 // Through `lookUp`: a newer operation (a Disconnect) cancels slow providers instead of waiting behind them.
                 var r = try await lookUp(nil) {
                     try await LinkPicker.pick(s, keep: record?.links ?? [:], applied: record?.setup, appliedAccounts: made, accounts: accounts,
-                                              last: [:], gone: self.removedPins, providers: Providers.get)
+                                              last: [:], gone: self.removedPins,
+                                              offeredNetbirdExits: self.netbirdWatch.rules(for: s, saved: self.store.setup).offered, providers: Providers.get)
                 }
                 // A server kept from what runs is checked again now: a lookup during the pick can have withdrawn it (a
                 // refreshed key list). Held, never installed, so a takeover can't keep or seal it.
@@ -4148,10 +4596,11 @@ final class Connection {
                 removedPins.remember(r.blocked, setup: s, accounts: accounts)
                 // Do not leave an already-running tunnel dialing a confirmed removed entry. Other failures keep
                 // the usual adoption retry behavior, or get their ordinary route retries after this block is installed.
-                if !Lifecycle.acceptsTakeover(r.blocked, activeRoutes: s.activeRoutes.count, unvouched: unvouched(record) != nil) {
+                if !Lifecycle.acceptsTakeover(r.blocked, activeRoutes: s.activeRoutes.count, unvouched: unvouched(record) != nil,
+                                              held: LinkPicker.heldNetbirdExits(r.blocked, in: s)) {
                     let previous = record.map { makeInput($0.setup, $0.links, probe: nil) }
                     var replacingRemovedHop = false
-                    if removedPins.hasAppliedRemovedNativeEntry(in: previous) {
+                    if removedPins.appliedRemovedPins(in: previous) {
                         let running = await tunnel.revisions()
                         let blocker = await Running.blocker()
                         try Task.checkCancellation()
@@ -4168,7 +4617,14 @@ final class Connection {
                 try Task.checkCancellation()
                 guard g == generation else { return }
                 guard s == store.setup, accounts == store.accounts else { continue }
-                let input = makeInput(s, r.links, blocked: Set(r.blocked.keys), probe: newProbe())
+                if let port = record?.tsPort { tsPort = port }
+                var input = makeInput(s, r.links, blocked: Set(r.blocked.keys), probe: record?.probe.map { ($0.port, $0.password) })
+                // The way into each exit the engine runs with, if all the rest is what runs too; otherwise a new one.
+                var same = false
+                if input.probe != nil, let json = try? await Self.compile(input, validate: false).get() {
+                    same = await tunnel.running(json, search: search(input)) != nil
+                }
+                if !same { input.probe = newProbe() }
                 let compiled = await Self.compile(input)
                 try Task.checkCancellation()
                 guard g == generation else { return }
@@ -4244,7 +4700,7 @@ final class Connection {
                 let previous = makeInput(record.setup, record.links, probe: nil)
                 let restricts = LinkPicker.restricts(from: record.setup, to: store.setup)
                 let replacingRemovedHop = ownsRecordedHop(revisions, blocker: blocker, record: record)
-                    && removedPins.hasAppliedRemovedNativeEntry(in: previous)
+                    && removedPins.appliedRemovedPins(in: previous)
                 let ordinary = Lifecycle.takeoverRecovery(decision, restricts: restricts, blocking: blocking,
                                                            stale: stale, held: store.setupStandIn)
                 let removal: [Lifecycle.Recovery]?
@@ -4262,6 +4718,7 @@ final class Connection {
                     if recovered != .unreplaced {
                         stopAdopting()
                         guard recovered != .off else { return }
+                        settle(g)
                         startWatching()
                         // Charged to the setup this attempt was for; a newer one is tried as its own change.
                         failed(wanted, error, disrupted: true, quiet: false)
@@ -4329,7 +4786,8 @@ final class Connection {
 
     /// Which accounts a running tunnel uses, as far as its record says (see `Lifecycle.provenance`).
     private func provenance(_ record: Running.State?) -> Lifecycle.Provenance {
-        Lifecycle.provenance(record.map { ($0.setup, Set($0.links.keys), $0.accounts) }, accounts: store.accounts, fingerprint: Running.fingerprint)
+        Lifecycle.provenance(record.map { ($0.setup, Set($0.links.keys), $0.accounts) }, accounts: store.accounts,
+                             saved: store.setupStandIn ? nil : store.setup, fingerprint: Running.fingerprint)
     }
 
     /// The name of a provider route in [record] whose server its provider doesn't vouch for any more; nil when none.
@@ -4343,7 +4801,7 @@ final class Connection {
 
     /// Why a tunnel waiting to be taken over must not keep running, as its record says now (see `Lifecycle.revocation`).
     private func revocation(_ record: Running.State?) -> Lifecycle.Revocation? {
-        Lifecycle.revocation(provenance: provenance(record), unvouched: unvouched(record) != nil, failed: adoptRetry.key != nil)
+        return Lifecycle.revocation(provenance: provenance(record), unvouched: unvouched(record) != nil, failed: adoptRetry.key != nil)
     }
 
     private func revoked(_ why: Lifecycle.Revocation, _ record: Running.State?, failure: String) -> String {
@@ -4430,6 +4888,14 @@ struct TailscaleUpdate: Sendable {
     /// The exit node in use (stable id), also when it isn't among `nodes`; nil for none.
     var exitNode: String?
     var sealed: EngineWire.Tailscale.SealedIdentity?
+    var inbound: Int? = nil
+    var inboundOn: Bool? = nil
+    var inboundAddress: String? = nil
+    var filesOn: Bool? = nil
+    var canShareFiles: Bool? = nil
+    var exitNodeOn: Bool? = nil
+    var exitNodeApproved: Bool? = nil
+    var networks: [LocalNetworks.State]? = nil
 }
 
 /// Receives the engine's Tailscale status from the extension, on XPC's queue, and hands a plain value over.
@@ -4459,7 +4925,9 @@ nonisolated final class TailscaleHandler: NSObject, EngineEventsProtocol, @unche
             return
         }
         onUpdate(TailscaleUpdate(authURL: u.authURL, backendState: u.backendState, suffix: u.suffix,
-                                 nodes: u.nodes.map { TsNode(name: $0.name, ip: $0.ip, online: $0.online, id: $0.id) }, exitNode: u.exitNode, sealed: u.sealed))
+                                 nodes: u.nodes.map { TsNode(name: $0.name, ip: $0.ip, online: $0.online, id: $0.id, dns: $0.dns, ip6: $0.ip6) }, exitNode: u.exitNode, sealed: u.sealed,
+                                 inbound: u.inbound, inboundOn: u.inboundOn, inboundAddress: u.inboundAddress, filesOn: u.filesOn,
+                                 canShareFiles: u.canShareFiles, exitNodeOn: u.exitNodeOn, exitNodeApproved: u.exitNodeApproved, networks: u.networks))
     }
 
     func connectionEvents(_ data: Data) {}

@@ -15,11 +15,11 @@ nonisolated extension Setup {
     /// When nothing could carry traffic before (a fresh install, after Sign Out of Everything, after the last server
     /// went), the new route becomes the default, even over Direct: an import made to get going must not leave a
     /// connected VPN carrying nothing. A setup that already had a working route keeps its default, Direct included,
-    /// and an import for one app only moves that app. Tailscale for the home network or a Home WireGuard count as
-    /// working: their Direct default was chosen (Use Tailscale Only), and an exit node added there stays an option.
+    /// and an import for one app only moves that app. Tailscale or NetBird for the home network or a Home
+    /// WireGuard count as working: their Direct default was chosen (Use Tailscale Only), and an exit node added there stays an option.
     @discardableResult
     mutating func addImported(_ target: String, id newId: String, signedIn: Set<String>, _ source: (inout Route) -> Void) -> String {
-        let usable = home.tailscale || home.wg != nil || routes.contains { $0.imported || signedIn.contains($0.loc.provider) }
+        let usable = home.tailscale || netbird || home.wg != nil || routes.contains { $0.imported || signedIn.contains($0.loc.provider) }
         let id = route(target) != nil ? target : newId
         // A route keeps its Via, as it is, when its server changes: one this kind of server can't use (not WireGuard, or
         // a one-tunnel Via on an own server) holds the route back (`viaProblem`) until the user picks another or None,

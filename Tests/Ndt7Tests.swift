@@ -52,6 +52,25 @@ final class Ndt7Tests: XCTestCase {
         XCTAssertFalse(Ndt7.transportFailed(elapsedMs: 9_900, normalClose: false))
         XCTAssertFalse(Ndt7.transportFailed(elapsedMs: 10_000, normalClose: false))
     }
+    func testADownloadTheServerBrokeOffIsNoMeasurement() {
+        func failed(_ ms: Int64, _ code: Int, data: Bool = true, cutOff: Bool = false) -> Bool {
+            Ndt7.downloadFailed(elapsedMs: ms, code: code, data: data, cutOff: cutOff)
+        }
+        // The server says it stopped for another reason than being done, however late.
+        for code in [1001, 1008, 1011, 1012] { XCTAssertTrue(failed(9_900, code)) }
+        // Its reports alone aren't a download, also with a normal close or past the test's time.
+        XCTAssertTrue(failed(10_000, 1000, data: false))
+        XCTAssertTrue(failed(13_000, 1001, data: false, cutOff: true))
+        // Ended normally, dropped near the end without a word, or cut off by this Mac: measured, as before.
+        XCTAssertFalse(failed(9_900, 1000))
+        for code in [0, 1005, 1006] {
+            XCTAssertFalse(failed(9_900, code))
+            XCTAssertTrue(failed(3_000, code))
+        }
+        XCTAssertFalse(failed(13_000, 1001, cutOff: true))
+        // The first data came ten seconds late, so the cut-off left three seconds of test.
+        XCTAssertTrue(failed(3_000, 1001, cutOff: true))
+    }
     func testCombinedSamplesUseOnlyTheCommonWindow() throws {
         let samples: [(time: Int64, bytes: Int64)] = [(1000, 100), (2000, 300)]
         XCTAssertEqual(Ndt7.bytesAt(samples, 500), 100)
@@ -301,6 +320,15 @@ final class Ndt7Tests: XCTestCase {
         XCTAssertTrue(Ndt7.sameRoute(running: true, originalTag: "t", tag: "t", originalID: "r", id: "r", originalIP: "", ip: nil))
     }
 
+    func testMemoryIsAskedBackTwiceAfterATest() async {
+        var steps: [String] = []
+        await Ndt7.giveBack(wait: { steps.append("\($0.components.seconds) s") }) { steps.append("free") }
+        XCTAssertEqual(steps, ["10 s", "free", "20 s", "free"], "Not at once: the engine closes the test's connections first")
+        steps = []
+        await Ndt7.giveBack(wait: { if $0 > .seconds(10) { throw CancellationError() } }) { steps.append("free") }
+        XCTAssertEqual(steps, ["free"], "Another test's end takes over")
+    }
+
     func testFailedPingDoesNotPreventTryingOtherCandidates() async throws {
         let first = try XCTUnwrap(Ndt7.parseLocate(Data(reply.utf8)))
         let ping = try await Ndt7.optionalPing { throw Fail("ping failed") }
@@ -316,4 +344,30 @@ final class Ndt7Tests: XCTestCase {
         } catch { XCTAssertTrue(error is CancellationError) }
     }
 
+    func testMeteredOnlyStopsUnapprovedTransfers() {
+        for phase: Ndt7.Phase in [.preparing, .deciding, .download, .upload, .done, .failed] {
+            for approved in [false, true] {
+                let stop = !approved && (phase == .download || phase == .upload)
+                XCTAssertEqual(Ndt7.meteredStops(approved: approved, phase: phase), stop, "\(phase) approved=\(approved)")
+            }
+        }
+        XCTAssertEqual(Ndt7.meteredStoppedText, "Test stopped because the connection became metered. Start again to use it.")
+    }
+
+    /// Stopping cuts the transfer, which looks like a server that refused: the next server must not be asked.
+    func testAStoppedTestDoesNotTryTheNextServer() async {
+        let next = Ndt7.Server(machine: "b", city: "", country: "", download: "", upload: "")
+        let first = Ndt7.Server(machine: "a", city: "", country: "", download: "", upload: "", others: [next])
+        let run = Task { () -> [String] in
+            var asked: [String] = []
+            _ = try? await Ndt7.anyOf(first) { (server) -> Int in
+                asked.append(server.machine)
+                withUnsafeCurrentTask { $0?.cancel() }
+                throw Ndt7.Refused()
+            }
+            return asked
+        }
+        let asked = await run.value
+        XCTAssertEqual(asked, ["a"])
+    }
 }

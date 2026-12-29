@@ -8,16 +8,19 @@ import Foundation
 /// rules a save writes, are the compiler's (`Compiler.manualDNSPreview`), which also refuses a rule whose own tunnel
 /// cannot carry its address.
 nonisolated enum LocalNamesDraft {
-    /// As many characters a sheet takes for a name (Android's `NAME_TYPED`): one label's own length, so a pasted name is
-    /// never cut into a shape that happens to be valid. Too long is refused by `name(_:in:editing:)`, not shortened.
-    static let nameTyped = 64
+    /// As many characters a sheet takes for a name (Android's `NAME_TYPED`): two more than a name can have (a final dot is
+    /// dropped), so a pasted name is never cut into a shape that happens to be valid. Too long is refused by
+    /// `name(_:in:editing:)`, not shortened.
+    static let nameTyped = 255
     /// The same for a resolver's address (Android's `SERVER_TYPED`).
     static let serverTyped = 40
 
     /// The tunnels this setup has to answer local names with, in the order the sheets offer them (Android's
     /// `homeTunnels`). Empty: no rule can be added until one is set up.
-    static func tunnels(_ setup: Setup) -> [DnsRule.Via] {
-        [setup.home.tailscale ? .tailscale : nil, setup.home.wg != nil ? .wireGuard : nil].compactMap { $0 }
+    static func tunnels(_ setup: Setup, netbirdSupported: Bool = Setup.netbirdSupported) -> [DnsRule.Via] {
+        [setup.home.tailscale ? .tailscale : nil,
+         netbirdSupported && setup.home.netbird && setup.home.netbirdReady ? .netbird : nil,
+         setup.home.wg != nil ? .wireGuard : nil].compactMap { $0 }
     }
 
     /// Android's `isBlank()`, which is Kotlin's `Char.isWhitespace` (Java's `isWhitespace` or `isSpaceChar`): the same set
@@ -84,12 +87,13 @@ nonisolated enum LocalNamesDraft {
     /// Android's `serverError`, as a value. `before`: the rule as it is saved, whose own address and tunnel are not
     /// checked again, so a rule whose tunnel or server stopped working can still be renamed. Any other change is checked
     /// like a new rule's. Nothing is claimed about the address while the names field has no name to answer.
-    static func server(_ raw: String, name rawName: String, via: DnsRule.Via, in setup: Setup, before: DnsRule? = nil) -> Server {
+    static func server(_ raw: String, name rawName: String, via: DnsRule.Via, in setup: Setup, before: DnsRule? = nil,
+                       netbirdSupported: Bool = Setup.netbirdSupported) -> Server {
         if isBlank(raw) { return .empty }
         guard let address = DnsRules.server(raw) else { return .refused(.spelling) }
         if let before, address == before.server, via == before.via { return .usable(address) }
         guard DnsRules.canonical(rawName) != nil else { return .usable(address) }
-        return tunnels(setup).contains(via) ? .usable(address) : .refused(.unreachable(via))
+        return tunnels(setup, netbirdSupported: netbirdSupported).contains(via) ? .usable(address) : .refused(.unreachable(via))
     }
 
     /// Whether a sheet can be saved: a name a rule may have, an address to answer it, and neither field refused

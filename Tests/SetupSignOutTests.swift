@@ -65,6 +65,20 @@ final class SetupSignOutTests: XCTestCase {
         // Backup restore keeps the current name: BackupTests covers every restore path.
     }
 
+    func testNetbirdAloneIsSomethingToRouteThrough() {
+        var s = Setup(routes: [], defaultRoute: DIRECT)
+        XCTAssertFalse(s.hasExit(signedIn: false))
+        s.home = Home(nbManagementUrl: "https://management.example.org")
+        s.home.netbird = true
+        XCTAssertFalse(s.hasExit(signedIn: false), "not signed in yet")
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        XCTAssertTrue(s.hasExit(signedIn: false))
+        s.home.netbird = false
+        XCTAssertFalse(s.hasExit(signedIn: false))
+        s.routes = [Route(id: "nb", nbExit: "peer-1")]
+        XCTAssertTrue(s.hasExit(signedIn: false))
+    }
+
     func testTailscaleMethodRoundTripsAndClearsOnSignOut() throws {
         for method in ["key", "browser"] {
             let data = Data(#"{"tailscale":true,"tsEnrolled":"node","tsMethod":"\#(method)"}"#.utf8)
@@ -177,6 +191,52 @@ final class SetupSignOutTests: XCTestCase {
         XCTAssertNil(setup.home.tsSuffix)
         XCTAssertFalse(setup.tailscale)
         XCTAssertEqual(setup.defaultRoute, "main")
+    }
+
+    @MainActor
+    func testATailscaleSignOutKeepsTheVPNOnlyWithSomethingLeftToRun() {
+        var s = Setup(routes: [provider("main"), Route(id: "exit", tsExit: "node")], defaultRoute: "exit")
+        s.home.tailscale = true
+        s.dropTailscale()
+        XCTAssertTrue(TailscaleSignOut.keepsVPN(phase: .on, rest: s, signedIn: true))
+        XCTAssertFalse(TailscaleSignOut.keepsVPN(phase: .on, rest: s, signedIn: false), "nothing to route through")
+        for phase in [Snapshot.Phase.off, .connecting, .paused] {
+            XCTAssertFalse(TailscaleSignOut.keepsVPN(phase: phase, rest: s, signedIn: true))
+        }
+        var home = s
+        home.home.wg = wg
+        XCTAssertTrue(TailscaleSignOut.keepsVPN(phase: .on, rest: home, signedIn: false), "the home tunnel goes on")
+    }
+
+    @MainActor
+    func testASignOutThatKeepsTheVPNWaitsForTheEngineThenErases() async {
+        var asked = 0, waits = 0
+        let outcome = await TailscaleSignOut.whileOn(expired: { false }, isCurrent: { true }, mayWait: { true },
+                                                     attempt: { asked += 1; return asked == 3 ? .applied : asked == 2 ? .identityUnavailable : nil },
+                                                     pause: { waits += 1 })
+        XCTAssertEqual(outcome, .erased)
+        XCTAssertEqual(asked, 3)
+        XCTAssertEqual(waits, 2)
+    }
+
+    @MainActor
+    func testASignOutTheEngineNeverConfirmsStopsTheVPNToErase() async {
+        var asked = 0
+        let never = await TailscaleSignOut.whileOn(expired: { asked == 4 }, isCurrent: { true }, mayWait: { true },
+                                                   attempt: { asked += 1; return .identityUnavailable }, pause: {})
+        XCTAssertEqual(never, .needsStop)
+        XCTAssertEqual(asked, 4)
+
+        // The VPN stopped or paused, or Tailscale set up again: not asked any more.
+        var on = true
+        let stopped = await TailscaleSignOut.whileOn(expired: { false }, isCurrent: { true }, mayWait: { on },
+                                                     attempt: { on = false; return nil }, pause: {})
+        XCTAssertEqual(stopped, .needsStop)
+
+        var current = true
+        let newer = await TailscaleSignOut.whileOn(expired: { false }, isCurrent: { current }, mayWait: { true },
+                                                   attempt: { nil }, pause: { current = false })
+        XCTAssertEqual(newer, .superseded)
     }
 
     @MainActor
@@ -300,6 +360,22 @@ final class SetupSignOutTests: XCTestCase {
     }
 
     /// With no exit route there is nothing to strand: Reach your tailnet alone can move to another server.
+    /// A backup brings the exit routes and leaves the server out: the first choice keeps them.
+    func testTheFirstServerAfterARestoreKeepsTheExitRoutes() {
+        var s = Setup(routes: [Route(id: "t", tsExit: "100.64.0.9")], defaultRoute: "t")
+        XCTAssertFalse(s.refusesTailscaleServerChange(to: "https://hs.example"))
+        var saved = s
+        XCTAssertTrue(saved.applyTailscaleCredentials(url: "https://hs.example", key: nil, pastedKey: false))
+        XCTAssertEqual(saved.routes, s.routes)
+        XCTAssertTrue(saved.refusesTailscaleServerChange(to: nil), "once chosen, the server holds")
+        s.home.tsEnrolled = "node"
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://hs.example"))
+        s.home.tsEnrolled = nil; s.home.tsAuthKey = "k"
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://hs.example"))
+        s.home.tsAuthKey = nil; s.home.tsMethod = .key
+        XCTAssertTrue(s.refusesTailscaleServerChange(to: "https://hs.example"), "a sign-in that ran out was one")
+    }
+
     func testTailscaleServerChangeWithNoExitRouteIsAllowed() {
         var s = Setup(routes: [provider("main")], defaultRoute: "main", apps: ["com.a": "main"])
         s.home.tailscale = true; s.home.tsControlUrl = "https://hs.example"
@@ -318,5 +394,13 @@ final class SetupSignOutTests: XCTestCase {
         var home = Setup(); home.home.tailscale = true
         XCTAssertTrue(home.tailscaleConfigured)
         XCTAssertFalse(Setup().tailscaleConfigured)
+    }
+
+    /// The note under a provider's Sign out counts the same connections as the sign-out itself.
+    func testTheSignOutNoteCountsNetbirdAsAConnection() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/UI/SettingsView.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let start = try XCTUnwrap(source.range(of: "private func signOutNote(")), end = try XCTUnwrap(source.range(of: "It's your only connection", range: start.upperBound..<source.endIndex))
+        XCTAssertTrue(source[start.upperBound..<end.lowerBound].contains("!s.tailscale && !s.netbird && s.home.wg == nil"))
     }
 }

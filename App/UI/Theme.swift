@@ -106,6 +106,16 @@ private struct FadesIn: ViewModifier {
     }
 }
 
+extension Toggle {
+    /// The small switch at the end of a row, whose label is the row's own. SwiftUI's switch with a hidden label takes an
+    /// accessibility press (VoiceOver, Voice Control) and does nothing (macOS 27); given once more as what accessibility
+    /// sees, it switches. Labels, hints and `disabled` go after this.
+    func rowSwitch() -> some View {
+        let face = labelsHidden().toggleStyle(.switch).controlSize(.small)
+        return face.accessibilityRepresentation { face }
+    }
+}
+
 extension View {
     func fadesIn() -> some View { modifier(FadesIn()) }
     #if !UNBRAID_TESTS

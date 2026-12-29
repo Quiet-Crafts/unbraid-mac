@@ -20,6 +20,8 @@ nonisolated struct StatsContext: Sendable {
     var testExit: String?
     var testTag: String?
     var testTags: [String: String]
+    /// Every leg of a combined run, including two that share one tunnel.
+    var testExits: [String] = []
     /// Command-line tools the user routes, by path.
     var tools: Set<String>
     /// The engine's match patterns of those tools, so a process run from a link's target is counted under the tool.
@@ -27,10 +29,17 @@ nonisolated struct StatsContext: Sendable {
     var own: String
 
     /// The exit a running speed test measures through `tag`, so its traffic is counted there.
-    func exitOn(_ tag: String?) -> String? { guard let tag else { return nil }; return testTags[tag] ?? (tag == testTag ? testExit : nil) }
+    func exitOn(_ tag: String?, user: String = "") -> String? {
+        StatsMath.testExitOn(tag, user: user, testExit: testExit, testTag: testTag, testTags: testTags)
+    }
+    /// The exit a speed test credits a connection to: its own probe follows the test; ordinary traffic on Tailscale's
+    /// tunnel follows a node test that moved it to the tested node.
+    func testedExit(on tag: String?, own: Bool, probe: String = "") -> String? {
+        own ? exitOn(tag, user: probe) : StatsMath.nodeExitOn(tag, testExit: testExit)
+    }
     var liveExits: Set<String> {
         Set(setup.routes.map(\.id) + running.activeRoutes.map(\.id)
-            + (running.home.tailscale || running.home.wg != nil ? [StatsMath.home] : []) + [testExit].compactMap { $0 } + Array(testTags.values))
+            + (running.home.tailscale || running.home.netbird && running.home.netbirdReady || running.home.wg != nil ? [StatsMath.home] : []) + [testExit].compactMap { $0 } + testExits)
     }
 }
 
@@ -134,7 +143,7 @@ final class Stats {
             let sites = StatsMath.countedSites(running ?? Store.shared.setup)
             let rules: EngineWire.StatsRules
             if phase == .on, let running, connection.routing != nil {
-                let hasDefaultTunnel = running.prefs.tailnetDns && running.home.tsDns?.withRoutes != nil &&
+                let hasDefaultTunnel = StatsMath.mayAskDefaultTunnel(running) &&
                     connection.hasDefaultLocalNamesTunnel(for: running.defaultRoute)
                 rules = StatsMath.countedRules(running, hasDefaultTunnel: hasDefaultTunnel)
             } else {
@@ -159,11 +168,14 @@ final class Stats {
         let running = c.running ?? setup
         let testExit = StatsMath.testExit(t.testing ? t.run?.exit : nil, switchedOn: t.nodeEngine, engine: c.engineEpoch)
         let tools = Set((Array(setup.apps.keys) + Array(running.apps.keys)).filter { $0.hasPrefix("/") })
+        let legs = t.testing ? (t.all?.legs.map(\.exit) ?? []) : []
+        var byTag: [String: [String]] = [:]
+        for exit in legs { if let tag = c.tags[exit] { byTag[tag, default: []].append(exit) } }
         return StatsContext(
             setup: setup, running: running, tags: c.tags, servers: c.state.servers.mapValues(\.name),
             tsNames: Dictionary(c.state.tsExitNodes.map { (SpeedTest.node + $0.ip, $0.name) }) { $1 },
             testExit: testExit, testTag: testExit.map { $0.hasPrefix(SpeedTest.node) ? Compiler.tsTag : c.tags[$0] ?? "" },
-            testTags: t.testing ? Dictionary((t.all?.legs ?? []).compactMap { leg in c.tags[leg.exit].map { ($0, leg.exit) } }, uniquingKeysWith: { first, _ in first }) : [:],
+            testTags: byTag.compactMapValues { $0.count == 1 ? $0[0] : nil }, testExits: legs,
             tools: tools, toolPatterns: tools.isEmpty ? [:] : AppCatalog.shared.patterns(for: Array(tools)),
             own: Bundle.main.bundleIdentifier ?? "app.unbraid")
     }
@@ -223,6 +235,8 @@ final class Stats {
 
     /// Saved speed tests, newest first.
     func tests() async -> [TestResult] { await tail?.value; return await StatsWriter.shared.tests() }
+    /// Each exit's stored label, for history rows whose route may be gone.
+    func exits() async -> [String: StoredExit] { await tail?.value; return await StatsWriter.shared.exits() }
 
     /// The stats file's size in bytes; 0 if there is none.
     func size() -> Int64 { StatsWriter.size() }
@@ -292,6 +306,8 @@ actor StatsWriter {
     private var lastTick: Int64 = 0
     /// When the engine last spoke (ms), to count what began while a resubscription was under way.
     private var heard: Int64 = 0
+    /// When recording began (ms): a replay never counts connections from before this.
+    private var recordingStart: Int64 = 0
     private var retries = 0
     private var owners: [String: String] = [:]
     /// The running setup's websites that carry traffic: the extension counts them apart (`StatsMath.countedSites`).
@@ -411,7 +427,8 @@ actor StatsWriter {
         do {
             let d = try db()
             try d.transaction {
-                for t in tests {
+                let taken = Set(try d.all("SELECT at FROM test UNION SELECT grp FROM test WHERE grp IS NOT NULL AND grp != 0") { $0.int(0) })
+                for t in StatsMath.placeTests(tests, taken: taken) {
                     try d.run("INSERT OR REPLACE INTO test VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", [t.at, t.exit, t.via, t.server, t.ip, t.down, t.up, t.idle, t.busyDown, t.busyUp, t.grp.map { $0 as any SQLValue } ?? Null(), t.n])
                 }
                 try labelExits(d, tests.map(\.exit), ctx)
@@ -622,6 +639,13 @@ actor StatsWriter {
         return testRows()
     }
 
+    func exits() async -> [String: StoredExit] {
+        await flush()
+        return Dictionary(rows("SELECT id, code, name, hue, via FROM exit") {
+            StoredExit(id: $0.text(0), code: $0.text(1), name: $0.text(2), hue: Int($0.int(3)), via: $0.text(4))
+        }.map { ($0.id, $0) }) { $1 }
+    }
+
     private func testRows() -> [TestResult] {
         rows("SELECT at, exit, via, server, ip, down, up, idle, busy_down, busy_up, grp, n FROM test ORDER BY at DESC") {
             TestResult(at: $0.int(0), exit: $0.text(1), via: $0.text(2), server: $0.text(3), ip: $0.text(4), down: $0.int(5), up: $0.int(6),
@@ -648,14 +672,17 @@ actor StatsWriter {
     private func startCollector(retime: Bool = false) async {
         let now = Self.wall()
         // A resubscription counts what began since the last one stopped hearing (kept across failed attempts until a
-        // replay lands); a fresh start baselines what's open.
-        ledger.countFrom = retime && client != nil ? min(ledger.countFrom, (heard > 0 ? heard : now) - 2_000) : .max
+        // replay lands); a fresh start counts from when recording was turned on, so opening bytes are kept.
+        let resubscribe = retime && client != nil
+        if !resubscribe { recordingStart = now }
+        ledger.countFrom = StatsMath.startCountFrom(recordingStart: recordingStart, lastHeard: heard > 0 ? heard : now,
+                                                    pending: ledger.countFrom, resubscribe: resubscribe)
         stopClient()
         ledger.startedAt = now
         interval = watching ? 1_000_000_000 : 15_000_000_000
         if pump == nil { pump = Task { [self] in for await _ in self.post.wakeups { while let entry = self.post.take() { await handle(entry.message, received: entry.received) } } } }
         let g = gen, post = post, interval = interval, sites = sites
-        let policy = rules.entries.isEmpty ? nil : try? JSONEncoder().encode(rules)
+        let policy = rules.isEmpty ? nil : try? JSONEncoder().encode(rules)
         var logs = false
         #if DEBUG
         logs = DebugHooks.engineLog
@@ -731,7 +758,8 @@ actor StatsWriter {
         let (counted, batch) = ledger.apply(events, reset: reset) { e in
             let app = StatsMath.key(of: e, own: ctx.own) { appOf($0, ctx) }
             let exit = StatsMath.exitOf(tag: e.tag, app: app, setup: ctx.running, tags: ctx.tags, ruled: e.ruled,
-                                        tested: e.own ? ctx.exitOn(e.tag) : nil)
+                                        byAddress: e.byAddress, viaExit: e.viaExit,
+                                        tested: ctx.testedExit(on: e.tag, own: e.own, probe: e.probe ?? ""))
             return Ledger.Conn(app: app, exit: StatsMath.idOf(exit, setup: ctx.running), server: ctx.servers[exit])
         }
         for c in counted {
@@ -739,9 +767,10 @@ actor StatsWriter {
             if pending.labels[c.exit] == nil { pending.labels[c.exit] = StatsMath.capturedLabel(c.exit, setup: ctx.setup, tsNames: ctx.tsNames) ?? StatsMath.capturedLabel(c.exit, setup: ctx.running, tsNames: ctx.tsNames) }
             // The live window takes only what flowed just now: never a replay's catch-up or a New's backlog. Direct
             // goes in too, kept apart for its page's graph (see `LiveWindow`).
-            guard fast, !reset else { continue }
+            guard fast, Ledger.liveEvent(kind: c.kind, created: c.created, startedAt: ledger.startedAt, now: now,
+                                         reset: reset, exit: c.exit) else { continue }
             if c.app == ctx.own || c.kind == .closed { window.close(exit: StatsMath.routeId(c.exit), up: c.up, down: c.down) }
-            else if c.kind == .update { window.update(exit: StatsMath.routeId(c.exit), up: c.up, down: c.down) }
+            else if c.up > 0 || c.down > 0 { window.update(exit: StatsMath.routeId(c.exit), up: c.up, down: c.down) }
         }
         if fast && batch { sample(now, 1, active: ctx.liveExits, received: reset ? nil : received) }
         else if reset {
@@ -788,7 +817,9 @@ private nonisolated final class Collector: NSObject, EngineEventsProtocol, @unch
                 kind: Self.kind(e.kind), id: e.id, total: c.map { Traffic(up: $0.up, down: $0.down) },
                 delta: Traffic(up: e.deltaUp, down: e.deltaDown), path: c?.path ?? "",
                 tag: c.flatMap { Self.first($0.chain) }, closed: (c?.closedAt ?? 0) > 0, created: c?.createdAt ?? 0,
-                own: c?.inbound == Compiler.probeTag, site: c?.site, ruled: c?.dnsRule != nil)
+                own: c?.inbound == Compiler.probeTag, probe: c?.inbound == Compiler.probeTag ? (c?.user ?? "") : nil,
+                site: c?.site, ruled: c?.dnsRule != nil,
+                byAddress: c?.byAddress ?? false, viaExit: c?.dnsRule?.via == "exit")
         }
         post.send(.events(gen: gen, list, reset: events.reset))
     }

@@ -18,7 +18,7 @@ nonisolated struct AppsTableRouteText {
         self.unapplied = unapplied
         self.reason = reason
         tooltip = savedRoute.map { "Direct, \($0) (saved choice)" }
-            ?? (unapplied ? reason : site ? "This website's route, in every app" : current == nil ? "Follows the default route" : current == setup.defaultRoute ? "Chosen: stays on this route if the default changes" : "Its own route")
+            ?? (unapplied ? reason : site ? "This website's route, in apps that pass through unbraid" : current == nil ? "Follows the default route" : current == setup.defaultRoute ? "Chosen: stays on this route if the default changes" : "Its own route")
         accessibilityValue = savedRoute.map { "\(label), \($0) (saved choice)" }
             ?? (unapplied ? "\(label), not applied" : current == nil ? "\(label), default" : label)
     }

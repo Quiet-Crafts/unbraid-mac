@@ -20,9 +20,9 @@ final class StatsSitesTests: XCTestCase {
         let fits = Array(repeating: String(repeating: "a", count: 62), count: 4).joined(separator: ".") + ".c" // 253
         XCTAssertEqual(fits.utf8.count, 253)
         XCTAssertEqual(SiteMatch.accepted([fits]), [fits])
-        let fifty = (0..<50).map { "s\($0).example" }
-        XCTAssertEqual(SiteMatch.accepted(fifty), fifty)
-        XCTAssertNil(SiteMatch.accepted(fifty + ["one-more.example"]))
+        let full = (0..<SiteMatch.max).map { "s\($0).example" }
+        XCTAssertEqual(SiteMatch.accepted(full), full)
+        XCTAssertNil(SiteMatch.accepted(full + ["one-more.example"]))
         XCTAssertEqual(Sites.max, SiteMatch.max)
     }
 
@@ -71,6 +71,14 @@ final class StatsSitesTests: XCTestCase {
         XCTAssertNil(try JSONDecoder().decode(EngineWire.Connection.self, from: old).site)
     }
 
+    func testTheWireCarriesAProbeUser() throws {
+        var routed = EngineWire.Connection(up: 1, down: 2, path: "/x", chain: [Compiler.probeTag], inbound: Compiler.probeTag, createdAt: 3, closedAt: 0)
+        routed.user = "r-shared/nl"
+        XCTAssertEqual(try JSONDecoder().decode(EngineWire.Connection.self, from: JSONEncoder().encode(routed)).user, "r-shared/nl")
+        let old = Data(#"{"up":1,"down":2,"path":"/x","chain":[],"inbound":"probe","createdAt":3,"closedAt":0}"#.utf8)
+        XCTAssertNil(try JSONDecoder().decode(EngineWire.Connection.self, from: old).user)
+    }
+
     // MARK: The app's side
 
     private func ev(_ id: String, site: String?, own: Bool = false, total: (Int64, Int64)? = (10, 20), kind: Ledger.Kind = .new) -> Ledger.Ev {
@@ -99,6 +107,59 @@ final class StatsSitesTests: XCTestCase {
     }
 
     private let localTags = ["it": "r-it", "ts": Compiler.tsTag]
+
+    private var netbirdSetup: Setup {
+        var setup = Setup(routes: [Route(id: "nb", nbExit: "exit-home")], defaultRoute: "nb")
+        setup.home.netbird = true
+        setup.home.nbManagementUrl = "https://management.mesh.example.org"
+        setup.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        return setup
+    }
+
+    func testNetbirdsNetworkIsHomeAndItsExitStaysTheRoute() {
+        var setup = netbirdSetup
+        let tags = ["nb": Compiler.nbTag]
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.nbTag, app: "com.a", setup: setup, tags: tags), "nb")
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.nbTag, app: "com.a", setup: setup, tags: tags, byAddress: true), StatsMath.home)
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.nbTag, app: "com.a", setup: setup, tags: [:]), StatsMath.home)
+        setup.apps = ["com.a": "it"]
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.nbTag, app: "com.a", setup: setup, tags: tags.merging(["x": Compiler.nbTag]) { a, _ in a }), StatsMath.home)
+        XCTAssertEqual(StatsMath.homeVia(setup.home), "NetBird")
+        setup.home.tailscale = true
+        XCTAssertEqual(StatsMath.homeVia(setup.home), "Tailscale & NetBird")
+        setup.home.netbird = false
+        XCTAssertEqual(StatsMath.homeVia(setup.home), "Tailscale")
+    }
+
+    func testANetbirdRulesNameCounts() {
+        var setup = netbirdSetup
+        setup.prefs.dnsRules = [DnsRule(names: "lan", server: "192.168.1.1", via: .netbird)]
+        XCTAssertEqual(StatsMath.countedRules(setup).answer("printer.lan"), .init(ending: "lan", kind: .manual))
+        setup.prefs.dnsRules = []
+        setup.home.nbDns = [.init(names: "corp.example", servers: [.init(addr: "100.101.0.53", tailnet: true, useWithExitNode: false)], applies: true)]
+        XCTAssertEqual(StatsMath.countedRules(setup).answer("pc.corp.example"), .init(ending: "corp.example", kind: .tailnet))
+        setup.prefs.netbirdDns = false
+        XCTAssertNil(StatsMath.countedRules(setup).answer("pc.corp.example"))
+    }
+
+    /// Tailscale's domains alone are still worth telling the extension.
+    func testStatsRulesWithOnlyTailnetDomainsAreSent() throws {
+        XCTAssertTrue(EngineWire.StatsRules().isEmpty)
+        let domains = EngineWire.StatsRules(tailnetDomains: ["tail123.ts.net"])
+        XCTAssertFalse(domains.isEmpty)
+        XCTAssertEqual(EngineWire.StatsRules.accepted(try JSONEncoder().encode(domains)), domains)
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/Engine/Stats.swift")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("rules.isEmpty ? nil : try? JSONEncoder().encode(rules)"))
+    }
+
+    func testATailnetPeerInNetbirdsRangeIsByAddress() {
+        let rules = EngineWire.StatsRules(tailnetDomains: ["tail123.ts.net"])
+        let rule = "domain_suffix=tail123.ts.net && ip_cidr=100.64.0.0/16"
+        XCTAssertTrue(rules.tailnetOverlap(rule: rule, host: "nas.tail123.ts.net."))
+        XCTAssertFalse(rules.tailnetOverlap(rule: rule, host: "example.com"))
+        XCTAssertFalse(rules.tailnetOverlap(rule: "domain_suffix=tail123.ts.net", host: "nas.tail123.ts.net"))
+        XCTAssertFalse(EngineWire.StatsRules().tailnetOverlap(rule: rule, host: "nas.tail123.ts.net"))
+    }
 
     func testARulesNameCountsAsTheHomeTunnel() {
         var setup = localNamesSetup
@@ -135,13 +196,13 @@ final class StatsSitesTests: XCTestCase {
         setup.prefs.dnsRules = [DnsRule(names: "office.example.com", server: "192.168.1.1", via: .tailscale)]
         let rules = StatsMath.countedRules(setup)
         let sites = ["example.com"]
-        let covered = rules.attribution(domain: "", destination: "pc.office.example.com:443", sites: sites)
+        let covered = rules.attribution(domain: "", destination: "pc.office.example.com:443", sites: Set(sites))
         XCTAssertNil(covered.site)
         XCTAssertEqual(covered.rule?.ending, "office.example.com")
-        XCTAssertEqual(rules.attribution(domain: "www.example.com", destination: "", sites: sites).site, "example.com")
+        XCTAssertEqual(rules.attribution(domain: "www.example.com", destination: "", sites: Set(sites)).site, "example.com")
         setup.prefs.dnsRules = []
         XCTAssertEqual(StatsMath.countedRules(setup).attribution(domain: "pc.office.example.com", destination: "",
-                                                                 sites: sites).site, "example.com")
+                                                                 sites: Set(sites)).site, "example.com")
         var event = ev("1", site: "example.com")
         event.ruled = true
         XCTAssertEqual(StatsMath.key(of: event, own: "app.unbraid") { _ in "com.a" }, "com.a")
@@ -186,6 +247,74 @@ final class StatsSitesTests: XCTestCase {
         XCTAssertNil(StatsMath.countedRules(setup).answer("api.corp.example"))
     }
 
+    /// NetBird's rules can name a public server, asked through the default tunnel, without any rule of Tailscale's.
+    func testANetbirdRuleAskedThroughTheDefaultRouteCountsForThatRoute() throws {
+        var setup = localNamesSetup
+        setup.prefs.dnsRules = []
+        setup.home.nbManagementUrl = "https://netbird.example.org"
+        setup.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        setup.home.netbird = true
+        setup.prefs.netbirdDns = true
+        setup.home.nbDns = [.init(names: "public.example", servers: [.init(addr: "192.0.2.53", tailnet: false, useWithExitNode: false)], applies: true)]
+        XCTAssertTrue(StatsMath.mayAskDefaultTunnel(setup))
+        XCTAssertEqual(StatsMath.countedRules(setup, hasDefaultTunnel: true).answer("www.public.example")?.via, "exit")
+        XCTAssertNil(StatsMath.countedRules(setup).answer("www.public.example")?.via)
+        var off = setup
+        off.prefs.netbirdDns = false
+        XCTAssertFalse(StatsMath.mayAskDefaultTunnel(off))
+        off = setup
+        off.home.netbird = false
+        XCTAssertFalse(StatsMath.mayAskDefaultTunnel(off))
+        off = setup
+        off.home.nbDns = [.init(names: "nas.example", servers: [], applies: true)]
+        XCTAssertFalse(StatsMath.mayAskDefaultTunnel(off), "records only")
+        // Tailscale's, as before.
+        off.home.tsDns = try CompilerTests.previewTailnet()
+        off.prefs.tailnetDns = true
+        XCTAssertTrue(StatsMath.mayAskDefaultTunnel(off))
+        off.prefs.tailnetDns = false
+        XCTAssertFalse(StatsMath.mayAskDefaultTunnel(off))
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/Engine/Stats.swift")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("let hasDefaultTunnel = StatsMath.mayAskDefaultTunnel(running) &&"))
+    }
+
+    func testATailnetRuleAskedThroughTheDefaultRouteCountsForThatRoute() throws {
+        var setup = localNamesSetup
+        setup.defaultRoute = "ts"
+        setup.home.tsControlUrl = "https://control.example"
+        setup.home.tsDns = try CompilerTests.previewTailnet()
+        setup.prefs.dnsRules = []
+        let tags = ["it": "r-it", "ts": Compiler.tsTag]
+        let rules = StatsMath.countedRules(setup, hasDefaultTunnel: true)
+        let rule = try XCTUnwrap(rules.answer("outside.example"))
+        XCTAssertEqual(rule.kind, .tailnet)
+        XCTAssertEqual(rule.via, "exit")
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: tags,
+                                       ruled: true, viaExit: true), "ts")
+        // The default route can't run now: the engine asked in the tailnet, so the home's, also during a node test.
+        var down = tags
+        down.removeValue(forKey: "ts")
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: setup, tags: down,
+                                       ruled: true, viaExit: true, tested: StatsMath.tsNode + "100.64.0.9"), StatsMath.home)
+        // Rules from an older app lack the field and keep today's behaviour.
+        let old = Data(#"{"tailnetDomains":[],"entries":[{"ending":"outside.example","kind":"tailnet"}]}"#.utf8)
+        XCTAssertNil(try XCTUnwrap(EngineWire.StatsRules.accepted(old)).answer("outside.example")?.via)
+        let oldRule = try JSONDecoder().decode(EngineWire.DnsRuleMatch.self, from: Data(#"{"ending":"lan","kind":"manual"}"#.utf8))
+        XCTAssertNil(oldRule.via)
+        // An exit-only setup's Home is not labelled Tailscale.
+        var exitOnly = Setup()
+        exitOnly.routes = [Route(id: "ts", tsExit: "100.64.0.1")]
+        exitOnly.defaultRoute = "ts"
+        XCTAssertNotEqual(StatsMath.exitLabel(StatsMath.home, setup: exitOnly, running: exitOnly, tsNames: [:], captured: nil)?.via, "Tailscale")
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let stored = [StatsMath.home: StoredExit(id: StatsMath.home, code: "HM", name: "Home network", hue: 3, via: "Tailscale")]
+        let source = StatsSource(exits: { stored }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] },
+                                 peaks: { _, _ in [] }, tests: { [] }, spans: { _, _ in [] })
+        let home = StatsMath.view(.week, now: now, setup: exitOnly, source: source).exits[StatsMath.home]
+        XCTAssertEqual(home?.name, "Home network")
+        XCTAssertNotEqual(home?.via, "Tailscale")
+    }
+
     func testTheRuleWireKeepsOnlyTheEndingAndKind() throws {
         let rules = StatsMath.countedRules(localNamesSetup)
         let name = "printer.lan"
@@ -221,7 +350,7 @@ final class StatsSitesTests: XCTestCase {
         s.routes = [Route(id: "us")]
         s.sites = ["netflix.com": "us", "news.example": DIRECT, "ads.example": BLOCK, "Bad Name": "us"]
         XCTAssertEqual(StatsMath.countedSites(s), ["netflix.com", "news.example"])
-        s.sites = Dictionary(uniqueKeysWithValues: (0..<60).map { ("s\($0).example", DIRECT) })
+        s.sites = Dictionary(uniqueKeysWithValues: (0..<(SiteMatch.max + 10)).map { ("s\($0).example", DIRECT) })
         let counted = StatsMath.countedSites(s)
         XCTAssertEqual(counted.count, SiteMatch.max)
         XCTAssertNotNil(SiteMatch.accepted(counted))

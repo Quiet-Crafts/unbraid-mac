@@ -2,6 +2,51 @@ import XCTest
 
 /// What a backup holds, how it is checked before anything changes, and how a restore merges it into this Mac's setup.
 final class BackupTests: XCTestCase {
+    func testOnlyLocalReaderAcceptsSecondAccountFormat() throws {
+        var setup = Setup()
+        let portable = Setup.localRulesEncoder(trusted: false)
+        portable.outputFormatting = .sortedKeys
+        let before = try portable.encode(setup)
+        setup.home.tsAccount = "abcd1234"
+        XCTAssertEqual(setup.format, 12)
+        let data = try Setup.trustedEncoder().encode(setup)
+        XCTAssertEqual((try JSONSerialization.jsonObject(with: data) as? [String: Any])?["version"] as? Int, 12)
+        XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: data), setup)
+        XCTAssertThrowsError(try Setup.localRulesDecoder(trusted: false).decode(Setup.self, from: data))
+        XCTAssertEqual(try portable.encode(setup), before)
+    }
+
+    func testARestoreSaysWhenTailscaleNeedsASignIn() {
+        func said(_ setup: Setup, _ signIn: BackupTexts.TailscaleSignIn) -> [String] {
+            let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup))
+            return BackupTexts.restoreNotes(plan, accounts: [:], tailscale: signIn, tunnelUp: false).filter { $0.contains("Tailscale") }
+        }
+        let exit = Setup(routes: [Route(id: "a", tsExit: "100.64.0.1")], defaultRoute: "a")
+        XCTAssertEqual(said(exit, .none), ["This Mac isn't signed in to Tailscale. Routes through a Tailscale exit have no internet until you sign in under Settings › Tailscale."])
+        XCTAssertEqual(said(exit, .ended), ["The Tailscale sign-in on this Mac has ended. Routes through a Tailscale exit have no internet until you sign in again under Settings › Tailscale."])
+        XCTAssertEqual(said(exit, .done), [])
+        XCTAssertEqual(said(Setup(), .none), [])
+    }
+
+    func testAccountIsLocalEvenInAFullBackup() throws {
+        var s = full()
+        let encoder = Setup.trustedEncoder()
+        encoder.outputFormatting = .sortedKeys
+        let old = try encoder.encode(s)
+        XCTAssertFalse(String(decoding: old, as: UTF8.self).contains("tsAccount"))
+        s.home.tsAccount = "abcd1234"
+        let portable = try Setup.localRulesEncoder(trusted: false).encode(s)
+        XCTAssertFalse(String(decoding: portable, as: UTF8.self).contains("abcd1234"))
+        XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: encoder.encode(s)).home.tsAccount, "abcd1234")
+        for keys in [true, false] {
+            let data = Backup.export(s, app: "fixture", created: .distantPast, keys: keys, localRules: false)
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("abcd1234"))
+            XCTAssertNil(try Backup.read(data, localRules: false).setup.home.tsAccount)
+        }
+        s.home.tsAccount = nil
+        XCTAssertEqual(try encoder.encode(s), old)
+    }
+
     func testRestorePreservesLocalTailscaleNameWithoutExportingIt() throws {
         var original = full()
         let currentName = "synthetic-current"
@@ -134,7 +179,7 @@ final class BackupTests: XCTestCase {
         XCTAssertTrue(back.keys)
         XCTAssertEqual(back.setup, Backup.contents(s, keys: true))
         XCTAssertEqual(back.setup.profile, "Home")
-        XCTAssertEqual(back.summary, Backup.Summary(routes: 6, apps: 5, websites: 2, profiles: 2, servers: 3, keyless: 0, homeTunnel: true))
+        XCTAssertEqual(back.summary, Backup.Summary(routes: 6, apps: 7, websites: 2, profiles: 2, servers: 3, keyless: 0, homeTunnel: true))
         let top = try XCTUnwrap(JSONSerialization.jsonObject(with: Backup.export(s, app: "1.2.0", created: Date(timeIntervalSince1970: 2), keys: false)) as? [String: Any])
         XCTAssertEqual(Set(top.keys), ["format", "platform", "app", "created", "keys", "mac"])
         XCTAssertEqual(top["format"] as? Int, 1); XCTAssertEqual(top["platform"] as? String, "mac"); XCTAssertEqual(top["created"] as? Int, 2000)
@@ -351,7 +396,7 @@ final class BackupTests: XCTestCase {
         _ = refused(f.with { $0.sites["Example.COM"] = DIRECT })
         _ = refused(f.with { $0.sites["example.net"] = "gone" })
         let many = f.with { s in s.sites = Dictionary(uniqueKeysWithValues: (0...Sites.max).map { ("site\($0).example.com", DIRECT) }) }
-        XCTAssertEqual(many.sites.count, 51)
+        XCTAssertEqual(many.sites.count, 5_001)
         _ = refused(many)
         _ = refused(f.with { s in s.profiles[0].sites = Dictionary(uniqueKeysWithValues: (0...Sites.max).map { ("site\($0).example.com", DIRECT) }) })
         _ = refused(f.with { $0.profiles.append(Profile(name: "work", defaultRoute: "nl")) })
@@ -375,10 +420,11 @@ final class BackupTests: XCTestCase {
             s.routes += [Route(id: "t2", tsExit: "100.64.0.2")]
             s.profiles.append(Profile(name: "Odd", defaultRoute: "t1", apps: ["org.example.a": "t2"]))
         }
-        XCTAssertEqual(refused(two), "profile Odd can't run")
+        // Two Tailscale exit routes run now: the profile's default node is used and the other route's apps are blocked.
+        XCTAssertNoThrow(try Backup.valid(two))
         XCTAssertNoThrow(try Backup.valid(f.with { $0.profiles.append(Profile(name: "Fine", defaultRoute: "t1", apps: ["org.example.a": "t1"])) }))
         // The live setup too.
-        XCTAssertEqual(refused(two.with { $0.apps["org.example.a"] = "t1"; $0.apps["org.example.b"] = "t2" }), "its setup can't run")
+        XCTAssertNoThrow(try Backup.valid(two.with { $0.apps["org.example.a"] = "t1"; $0.apps["org.example.b"] = "t2" }))
     }
 
     func testTheInnerSetupIsReadStrictly() throws {
@@ -528,6 +574,32 @@ final class BackupTests: XCTestCase {
             mac["opts"] = opts
         }
         XCTAssertNil(try Backup.read(data).setup.opts["ivpn"]?["list"])
+    }
+
+    func testMeshExitsKeepTheirAssignmentsWhenAnOwnServerIsRemoved() throws {
+        var setup = full()
+        setup.routes.append(Route(id: "nb", nbExit: "example-exit"))
+        let ids = ["t1", "nb"]
+        let bytes = try edited(setup) { mac in
+            var routes = mac["routes"] as? [[String: Any]] ?? []
+            for i in routes.indices where ids.contains(routes[i]["id"] as? String ?? "") { routes[i]["own"] = "s1" }
+            mac["routes"] = routes
+        }
+        var restored = try Backup.read(bytes, netbirdSupported: true).setup
+        for id in ids { XCTAssertNil(try XCTUnwrap(restored.route(id)).own) }
+        for i in setup.routes.indices where ids.contains(setup.routes[i].id) { setup.routes[i].own = "s1" }
+        for original in [setup, restored] {
+            restored = original
+            restored.defaultRoute = "nb"
+            restored.apps["org.example.mesh"] = "t1"
+            restored.removeServer("s1")
+            XCTAssertNil(restored.route("w1"))
+            XCTAssertEqual(restored.route("nb")?.nbExit, "example-exit")
+            XCTAssertNotNil(restored.route("t1")?.tsExit)
+            for id in ids { XCTAssertNil(try XCTUnwrap(restored.route(id)).own) }
+            XCTAssertEqual(restored.defaultRoute, "nb")
+            XCTAssertEqual(restored.apps["org.example.mesh"], "t1")
+        }
     }
 
     /// A route saved without keys must describe the very server it names: this Mac's config for that server is what
@@ -761,7 +833,7 @@ final class BackupTests: XCTestCase {
         same.profile = nil
         let start = ContinuousClock.now
         XCTAssertNoThrow(try Backup.valid(same))
-        XCTAssertLessThan(ContinuousClock.now - start, .seconds(20))
+        XCTAssertLessThan(ContinuousClock.now - start, .seconds(20 * SpeedLimit.slower))
     }
 
     func testTailnetDNSSnapshotNeverEntersBackup() throws {
@@ -994,7 +1066,7 @@ final class BackupTests: XCTestCase {
         let newer = try edited(full()) { $0["version"] = Setup.format + 1 }
         XCTAssertEqual(failure { try Backup.read(newer) }, .newer)
         var top = try XCTUnwrap(JSONSerialization.jsonObject(with: Backup.export(full(), app: "", created: .now, keys: true)) as? [String: Any])
-        top["format"] = 2
+        top["format"] = Backup.format + 1
         XCTAssertEqual(failure { try Backup.read(JSONSerialization.data(withJSONObject: top)) }, .newer)
         XCTAssertEqual(Backup.Failure.newer.message, "This backup was made by a newer unbraid. Update unbraid to restore it.")
         // Made by the Android app: the real file it wrote, and the shape of a full one.
@@ -1295,6 +1367,28 @@ final class BackupTests: XCTestCase {
         XCTAssertThrowsError(try read(s, keys: false))
     }
 
+    func testShadowsocksUsesTheSameLabelOnTheServerAndRoute() async throws {
+        let old = SsProfile(name: "Oness://aes-256-gcm:pw@b.example:443#Two", server: "203.0.113.1", port: 443,
+                            method: "aes-256-gcm", password: "pw", plugin: "v2ray-plugin", pluginOpts: "tls;path=/one")
+        let s = Setup(routes: [Route(id: "r", ss: old, own: "s")], defaultRoute: "r", servers: [OwnServer(id: "s", ss: old)])
+        XCTAssertEqual(s.servers.first?.name, "Shadowsocks")
+        XCTAssertEqual(s.routes.first?.name, "Shadowsocks")
+        let picked = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: [:], last: [:], offline: true) { _ in nil }
+        XCTAssertEqual(picked.links["r"]?.server.name, "Shadowsocks")
+        let saved = try Backup.read(Backup.export(s, app: "3.9", created: .now, keys: false)).setup
+        XCTAssertEqual(saved.servers.first?.ss?.name, "Shadowsocks")
+        XCTAssertEqual(saved.routes.first?.ss?.name, "Shadowsocks")
+        for name in ["Shadowsocks", "Two ss://example"] {
+            var second = old
+            second.name = name; second.password = "other"; second.pluginOpts = "tls;path=/two"
+            let phone = try XCTUnwrap(saved.refilled("s", with: OwnServer(id: "", ss: second)))
+            let from = try Backup.read(Backup.export(saved, app: "3.9", created: .now, keys: false))
+            let restored = Backup.plan(onto: phone, from: from, keepPrevious: false, now: .now, judge: false).setup
+            XCTAssertTrue(restored.servers.first?.keyless == true)
+            XCTAssertTrue(restored.routes.first?.keyless == true)
+        }
+    }
+
     /// Judged by their fields, a saved Shadowsocks server is still held to every rule the import makes: what an import
     /// never writes is refused from a file too, the `cert=` option (it reads a file on this Mac) included.
     func testAShadowsocksProfileFromAFileIsChecked() throws {
@@ -1345,6 +1439,20 @@ final class BackupTests: XCTestCase {
         XCTAssertThrowsError(try BackupFile.save(big, app: "1.4.3", keys: false, passphrase: "test password", to: url)) {
             XCTAssertEqual(($0 as? BackupFile.Unrestorable)?.tooBig, true)
             XCTAssertEqual(BackupTexts.saveFailure($0), BackupTexts.tooBig)
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
+    }
+
+    /// Over the file's own limit is too large, with the words that say so: nothing about it is damaged.
+    func testASetupLargerThanTheFileMayBeIsSaidAsTooLarge() throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("unbraid-\(UUID().uuidString).unbraid")
+        defer { try? FileManager.default.removeItem(at: url) }
+        let fill = String(repeating: String(repeating: "a", count: 60) + ".", count: 3)
+        var big = Setup()
+        big.sites = Dictionary(uniqueKeysWithValues: (0..<Sites.max).map { ("s\($0).\(fill)example", BLOCK) })
+        big.profiles = (0..<10).map { Profile(name: "P\($0)", defaultRoute: DIRECT, sites: big.sites) }
+        XCTAssertThrowsError(try BackupFile.save(big, app: "1.5.2", keys: false, passphrase: "test password", to: url)) {
+            XCTAssertEqual(BackupTexts.saveFailure($0), "This setup is too large for a backup")
         }
         XCTAssertFalse(FileManager.default.fileExists(atPath: url.path))
     }
@@ -1415,7 +1523,7 @@ final class BackupTests: XCTestCase {
         }
         let start = Date()
         _ = Backup.strength(String(repeating: "abcdefghij", count: 10_000))
-        XCTAssertLessThan(Date().timeIntervalSince(start), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 1 * SpeedLimit.slower)
         var g = SystemRandomNumberGenerator()
         let alphabet = Array("abcdefghijkmnopqrstuvwxyzABCDEFGHJKLMNPQRSTUVWXYZ23456789!#$%&*+-=?@")
         XCTAssertLessThan((0..<500).filter { _ in Backup.strength(String((0..<16).map { _ in alphabet.randomElement(using: &g)! })) != .hard }.count, 25)
@@ -1743,12 +1851,20 @@ final class BackupTests: XCTestCase {
         XCTAssertEqual(content.setup.sites, ["ordinary.example": DIRECT])
         XCTAssertEqual(content.setup.profiles[0].sites, ["work.example": DIRECT])
         XCTAssertEqual(content.setup.profiles[1].sites, [:])
-        XCTAssertEqual(content.summary.websites, 1)
+        XCTAssertEqual(content.summary.websites, 2, "One in the setup, one in a profile")
         let local = Setup(sites: ["co.uk": BLOCK])
         let plan = Backup.plan(onto: local, from: content, keepPrevious: true, now: .now)
         XCTAssertEqual(plan.setup.sites, ["ordinary.example": DIRECT])
         XCTAssertEqual(plan.setup.profiles.last?.sites, ["co.uk": BLOCK])
         XCTAssertEqual(try JSONDecoder().decode(Setup.self, from: JSONEncoder().encode(local)).sites, ["co.uk": BLOCK])
+    }
+
+    func testASkippedWebsiteOfTheProfileInUseCountsOnce() throws {
+        var incoming = full()
+        incoming.sites = ["co.uk": BLOCK]
+        for i in incoming.profiles.indices { incoming.profiles[i].sites = incoming.profiles[i].name == incoming.profile ? incoming.sites : [:] }
+        XCTAssertTrue(incoming.profiles.contains { $0.name == incoming.profile })
+        XCTAssertEqual(try read(incoming).skippedSites.ruleCount, 1)
     }
 
     func testRestoreRejectsDamagedRulesEvenIfTheyWouldBeLeftOut() throws {
@@ -2378,5 +2494,33 @@ extension BackupTests {
             let used = Set(Backup.plan(onto: withProxy(), from: content, keepPrevious: true, now: .now, held: held, judge: false).setup.routes.compactMap(\.socks5?.item))
             XCTAssertEqual(Set(Backup.passwords(content, onto: withProxy(), held: held).keys), used.intersection(content.passwords.keys))
         }
+    }
+}
+
+extension BackupTests {
+    func testARestoreSaysWhenNetbirdNeedsASignIn() {
+        func said(_ setup: Setup) -> [String] {
+            let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup))
+            return BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false).filter { $0.contains("NetBird") }
+        }
+        var rules = Setup()
+        rules.prefs.dnsRules = [.init(names: "a.example", server: "192.168.1.1", via: .netbird)]
+        XCTAssertEqual(said(rules), ["What goes through NetBird is blocked until you sign in on this Mac.",
+                                     "NetBird Local names rules need “Reach your NetBird network” turned on."])
+        XCTAssertEqual(said(Setup(routes: [Route(id: "nb", nbExit: "exit-home")], defaultRoute: "nb")),
+                       ["Routes through a NetBird exit have no internet until you sign in on this Mac."])
+        XCTAssertEqual(said(Setup()), [])
+    }
+
+    func testRestoringNetbirdLocalNamesRulesSaysTheyNeedReach() {
+        var setup = Setup(home: Home(nbManagementUrl: "https://example.org", nbPrivateKey: "fixture-device"))
+        setup.prefs.dnsRules = [.init(names: "corp.example.org", server: "192.0.2.53", via: .netbird)]
+        func notes(_ setup: Setup) -> [String] {
+            let plan = Backup.Plan(setup: setup, holds: Backup.Summary(setup), replaces: Backup.Summary(setup))
+            return BackupTexts.restoreNotes(plan, accounts: [:], tunnelUp: false).filter { $0.contains("NetBird") }
+        }
+        XCTAssertEqual(notes(setup), ["NetBird Local names rules need “Reach your NetBird network” turned on."])
+        setup.home.netbird = true
+        XCTAssertTrue(notes(setup).isEmpty)
     }
 }

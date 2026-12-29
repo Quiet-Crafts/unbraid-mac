@@ -198,6 +198,8 @@ final class AirApiTests: XCTestCase {
         let found = try await p.link(pinned("Beta", ip: "203.0.113.9"), account) { nl }
         XCTAssertEqual(found.server.name, "Beta")
         await ProviderFixtures.rejects { _ = try await p.link(pinned("Gamma", ip: "203.0.113.2"), account) { nl } }
+        // Also with one server left on the host name.
+        await ProviderFixtures.rejects { _ = try await p.link(pinned("Gamma", ip: nl[0].ips[0]), account) { [nl[0]] } }
     }
 
     func testOldAccountDecodes() throws {

@@ -3,6 +3,17 @@ import XCTest
 final class RedactTests: XCTestCase {
     private let key = "aGVsbG8taGVsbG8taGVsbG8taGVsbG8taGVsbG8tMTI="
 
+    func testNetbirdDnsIsHiddenAsAField() {
+        for field in ["nbDns", "nb_dns"] {
+            let json = #""\#(field)":[{"names":"lab.example.org","servers":[{"addr":"192.0.2.53"}]}]"#
+            XCTAssertEqual(Redact.hiding(json).trimmingCharacters(in: CharacterSet(charactersIn: "\"")), "[hidden]")
+            XCTAssertEqual(Redact.hiding("\(field): lab.example.org 192.0.2.53"), "[hidden]")
+        }
+        for field in ["nbSuffixAllowed", "nb_suffix_allowed"] {
+            XCTAssertEqual(Redact.hiding("\(field): lab.example.org"), "[hidden]")
+        }
+    }
+
     func testKeysAndConfigFragmentsAreRemoved() {
         let raw = "decode config: {\"type\":\"wireguard\",\"private_key\":\"\(key)\",\"peers\":[{\"public_key\":\"\(key)\"}]} password=hunter2"
         let out = Redact.clean(raw)
@@ -341,7 +352,7 @@ final class RedactTests: XCTestCase {
             _ = Redact.hiding(text)
             let seconds = Date().timeIntervalSince(start)
             // (Debug build on a busy machine: only a guard against a hang; the ratio test below catches a scan that rereads the text for each place.)
-            XCTAssertLessThan(seconds, 15,String(text.prefix(20)))
+            XCTAssertLessThan(seconds, 15 * SpeedLimit.slower, String(text.prefix(20)))
         }
     }
 

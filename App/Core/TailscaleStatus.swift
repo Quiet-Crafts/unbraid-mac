@@ -19,6 +19,32 @@ nonisolated enum TailscaleStatus: Equatable, Sendable {
     }
 }
 
+/// The day this Mac's sign-in ends, which the tailnet sets. It can only be renewed once it has ended.
+nonisolated enum SignInEnd {
+    static let title = "Your Tailscale sign-in ends"
+    static let footer = "When your sign-in ends, Tailscale disconnects. You can then sign in again here. Until you do, apps using a Tailscale exit have no internet and home access through Tailscale stops."
+
+    private static func days(_ end: Int64?, _ now: Date, _ calendar: Calendar) -> Int? {
+        guard let end, Date(timeIntervalSince1970: TimeInterval(end)) > now else { return nil }
+        return calendar.dateComponents([.day], from: calendar.startOfDay(for: now),
+                                       to: calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(end)))).day
+    }
+
+    /// In Settings from two weeks before.
+    static func line(_ end: Int64?, now: Date = .now, calendar: Calendar = .current) -> String? {
+        guard let end, let days = days(end, now, calendar), days <= 14 else { return nil }
+        let date = Date(timeIntervalSince1970: TimeInterval(end)).formatted(Date.FormatStyle(calendar: calendar, timeZone: calendar.timeZone).day().month(.wide))
+        return "Your sign-in ends on \(date)"
+    }
+
+    /// Once, the day before, or on the day itself when unbraid wasn't on.
+    static func notice(_ end: Int64?, told: Int64?, now: Date = .now, calendar: Calendar = .current) -> (title: String, body: String)? {
+        guard end != told, let days = days(end, now, calendar), days <= 1 else { return nil }
+        return ("\(title) \(days == 0 ? "today" : "tomorrow")",
+                "When it ends, apps using a Tailscale exit lose internet access and home access through Tailscale stops. Sign in again in unbraid.")
+    }
+}
+
 /// Presentation and copy checks for the currently visible, in-memory device directory.
 nonisolated struct TailnetDevices {
     typealias Device = EngineWire.Devices.Device
@@ -237,6 +263,14 @@ nonisolated struct TailnetDevices {
             for device in owner.devices where device.id != directory.me?.id { add(device, group: group) }
         }
         return (rows, !conflicts.isEmpty)
+    }
+
+    /// The line under a device's name. One whose sign-in ran out says only that, not when it was last seen.
+    static func state(_ device: Device, online: Bool, now: Date) -> String {
+        let expired = device.expired == true
+        return [expired ? "Needs to sign in again" : online ? "Online" : "Offline", online || expired ? nil : seen(device.lastSeen, now: now),
+                device.os.isEmpty ? nil : device.os, device.exitOption ? "Exit node" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
     }
 
     static func seen(_ lastSeen: Int64, now: Date) -> String? {

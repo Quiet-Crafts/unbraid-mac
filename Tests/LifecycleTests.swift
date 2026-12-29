@@ -2,6 +2,53 @@ import Foundation
 import XCTest
 
 final class LifecycleTests: XCTestCase {
+    /// An app that starts leaves the engine alone only when it runs exactly the app's own configuration.
+    func testATakeoverKeepsOnlyTheUsersOwnEngineThatRunsTheSame() {
+        XCTAssertTrue(Lifecycle.runsAlready(Lifecycle.revisions(["running": "a", "durable": "a"]), wanted: "a"))
+        XCTAssertTrue(Lifecycle.runsAlready(Lifecycle.revisions(["running": "a"]), wanted: "a"), "Not sealed: sealed again, not restarted")
+        for other in [["running": "b", "durable": "a"], ["durable": "a"], [:], ["running": "a", "foreign": "1"],
+                      ["running": "a", "fallback-durable": "a", "fallback-running": "1"], ["running": "a", "stale-running": "1"]] {
+            XCTAssertFalse(Lifecycle.runsAlready(Lifecycle.revisions(other), wanted: "a"), "\(other)")
+        }
+    }
+
+    /// The record of what runs is enough to build the very same configuration again: the app's own way into each exit is
+    /// in it. A new one, as every start made before, is another configuration.
+    func testTheRecordOfWhatRunsBuildsTheSameConfiguration() throws {
+        var setup = Setup(routes: [Route(id: "ts-exit", tsExit: "100.64.0.5")], defaultRoute: DIRECT)
+        setup.home.tailscale = true
+        func revision(_ probe: Running.Probe) throws -> String {
+            let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "", probe: (probe.port, probe.password))
+            return Staging.revision(try ConfigVet.check(Compiler.compile(input)))
+        }
+        let probe = Running.Probe(port: 23456, password: "first")
+        let record = Running.State(setup: setup, links: [:], accounts: [:], probe: probe)
+        let read = try JSONDecoder().decode(Running.State.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(try revision(XCTUnwrap(read.probe)), try revision(probe))
+        XCTAssertNotEqual(try revision(.init(port: 23456, password: "second")), try revision(probe))
+        XCTAssertNotEqual(try revision(.init(port: 23457, password: "first")), try revision(probe))
+    }
+
+    /// Tailscale's port is drawn anew by every start of the app, so the record holds the one the engine runs with.
+    func testTheRecordOfWhatRunsHoldsTailscalesPort() throws {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.home.tailscale = true
+        func revision(_ port: Int?) throws -> String {
+            var input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "")
+            if let port { input.tsPort = port }
+            return Staging.revision(try ConfigVet.check(Compiler.compile(input)))
+        }
+        let port = Compiler.tsPort == 50_000 ? 50_001 : 50_000
+        let record = Running.State(setup: setup, links: [:], accounts: [:], tsPort: port)
+        let read = try JSONDecoder().decode(Running.State.self, from: JSONEncoder().encode(record))
+        XCTAssertEqual(try revision(XCTUnwrap(read.tsPort)), try revision(port))
+        XCTAssertNotEqual(try revision(nil), try revision(port), "another port is another configuration")
+        // An older version's record has none: this process's own port, as before.
+        let old = try JSONEncoder().encode(Running.State(setup: setup, links: [:], accounts: [:]))
+        XCTAssertFalse(String(decoding: old, as: UTF8.self).contains("tsPort"))
+        XCTAssertNil(try JSONDecoder().decode(Running.State.self, from: old).tsPort)
+    }
+
     func testSeparateSafeSealCannotBootstrapPublication() throws {
         let installed = try install()
         let seal = try XCTUnwrap(SealedPolicy.encode("{\"safe\":true}", owner: 501))
@@ -49,6 +96,30 @@ final class Loop2Tests: XCTestCase {
         XCTAssertTrue(retry.contains("let givesUp = denyAllRuns && givesUpBlocking"),
                       "Only an actual deny-all may stop at the retry limit")
         XCTAssertTrue(retry.contains("if givesUp { stopAdopting(); return giveUpBlocking(failure) }"))
+    }
+
+    /// Read at the takeover, before anything is compiled, and written by every engine after it.
+    func testATakeoverKeepsTailscalesPort() throws {
+        XCTAssertTrue(try connectionCode(after: "removedPins.remember(r.blocked, setup: s, accounts: accounts)\n                // Do not leave", before: "same = await tunnel.running(")
+            .contains("if let port = record?.tsPort { tsPort = port }\n                var input = makeInput("))
+        XCTAssertTrue(try connectionCode(after: "private func makeInput(", before: "return input").contains("input.tsPort = tsPort"))
+        XCTAssertTrue(try connectionCode(after: "private func sealPause(", before: "return Lifecycle.pausedSeal(").contains("input.tsPort = tsPort"), "the paused seal too")
+        XCTAssertTrue(try connectionCode(after: "if !blocking && !interim && input.setup.testing.isEmpty {", before: "Running.blocker(nil)")
+            .contains("probe: probe, tsPort: input.tsPort)"))
+        XCTAssertTrue(try connectionCode(after: "private func netbirdChanged(", before: "store.update").contains("probe: probe, tsPort: remembered.tsPort)"))
+    }
+
+    func testTheSealedPauseKnowsNetbirdsNetworks() throws {
+        let sealed = try connectionCode(after: "private func sealPause(", before: "return Lifecycle.pausedSeal(")
+        XCTAssertTrue(sealed.contains("netbirdWatch.rules(for: setup, saved: store.setup).write(to: &input)"))
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/Engine/NetbirdWatch.swift")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8)
+            .contains("guard setup.netbird, let key = setup.home.nbAccount, key == saved.home.nbAccount else { return .init() }"))
+    }
+
+    func testAPauseHoldsNetbirdsNamesAndLooksAgainWhenTheyChange() throws {
+        XCTAssertTrue(try connectionCode(after: "func makePausedInput(", before: "\n    }").contains("input.holdNamesWhilePaused(of: s)"))
+        XCTAssertTrue(try connectionCode(after: "input.remembered != latest.remembered", before: "input = latest").contains("input.heldNetbird != latest.heldNetbird"))
     }
 
     // The test bundle has no Connection or Network Extension controller. Check that the real callers use the policy.
@@ -461,6 +532,30 @@ final class RevokeTests: XCTestCase {
 }
 
 final class HealthScheduleTests: XCTestCase {
+    /// A failed check is confirmed first, and that takes seconds: a speed test started meanwhile keeps its route's server.
+    func testARoundIsDroppedWhenASpeedTestStartsMeanwhile() {
+        let round = HealthRound(engine: [3, 4, 2], resets: 1, speedTests: 7)
+        XCTAssertTrue(round.stands(round, on: true, testing: false))
+        var started = round
+        started.speedTests += 1
+        XCTAssertFalse(round.stands(started, on: true, testing: true), "it runs")
+        XCTAssertFalse(round.stands(started, on: true, testing: false), "it already ended")
+        XCTAssertFalse(round.stands(round, on: true, testing: true), "one from before still runs")
+    }
+
+    func testARoundIsDroppedWhenItsEngineOrNetworkChanged() {
+        let round = HealthRound(engine: [3, 4, 2], resets: 1, speedTests: 7)
+        for i in round.engine.indices {
+            var now = round
+            now.engine[i] += 1
+            XCTAssertFalse(round.stands(now, on: true, testing: false))
+        }
+        var moved = round
+        moved.resets += 1
+        XCTAssertFalse(round.stands(moved, on: true, testing: false))
+        XCTAssertFalse(round.stands(round, on: false, testing: false), "paused or off")
+    }
+
     private let t = ContinuousClock.now
 
     func testQuickRecoverAndCooldown() {
@@ -476,6 +571,88 @@ final class HealthScheduleTests: XCTestCase {
         XCTAssertEqual(s.due(hold: t + .seconds(180)), t + .seconds(180))
         s.record(true, now: t + .seconds(61))
         XCTAssertEqual(s, HealthSchedule.Streak())
+    }
+
+    /// A provider or saved protocol edit clears that tag's hold, so fresh failures are seen at once.
+    func testProviderEditClearsItsHold() {
+        let t = ContinuousClock.now
+        var p = HealthSchedule(now: t - .seconds(120))
+        p.restart(now: t - .seconds(120))
+        for seconds in [-60, -50, -40] {
+            XCTAssertTrue(p.finish(["r-one": false], regular: false, now: t + .seconds(seconds), draw: 48, networkUp: true).isEmpty)
+        }
+        XCTAssertEqual(p.finish(["r-one": false], regular: false, now: t, draw: 48, networkUp: true), ["r-one"])
+        p.restart(now: t + .seconds(20))
+        p.changed(["r-one"])
+        for seconds in [20, 30, 40] {
+            XCTAssertTrue(p.finish(["r-one": false], regular: false, now: t + .seconds(seconds), draw: 48, networkUp: true).isEmpty)
+        }
+        XCTAssertEqual(p.finish(["r-one": false], regular: false, now: t + .seconds(80), draw: 48, networkUp: true), ["r-one"])
+    }
+
+    func testChangingProviderOrSavedProtocolResetsOnlyItsOwnTag() {
+        let route = Route(id: "one", loc: Location(provider: "airvpn"))
+        let other = Route(id: "two", loc: Location(provider: "airvpn"))
+        let groups = ["r-one": ["one"], "r-two": ["two"]]
+        var choices: [String: (String, String?)] = [:]
+        func changed(_ r: Route) -> Set<String> {
+            HealthSchedule.changedProviderOrProtocol(Setup(routes: [r, other], defaultRoute: r.id), groups: groups, previous: &choices)
+        }
+        XCTAssertTrue(changed(route).isEmpty)
+        var automatic = route
+        automatic.loc.proto = AutoProtocol.key
+        XCTAssertEqual(changed(automatic), ["r-one"])
+        AutoProtocol.toTcp("one")
+        defer { AutoProtocol.reset() }
+        XCTAssertTrue(changed(automatic).isEmpty)
+        XCTAssertEqual(changed(route), ["r-one"])
+        var moved = route
+        moved.loc.country = "DE"
+        XCTAssertTrue(changed(moved).isEmpty)
+        var replacement = route
+        replacement.loc = Location(provider: "ivpn")
+        XCTAssertEqual(changed(replacement), ["r-one"])
+        XCTAssertTrue(changed(replacement).isEmpty)
+    }
+
+    /// A provider or protocol edit clears the tag's failure streak and history with its hold, so one fresh failure
+    /// doesn't fail over at once.
+    func testProviderEditClearsItsStreakAndHistory() {
+        let t = ContinuousClock.now
+        var p = HealthSchedule(now: t)
+        p.restart(now: t)
+        for seconds in [0, 10, 20, 60] {
+            _ = p.finish(["r-one": false], regular: true, now: t + .seconds(seconds), draw: 48, networkUp: true)
+        }
+        XCTAssertNotNil(p.streaks["r-one"])
+        XCTAssertNotNil(p.history["r-one"])
+        p.changed(["r-one"])
+        XCTAssertNil(p.streaks["r-one"])
+        XCTAssertNil(p.history["r-one"])
+        XCTAssertFalse(p.silent("r-one", now: t + .seconds(60)))
+        XCTAssertTrue(p.finish(["r-one": false], regular: false, now: t + .seconds(61), draw: 48, networkUp: true).isEmpty)
+    }
+
+    /// Two routes on one tunnel keep their own saved choices; order, adding and removing a route are not edits.
+    func testChangingProviderOrSavedProtocolComparesEachRouteOnATunnel() {
+        var one = Route(id: "one", loc: Location(provider: "airvpn"))
+        let two = Route(id: "two", loc: Location(provider: "airvpn"))
+        let three = Route(id: "three", loc: Location(provider: "ivpn"))
+        var choices: [String: (String, String?)] = [:]
+        var setup = Setup(routes: [one, two], defaultRoute: "one")
+        func changed(_ routes: [Route], _ ids: [String]) -> Set<String> {
+            setup.routes = routes
+            return HealthSchedule.changedProviderOrProtocol(setup, groups: ["r": ids], previous: &choices)
+        }
+        XCTAssertTrue(changed([one, two], ["one", "two"]).isEmpty)
+        var automatic = two
+        automatic.loc.proto = AutoProtocol.key
+        XCTAssertEqual(changed([one, automatic], ["one", "two"]), ["r"])
+        XCTAssertTrue(changed([one, automatic], ["two", "one"]).isEmpty, "order is not an edit")
+        XCTAssertTrue(changed([one, automatic, three], ["three", "one", "two"]).isEmpty, "adding a route is not an edit")
+        XCTAssertTrue(changed([one, automatic], ["one", "two"]).isEmpty, "removing a route is not an edit")
+        one.loc = Location(provider: "ivpn")
+        XCTAssertEqual(changed([one, automatic], ["one", "two"]), ["r"])
     }
 
     func testQuickChecksUseAnotherTunnelToBlameFailures() {
@@ -533,6 +710,75 @@ final class HealthScheduleTests: XCTestCase {
         XCTAssertFalse(p.dropping("a"))
         p.restart(now: t + .seconds(400))
         XCTAssertFalse(p.dropping("a"))
+    }
+
+    /// "a" doesn't answer and "b" loses checks, as seen before the Mac sleeps.
+    private func troubled() -> HealthSchedule {
+        var p = HealthSchedule(now: t)
+        for (i, ok) in [false, true, false, true, false].enumerated() {
+            _ = p.finish(["a": false, "b": ok, "c": true], regular: true, now: t + .seconds(i * 50), draw: 48)
+        }
+        XCTAssertTrue(p.silent("a", now: t + .seconds(200)))
+        XCTAssertTrue(p.dropping("b"))
+        return p
+    }
+
+    /// The Mac slept: what the last checks found stands until the next check says otherwise.
+    func testASleepKeepsTheLastResultsUntilTheNextCheck() {
+        var p = troubled()
+        let wake = t + .seconds(1500)
+        p.restart(now: wake, slept: true)
+        XCTAssertTrue(p.silent("a", now: wake))
+        XCTAssertFalse(p.silent("c", now: wake))
+        XCTAssertTrue(p.dropping("b"))
+        // One more failed check doesn't make it look healthy, and one answer does.
+        _ = p.finish(["a": false, "b": true, "c": true], regular: true, now: wake + .seconds(30), draw: 48)
+        XCTAssertTrue(p.silent("a", now: wake + .seconds(30)))
+        _ = p.finish(["a": true, "b": true, "c": true], regular: true, now: wake + .seconds(80), draw: 48)
+        XCTAssertFalse(p.silent("a", now: wake + .seconds(80)))
+    }
+
+    /// Four failures in 50 seconds are not yet a route that stopped answering, and sleeping on it doesn't make it one.
+    func testASleepDoesNotTurnAShortRunOfFailuresIntoSilence() {
+        var p = HealthSchedule(now: t)
+        for seconds in [0, 10, 20, 50] { _ = p.finish(["a": false, "b": true], regular: false, now: t + .seconds(seconds), draw: 48) }
+        XCTAssertFalse(p.silent("a", now: t + .seconds(50)))
+        p.restart(now: t + .seconds(355), slept: true)
+        XCTAssertFalse(p.silent("a", now: t + .seconds(355)))
+    }
+
+    /// Kept results only say what was seen. Moving a route to another server still takes a full run of failures after the wake.
+    func testKeptResultsNeverMoveARoute() {
+        var p = troubled()
+        let wake = t + .seconds(1500)
+        p.restart(now: wake, slept: true)
+        XCTAssertTrue(p.streaks.isEmpty)
+        XCTAssertTrue(p.checks(["a", "b", "c"], now: wake + .seconds(29)).0.isEmpty)
+        for (seconds, dead) in [(30, false), (40, false), (50, false), (90, true)] {
+            XCTAssertEqual(p.finish(["a": false, "c": true], regular: false, now: wake + .seconds(seconds), draw: 48), dead ? ["a"] : [])
+        }
+    }
+
+    /// A network change, a new engine or Try Again: nothing seen before says anything about now.
+    func testOnlyASleepKeepsResults() {
+        var p = troubled()
+        p.restart(now: t + .seconds(300), slept: true)
+        p.restart(now: t + .seconds(301))
+        XCTAssertFalse(p.silent("a", now: t + .seconds(301)))
+        XCTAssertFalse(p.dropping("b"))
+        let before = HealthSchedule.Basis(engine: 1, resets: 4, sleeps: 2)
+        XCTAssertTrue(HealthSchedule.Basis(engine: 1, resets: 5, sleeps: 3).onlySlept(since: before))
+        XCTAssertTrue(HealthSchedule.Basis(engine: 1, resets: 6, sleeps: 4).onlySlept(since: before))
+        XCTAssertFalse(HealthSchedule.Basis(engine: 1, resets: 5, sleeps: 2).onlySlept(since: before), "a network change")
+        XCTAssertFalse(HealthSchedule.Basis(engine: 1, resets: 6, sleeps: 3).onlySlept(since: before), "a sleep and a network change")
+        XCTAssertFalse(HealthSchedule.Basis(engine: 2, resets: 5, sleeps: 3).onlySlept(since: before), "a sleep and a new engine")
+    }
+
+    /// A Mac that slept all night must not say in the morning what it saw the evening before.
+    func testResultsStandForAnHourAtMost() {
+        XCTAssertTrue(HealthSchedule.stands(checked: t, now: t + .seconds(3599)))
+        XCTAssertFalse(HealthSchedule.stands(checked: t, now: t + .seconds(3601)))
+        XCTAssertFalse(HealthSchedule.stands(checked: nil, now: t))
     }
 }
 
@@ -762,6 +1008,9 @@ final class ProtectedTests: XCTestCase {
         }
         XCTAssertTrue(wg(["0.0.0.0/0"]).checksInternet)
         XCTAssertTrue(wg(["192.168.1.0/24", "::/0"]).checksInternet)
+        XCTAssertTrue(wg(["0.0.0.0/1", "128.0.0.0/1"]).checksInternet)
+        XCTAssertTrue(wg(["128.0.0.0/1", "0.0.0.0/1"]).checksInternet)
+        XCTAssertFalse(wg(["0.0.0.0/1"]).checksInternet)
         XCTAssertFalse(wg(["192.168.1.0/24"]).checksInternet)
         var off = wg(["0.0.0.0/0"]); off.checkInternet = false
         XCTAssertFalse(off.checksInternet)
@@ -1128,6 +1377,7 @@ final class OffRouteTests: XCTestCase {
         XCTAssertEqual(decide(exit: "100.64.0.9", used: "n2"), .repair)
         XCTAssertEqual(decide(exit: "100.64.0.9", used: "n9"), .fine)
         XCTAssertEqual(decide(exit: "100.64.0.9", used: nil), .fine)
+        for unknown in ["home-mac", "fd7a:115c:a1e0::9"] { XCTAssertEqual(decide(exit: unknown, used: "n2"), .fine, unknown) }
         // A listed node without an id doesn't count as the routed one.
         XCTAssertEqual(decide(exit: "100.64.0.9", used: "n2", nodes: [(id: "", ip: "100.64.0.9"), (id: "n2", ip: "100.64.0.2")]), .repair)
     }
@@ -1310,6 +1560,20 @@ final class PauseStepTests: XCTestCase {
                         DnsRule(names: rule.names, server: rule.server, via: .tailscale)] {
             XCTAssertNotEqual(original, key([changed]))
         }
+    }
+
+    /// Signing out of NetBird during a pause changes what the pause refuses.
+    func testPauseKeyChangesWithTheNetbirdNamesItHolds() {
+        var home = Home(nbManagementUrl: "https://management.mesh.example.org", nbSuffixAllowed: "mesh.example.org")
+        home.netbird = true
+        home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        func key(_ home: Home) -> PauseKey {
+            var input = Compiler.Input(setup: Setup(routes: [], defaultRoute: DIRECT), links: [:], apps: [:], selfPattern: "")
+            input.holdNames(of: Setup(routes: [], defaultRoute: DIRECT, home: home))
+            return PauseKey(input)
+        }
+        XCTAssertEqual(key(home), key(home))
+        XCTAssertNotEqual(key(home), key(Home()))
     }
 
     private let t0 = ContinuousClock.now
@@ -2458,7 +2722,7 @@ final class ProbeResultTests: XCTestCase {
 
 final class TsDevicesTests: XCTestCase {
     private func peer(_ id: String, _ host: String, online: Bool = false, hidden: Bool = false) -> EngineWire.DevicePeer {
-        .init(id: id, host: host, dns: "fallback.example.com.", os: "macOS", ips: ["2001:db8::1", "192.0.2.1", "192.0.2.2"],
+        .init(id: id, host: host, dns: host.isEmpty ? "fallback.example.com." : "", os: "macOS", ips: ["2001:db8::1", "192.0.2.1", "192.0.2.2"],
               online: online, lastSeen: 42, exitOption: true, exit: false, sharee: hidden)
     }
 
@@ -2469,6 +2733,28 @@ final class TsDevicesTests: XCTestCase {
             .init(login: "owner", display: "Unused", peers: [peer("self", "Duplicate"), peer("b", "Beta"), peer("a", "", online: true)]),
             .init(login: "", display: "Guest", peers: [peer("c", "Laptop")])
         ], network: "example")
+    }
+
+    func testAnExpiredDeviceIsNoExitAndSaysWhy() throws {
+        var old = peer("old", "Old", online: true)
+        old.expired = true
+        old.ips = ["100.64.0.9", "fd7a:115c:a1e0::9"]
+        let fresh = EngineWire.DevicePeer(id: "new", host: "New", dns: "", os: "linux", ips: ["100.64.0.8", "fd7a:115c:a1e0::8"],
+                                          online: true, lastSeen: 42, exitOption: true, exit: false, sharee: false)
+        let snapshot = EngineWire.DeviceSnapshot(state: "Running", me: nil, groups: [.init(login: "", display: "", peers: [old, fresh])], network: "")
+        XCTAssertEqual(snapshot.nodes.map(\.id), ["new"])
+        XCTAssertEqual(snapshot.nodes.map(\.ip6), ["fd7a:115c:a1e0::8"])
+        let device = try XCTUnwrap(snapshot.devices?.owners.first?.devices.first { $0.id == "old" })
+        XCTAssertFalse(device.online)
+        XCTAssertFalse(device.exitOption)
+        XCTAssertEqual(TailnetDevices.state(device, online: device.online, now: .now), "Needs to sign in again · macOS")
+        XCTAssertEqual(TailnetDevices.state(device, online: true, now: .now), "Needs to sign in again · macOS", "also on this Mac's own row")
+        // What an extension of the build before sends has no such field.
+        var object = try XCTUnwrap(JSONSerialization.jsonObject(with: JSONEncoder().encode(device)) as? [String: Any])
+        object.removeValue(forKey: "expired")
+        let older = try JSONDecoder().decode(EngineWire.Devices.Device.self, from: JSONSerialization.data(withJSONObject: object))
+        XCTAssertNil(older.expired)
+        XCTAssertEqual(TailnetDevices.state(older, online: true, now: .now), "Online · macOS")
     }
 
     func testFilteringPreservesExitChoices() throws {
@@ -2496,6 +2782,48 @@ final class TsDevicesTests: XCTestCase {
         XCTAssertNil(extra.devices?.network)
         XCTAssertEqual(extra.devices?.owners.first?.devices.count, 2)
         XCTAssertTrue(extra.nodes.isEmpty)
+    }
+
+    /// A device renamed in the admin console is listed by that name: the first label of its MagicDNS name. The name it
+    /// reports itself is used only when it has none.
+    func testRenamedDevicesShowTheirConsoleName() {
+        func named(_ host: String, _ dns: String) -> EngineWire.DevicePeer {
+            var p = peer("id", host)
+            p.dns = dns
+            return p
+        }
+        let office = named("unbraid", "office-phone.example.ts.net.")
+        XCTAssertEqual(office.name, "office-phone")
+        XCTAssertEqual(office.device?.name, "office-phone")
+        XCTAssertEqual(named("unbraid", "unbraid-1.example.ts.net.").name, "unbraid-1")
+        for none in ["", "  ", ".", " . ", ".example.ts.net."] { XCTAssertEqual(named("anonymous", none).name, "anonymous") }
+        let snapshot = EngineWire.DeviceSnapshot(state: "Running", me: nil, groups: [.init(login: "", display: "", peers: [office])], network: "")
+        XCTAssertEqual(snapshot.nodes.map(\.name), ["office-phone"], "exit choices use the same name")
+    }
+
+    /// Two tailnets can each share an exit called "nas": a full name picks its own, or none.
+    func testAFullNameNeverPicksAnotherTailnetsExit() {
+        let one = (id: "n1", ip: "100.64.0.5", name: "nas"), two = (id: "n2", ip: "100.64.0.6", name: "nas")
+        let dns = ["n1": "nas.one.example", "n2": "nas.two.example"]
+        XCTAssertEqual(TsTestRecovery.target("nas.one.example", [one, two], dns: dns), "n1")
+        XCTAssertEqual(TsTestRecovery.target("NAS.TWO.EXAMPLE.", [one, two], dns: dns), "n2")
+        XCTAssertNil(TsTestRecovery.target("nas", [one, two], dns: dns))
+        XCTAssertNil(TsTestRecovery.target("nas.one.example", [two], dns: dns), "its own exit is gone: none, rather than the other tailnet's")
+        XCTAssertNil(TsTestRecovery.target("nas.one.example", [one, two], dns: ["n1": "nas.one.example", "n2": "nas.one.example"]))
+        var mine = peer("id", "unbraid")
+        mine.dns = "office-phone.example.ts.net."
+        let snapshot = EngineWire.DeviceSnapshot(state: "Running", me: nil, groups: [.init(login: "", display: "", peers: [mine])], network: "")
+        XCTAssertEqual(snapshot.nodes.map(\.dns), ["office-phone.example.ts.net"], "the full name goes with an exit choice")
+    }
+
+    /// What named an exit before still does: its address, its id, a name only one has, and an extension that sends no full name.
+    func testExitsAreStillFoundAsBefore() {
+        let old = (id: "n1", ip: "100.64.0.5", name: "nas"), other = (id: "n2", ip: "100.64.0.6", name: "office")
+        let dns = ["n1": "", "n2": "office.one.example"]
+        for routed in ["100.64.0.5", "n1", "nas", "NAS", "nas.one.example"] { XCTAssertEqual(TsTestRecovery.target(routed, [old, other], dns: dns), "n1", routed) }
+        XCTAssertEqual(TsTestRecovery.target("office", [old, other], dns: dns), "n2")
+        XCTAssertEqual(TsTestRecovery.target(nil, [old, other], dns: dns), "")
+        XCTAssertNil(TsTestRecovery.target("gone", [old, other], dns: dns))
     }
 
     func testOnlyRunningPublishesAndClearWins() throws {
@@ -2814,5 +3142,40 @@ final class TsDevicesTests: XCTestCase {
         XCTAssertEqual(TailnetDevices.seen(200_000 - 120, now: now), "Seen 2 min ago")
         XCTAssertEqual(TailnetDevices.seen(200_000 - 3_600, now: now), "Seen 1 h ago")
         XCTAssertEqual(TailnetDevices.seen(200_000 - 172_800, now: now), "Seen 2 days ago")
+    }
+
+    /// A NetBird exit that waits is taken over blocked, alone too; anything else that holds a takeover back still does.
+    func testATakeoverKeepsANetbirdExitThatWaits() {
+        var s = Setup(routes: [.init(id: "nb", nbExit: "peer-1"), .init(id: "nl", loc: .init(provider: "nordvpn", countryCode: "NL"))], defaultRoute: "nb")
+        s.home.nbManagementUrl = "https://management.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        let signedOut: [String: LinkPicker.Blocked] = ["nb": .signedOut("NetBird")], gone: [String: LinkPicker.Blocked] = ["nb": .noLongerOffered("Home")]
+        XCTAssertEqual(LinkPicker.heldNetbirdExits(gone, in: s), ["nb"])
+        XCTAssertEqual(LinkPicker.heldNetbirdExits(signedOut, in: s), [], "never refused: signed out")
+        s.home.nbRefused = true
+        XCTAssertEqual(LinkPicker.heldNetbirdExits(signedOut, in: s), ["nb"])
+        XCTAssertEqual(LinkPicker.heldNetbirdExits(["nl": .noLongerOffered("NL#1")], in: s), [], "not a NetBird exit")
+        for blocked in [signedOut, gone] {
+            XCTAssertFalse(Lifecycle.acceptsTakeover(blocked, activeRoutes: 1))
+            XCTAssertTrue(Lifecycle.acceptsTakeover(blocked, activeRoutes: 1, held: ["nb"]))
+            XCTAssertTrue(Lifecycle.acceptsTakeover(blocked, activeRoutes: 2, held: ["nb"]))
+        }
+        XCTAssertFalse(Lifecycle.acceptsTakeover(["nb": .noLongerOffered("Home"), "nl": .waiting], activeRoutes: 2, held: ["nb"]))
+    }
+
+    func testARecordOfAnotherNetbirdSignInIsSignedOut() {
+        var made = Setup(routes: [.init(id: "nb", nbExit: "peer-1")], defaultRoute: "nb")
+        made.home.nbManagementUrl = "https://management.example.org"
+        made.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        var out = made
+        out.home.nbPrivateKey = nil
+        func said(_ saved: Setup?) -> Lifecycle.Provenance {
+            Lifecycle.provenance((made, [], [:]), accounts: [:], saved: saved) { $0 }
+        }
+        XCTAssertEqual(said(made), .same)
+        XCTAssertEqual(said(out), .signedOut)
+        XCTAssertEqual(said(nil), .same, "a setup that can't be read says nothing")
+        XCTAssertEqual(Lifecycle.sealAdmission(locked: false, record: true, tainted: false, baseline: "a", digest: "a", built: true,
+                                               sealed: false, due: true, provenance: said(out)), .accountChanged)
     }
 }

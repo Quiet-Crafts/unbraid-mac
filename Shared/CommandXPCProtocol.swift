@@ -43,6 +43,8 @@ nonisolated enum InstalledSetupWire {
     /// changes it without a restart); "" for none, nil to keep reading it from the VPN profile as older versions did.
     /// `setup`: the setup stamp it was built from (`SetupStamp`), sealed with it when it persists.
     func stageConfig(_ json: String, search: String?, persist: Bool, setup: String, reply: @escaping ([String: String]) -> Void)
+    /// The same for rules that let a browser out (`letOut`), with what runs in their place once that ends.
+    func stageConfig(_ json: String, back: String, search: String?, persist: Bool, setup: String, reply: @escaping ([String: String]) -> Void)
     /// Seals a configuration as this user's copy for unattended starts without running it (a pause runs another one), while
     /// this user's engine runs. "durable": its revision, sealed. Otherwise "error" (redacted), with "foreign" when
     /// another user's engine runs, and "invalid" when the previous copy was already withdrawn: then nothing starts
@@ -71,13 +73,50 @@ nonisolated enum InstalledSetupWire {
     func revisions(reply: @escaping ([String: String]) -> Void)
     /// One versioned observation of the running owner's committed install. No install fields while unavailable.
     func installedSetup(reply: @escaping ([String: String]) -> Void)
+    /// "Let devices reach this Mac", this user's saved choice: "on" ("1" or "0") and, once the node has reported it,
+    /// "address" (its tailnet IPv4). Works while stopped.
+    func inbound(reply: @escaping ([String: String]) -> Void)
+    /// Saves the choice, decided [at] (system uptime, `DispatchTime.uptimeNanoseconds`): a later Off always wins. Off
+    /// shuts the way in at once, before the answer. "result": "ok" or "failed".
+    func setInbound(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void)
+    /// Opens the way in (`Inbound.Open`, as JSON) for as long as this connection lasts: false when the engine, the
+    /// choice or the node don't fit it.
+    func openInbound(_ request: Data, reply: @escaping (Bool) -> Void)
+    /// The app quits: what this connection opened stays open for half a minute after it ends, for the next app that asks for
+    /// the very same (`Inbound.Held`). Everything else still closes it at once.
+    func quitInbound(reply: @escaping () -> Void)
+    /// "Send and receive files", this user's saved choice: "on" ("1" or "0"). Works while stopped.
+    func files(reply: @escaping ([String: String]) -> Void)
+    /// Saves the choice, decided [at] (system uptime, `DispatchTime.uptimeNanoseconds`): a later Off always wins. Off
+    /// closes the engine's receive gate and deletes what wasn't moved, before the answer. "result": "ok" or "failed".
+    func setFiles(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void)
+    /// The next finished file for the user whose engine runs, as a read-only handle with "id", "name", "sender" and
+    /// "size" as plain data, leaving out the ids in [skip] (files the app can't take now). No handle: none. "removed":
+    /// how many were deleted unsaved after a day, told once. The app never names a path.
+    func nextFile(_ skip: [String], reply: @escaping (FileHandle?, [String: String]) -> Void)
+    /// The file [id] stands for is in the user's Downloads: the extension deletes its copy.
+    func fileSaved(_ id: String, reply: @escaping (Bool) -> Void)
+    /// Only ranges and display kinds cross to the extension. An empty choice is Off.
+    func localNetworks(reply: @escaping ([String: String]) -> Void)
+    func setLocalNetworks(_ networks: [String: String], at: UInt64, reply: @escaping ([String: String]) -> Void)
+    /// Only the caller's selected account. The program shown by the check must still own the port at Add.
+    func serveList(_ account: String, reply: @escaping ([String: String]) -> Void)
+    func serveCheck(_ account: String, target: Int, reply: @escaping ([String: String]) -> Void)
+    func serveAdd(_ account: String, target: Int, web: Bool, shown: String, at: UInt64, reply: @escaping ([String: String]) -> Void)
+    func serveChange(_ account: String, entry: Data, action: String, at: UInt64, reply: @escaping ([String: String]) -> Void)
+    /// "Offer this Mac as an exit node", this user's saved choice: "on" ("1" or "0"). Works while stopped.
+    func exitNode(reply: @escaping ([String: String]) -> Void)
+    /// Saves the choice, decided [at] (system uptime, `DispatchTime.uptimeNanoseconds`): a later Off always wins. Off
+    /// closes the engine's sharing gate at once, before the answer. "result": "ok" or "failed".
+    func setExitNode(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void)
     /// "foreign" when the engine runs for another user on this Mac; answered at once, never queued behind engine work.
     func ownership(reply: @escaping ([String: String]) -> Void)
+    func selectSharingAccount(_ account: String, reply: @escaping ([String: String]) -> Void)
     /// A single-use token for one Tailscale reset message ("token"), which removes only what is this user's. While another
     /// user's engine runs, the extension removes this user's own identity at once instead ("done").
-    func authorizeReset(reply: @escaping ([String: String]) -> Void)
+    func authorizeReset(_ account: String, reply: @escaping ([String: String]) -> Void)
     /// Available with "unused-identity-reset" in revisions. Removes only the caller's unused Tailscale identity.
-    func resetUnusedIdentity(_ engine: Int, before deadline: UInt64, reply: @escaping ([String: String]) -> Void)
+    func resetUnusedIdentity(_ engine: Int, account: String, before deadline: UInt64, reply: @escaping ([String: String]) -> Void)
     /// Drops this user's sealed copy and anything they staged. [expected]: the sealing of it the app last heard of
     /// (`revisions`' "seal", "none" for none): a copy sealed since is newer than the request, and stays. "result": "ok" (dropped,
     /// none, or one that can't be read now and is never started as this user's), "foreign" (the sealed copy is another
@@ -96,12 +135,78 @@ nonisolated enum InstalledSetupWire {
     /// One verified ping per connection. Invalidating the connection also stops the attempt.
     func startTailscalePing(_ peer: String, address: String, reply: @escaping (Bool) -> Void)
     func stopTailscalePing(reply: @escaping () -> Void)
+    /// A single snapshot from this user's running engine, or nil when unavailable.
+    @objc optional func netbirdStatus(reply: @escaping (Data?) -> Void)
+    /// One peer address and timeout. The reply is milliseconds, or nil when unavailable.
+    @objc optional func netbirdPing(_ address: String, timeoutMs: Int32, reply: @escaping (NSNumber?) -> Void)
+    /// The reply accepts a sign-in. Its page and outcome are events on this connection, even when the VPN is off.
+    @objc optional func startNetbirdSignIn(_ url: String, privateKey: String, hostname: String, reply: @escaping (Bool) -> Void)
+    @objc optional func cancelNetbirdSignIn(reply: @escaping () -> Void)
+    @objc optional func netbirdSignOut(_ url: String, privateKey: String, reply: @escaping (Bool) -> Void)
     /// One STUN binding through `outboundTag`: true on the first external address or result, false on an error.
     func stunTest(_ server: String, outboundTag: String, reply: @escaping (Bool) -> Void)
+    /// Hands memory the engine no longer uses back to macOS, after a speed test. Nothing is stopped.
+    func releaseMemory(reply: @escaping (Bool) -> Void)
     /// Tailscale changes run one at a time, in the order they arrive, whichever connection sent them; closing the
     /// connection cancels one still waiting for the engine.
     func tailscaleLogout(_ endpointTag: String, reply: @escaping (Bool) -> Void)
     func setTailscaleExitNode(_ endpointTag: String, stableID: String, reply: @escaping (Bool) -> Void)
+    /// "Pause on trusted Wi-Fi": which network the extension sees now (0 for another user's engine), then the app's word
+    /// on it, for the home tunnel `home` (`WifiTrustGate`). The word lasts at most as long as this connection. Answers whether the running engine
+    /// goes by it.
+    func wifiEpoch(reply: @escaping (Int) -> Void)
+    func vouchWifi(_ epoch: Int, home: String, interface: String, trusted: Bool, reply: @escaping (Bool) -> Void)
+    /// "Send and receive files": send `files` (handles the app opened read-only) to the Tailscale device `peer`. Answers
+    /// "ok" once the send runs, or a `Taildrop.SendRefusal`; progress and the end come as `fileSend` events. The send
+    /// lasts at most as long as this connection.
+    func sendFiles(_ files: [FileHandle], names: [String], sizes: [Int64], peer: String, reply: @escaping (String) -> Void)
+    func cancelFileSend(reply: @escaping (Bool) -> Void)
+    /// The app is about to let the person's browser connect directly while a Tailscale sign-in waits. It ends with this
+    /// connection, at the latest once `LetOut.limit` has passed: rules with that exception are refused from then on, and
+    /// if they still run, the ones given with them (`stageConfig(_:back:…)`) take their place.
+    func letOut(reply: @escaping (Bool) -> Void)
+}
+
+/// What connects directly until its person is signed in: a browser for Tailscale, the sign-in's own hosts for NetBird.
+nonisolated enum LetOut {
+    /// Seconds from the person's yes, by the clock: a sleeping Mac doesn't stretch it.
+    static let limit = 600
+
+    /// What the extension keeps of it.
+    struct Hold {
+        /// The app's connection it lasts as long as, and whose app that is; nil once it ended.
+        private(set) var grant: (id: UUID, uid: uid_t)?
+        /// While what runs lets the browser out: the same rules with it back on its route.
+        private(set) var back: String?
+
+        /// False while an earlier one lasts or its browser is still out: that one goes back first.
+        mutating func begin(_ id: UUID, uid: uid_t) -> Bool {
+            guard grant == nil, back == nil else { return false }
+            grant = (id, uid)
+            return true
+        }
+        /// Whether [uid]'s rules may run: those that let a browser out ([back]) only while it lasts, however long ago
+        /// they were handed over.
+        func allows(_ back: String?, uid: uid_t) -> Bool { back == nil || grant?.uid == uid }
+        /// Other rules run now.
+        mutating func runs(_ back: String?) { self.back = back }
+        /// False for one that isn't the current one.
+        mutating func end(_ id: UUID) -> Bool {
+            guard grant?.id == id else { return false }
+            grant = nil
+            return true
+        }
+    }
+}
+
+nonisolated enum CommandInterface {
+    /// Both ends: a list of open files crosses only when the interface says it may.
+    static func make() -> NSXPCInterface {
+        let interface = NSXPCInterface(with: CommandXPCProtocol.self)
+        let classes = NSSet(array: [NSArray.self, FileHandle.self]) as! Set<AnyHashable>
+        interface.setClasses(classes, for: #selector(CommandXPCProtocol.sendFiles(_:names:sizes:peer:reply:)), argumentIndex: 0, ofReply: false)
+        return interface
+    }
 }
 
 /// The app's side of a subscription: what the engine streams, encoded as `EngineWire` values.
@@ -111,8 +216,65 @@ nonisolated enum InstalledSetupWire {
     func logs(_ lines: [String])
     func tailscale(_ data: Data)
     @objc optional func tailscalePing(_ data: Data)
+    @objc optional func netbirdSignIn(_ data: Data)
+    /// A `Taildrop.SendState` of the send this connection asked for.
+    @objc optional func fileSend(_ data: Data)
     /// The stream ended without being stopped.
     func lost()
+}
+
+nonisolated enum NetbirdSignInWire: Codable, Equatable, Sendable {
+    case page(url: String, code: String)
+    case finished(Bool)
+    case failed(Failure)
+
+    enum Failure: String, Codable, Sendable {
+        case unsupported, differentUser, expired, needsHTTPS, untrustedCertificate, unreachable, refusedKey, other
+
+        init(_ error: String) {
+            if error.contains("doesn't offer browser sign-in") { self = .unsupported }
+            else if error.contains("already registered by a different") { self = .differentUser }
+            else if error.contains("page expired") || error.contains("expired_token") { self = .expired }
+            else if error.contains("needs HTTPS") { self = .needsHTTPS }
+            else if error.contains("certificate not trusted") { self = .untrustedCertificate }
+            else if error.contains("reach the management server") || error.contains("ask the management server") { self = .unreachable }
+            else if error.contains(#/setup key (is|was|has) /#) { self = .refusedKey }
+            else { self = .other }
+        }
+    }
+}
+
+nonisolated enum NetbirdRequest {
+    static func server(_ input: String) -> String? {
+        let text = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        let origin = text.hasSuffix("/") ? String(text.dropLast()) : text
+        guard origin.utf8.count <= 2_048, !origin.hasSuffix(":"), !origin.contains("\\"),
+              origin.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil,
+              var parts = URLComponents(string: origin), parts.scheme?.lowercased() == "https",
+              let host = parts.percentEncodedHost, !host.isEmpty, !host.contains("%"),
+              parts.user == nil, parts.password == nil, parts.percentEncodedPath.isEmpty,
+              parts.query == nil, parts.fragment == nil,
+              parts.port.map({ (1...65_535).contains($0) }) ?? true else { return nil }
+        parts.scheme = "https"
+        return parts.string
+    }
+
+    static func validKey(_ key: String) -> Bool {
+        key.utf8.count == 44 && Data(base64Encoded: key)?.count == 32
+    }
+
+    static func canPing(_ address: String, timeoutMs: Int32) -> Bool {
+        (1...2_000).contains(timeoutMs) && address.utf8.count <= 45 && !address.contains("%") &&
+            (IPv4Address(address) != nil || IPv6Address(address) != nil)
+    }
+}
+
+nonisolated enum NetbirdNetworkChange {
+    enum Event { case path, wake }
+
+    static func shouldNotify(_ event: Event, hasListener: Bool, stopping: Bool, pathUpdatedSinceSleep: Bool) -> Bool {
+        hasListener && !stopping && (event == .path || !pathUpdatedSinceSleep)
+    }
 }
 
 nonisolated struct TsPingTarget: Equatable, Sendable {
@@ -149,6 +311,8 @@ nonisolated enum EngineWire {
         enum Kind: String, Codable, Sendable { case manual, tailnet }
         let ending: String
         let kind: Kind
+        /// Set for a rule asked through the default route ("exit"); optional for older senders.
+        var via: String? = nil
     }
 
     struct StatsRules: Codable, Equatable, Sendable {
@@ -157,16 +321,22 @@ nonisolated enum EngineWire {
             /// Nil for a matching rule that refuses the name.
             let kind: DnsRuleMatch.Kind?
             var excluding: String? = nil
+            var via: String? = nil
         }
 
         var tailnetDomains: [String] = []
         var entries: [Entry] = []
 
+        /// Nothing to tell the extension: Tailscale's domains alone still tell its peers from NetBird's.
+        var isEmpty: Bool { entries.isEmpty && tailnetDomains.isEmpty }
+
+        /// 32 manual rules, and from Tailscale and NetBird as many names of each sort (forward and reverse) as a configuration takes.
+        static let most = 32 + 4 * ConfigVet.maxTailnetNames
+
         static func accepted(_ data: Data) -> Self? {
-            // At most 32 manual rules and 64 tailnet routes of each sort (forward and reverse).
-            guard data.count <= 100_000, let rules = try? JSONDecoder().decode(Self.self, from: data),
+            guard data.count <= most * 625, let rules = try? JSONDecoder().decode(Self.self, from: data),
                   rules.tailnetDomains.count <= 2, rules.tailnetDomains.allSatisfy(validEnding),
-                  rules.entries.count <= 160,
+                  rules.entries.count <= most,
                   rules.entries.allSatisfy({ entry in
                       validEnding(entry.ending) && (entry.excluding.map { validEnding($0) && $0.hasSuffix("." + entry.ending) } ?? true)
                   }) else { return nil }
@@ -180,6 +350,18 @@ nonisolated enum EngineWire {
                 }
         }
 
+        /// With NetBird beside Tailscale, a named Tailscale peer inside NetBird's range goes by a two-part rule, the
+        /// tailnet's names and that range. It is carried by address, not by a website's rule.
+        func tailnetOverlap(rule: String, host: String) -> Bool {
+            guard !tailnetDomains.isEmpty else { return false }
+            let names = tailnetDomains.count == 1 ? tailnetDomains[0] : "[" + tailnetDomains.joined(separator: " ") + "]"
+            let prefix = "domain_suffix=\(names) && ip_cidr="
+            guard rule.hasPrefix(prefix), IPv4Address(String(rule.dropFirst(prefix.count).prefix { $0 != "/" })) != nil else { return false }
+            var name = host.lowercased()[...]
+            while name.hasSuffix(".") { name = name.dropLast() }
+            return tailnetDomains.contains { name == $0 || name.hasSuffix("." + $0) }
+        }
+
         /// MagicDNS takes priority. A carve-out skips that rule, while a refusal wins over any shorter match.
         func answer(_ name: String) -> DnsRuleMatch? {
             guard !entries.isEmpty else { return nil }
@@ -190,10 +372,10 @@ nonisolated enum EngineWire {
             guard !tailnetDomains.contains(where: matches) else { return nil }
             let candidates = entries.lazy.filter { matches($0.ending) && !($0.excluding.map(matches) ?? false) }
             guard let entry = candidates.max(by: { $0.ending.count < $1.ending.count }), let kind = entry.kind else { return nil }
-            return DnsRuleMatch(ending: entry.ending, kind: kind)
+            return DnsRuleMatch(ending: entry.ending, kind: kind, via: entry.via)
         }
 
-        func attribution(domain: String, destination: String, sites: [String], own: Bool = false)
+        func attribution(domain: String, destination: String, sites: Set<String>, own: Bool = false)
             -> (site: String?, rule: DnsRuleMatch?) {
             guard !own, !entries.isEmpty || !sites.isEmpty else { return (nil, nil) }
             let name = SiteMatch.name(domain: domain, destination: destination)
@@ -215,6 +397,10 @@ nonisolated enum EngineWire {
         var site: String? = nil
         /// The local DNS rule that answered: its configured ending and kind only.
         var dnsRule: DnsRuleMatch? = nil
+        /// Whether the engine's own rule that carried the connection matched by address (`ip_cidr`).
+        var byAddress: Bool? = nil
+        /// The probe inbound's username: a tunnel tag, or tag/route on a shared tunnel.
+        var user: String? = nil
         /// Debug builds only, for the engine trace: network, destination, domain, rule and outbound.
         var trace: String?
     }
@@ -227,6 +413,10 @@ nonisolated enum EngineWire {
             var id: String
             /// The exit node in use.
             var exit = false
+            /// Its full MagicDNS name without the final dot; empty when it has none.
+            var dns = ""
+            /// Its IPv6 address, empty when it has none: a saved exit may be either.
+            var ip6 = ""
         }
 
         /// The node identity in the Tailscale state the extension has sealed for this user: present only once the
@@ -251,6 +441,20 @@ nonisolated enum EngineWire {
         /// The stable id of the exit node in use, also when it isn't among `nodes`; nil for none.
         var exitNode: String?
         var sealed: SealedIdentity?
+        /// Incoming connections, as the engine reports them: nil without the option, 1 shut or waiting, 2 open.
+        var inbound: Int? = nil
+        /// The saved choice of this user ("Let devices reach this Mac") and the node address it has learnt.
+        var inboundOn: Bool? = nil
+        var inboundAddress: String? = nil
+        /// This user's saved choice of "Send and receive files".
+        var filesOn: Bool? = nil
+        /// Whether the tailnet lets this device send files (the admin console's "Send Files").
+        var canShareFiles: Bool? = nil
+        /// This user's saved choice of "Offer this Mac as an exit node".
+        var exitNodeOn: Bool? = nil
+        /// Whether the tailnet lets this Mac be used as an exit node (approved in Tailscale).
+        var exitNodeApproved: Bool? = nil
+        var networks: [LocalNetworks.State]? = nil
         /// Optional for wire compatibility. The extension sends its C-6 reads as separate TailscaleDNS frames.
         var dnsConfig: String?
     }
@@ -267,12 +471,15 @@ nonisolated enum EngineWire {
 }
 
 nonisolated extension EngineWire.Tailscale.Node {
-    /// `exit` is absent from what an older extension sends: not in use, rather than no status at all.
+    /// `exit`, `dns` and `ip6` are absent from what an older extension sends: not in use, no full name and no second address, rather than
+    /// no status at all.
     init(from decoder: Decoder) throws {
-        enum Key: String, CodingKey { case name, ip, online, id, exit }
+        enum Key: String, CodingKey { case name, ip, online, id, exit, dns, ip6 }
         let c = try decoder.container(keyedBy: Key.self)
         self.init(name: try c.decode(String.self, forKey: .name), ip: try c.decode(String.self, forKey: .ip), online: try c.decode(Bool.self, forKey: .online),
-                  id: try c.decode(String.self, forKey: .id), exit: try c.decodeIfPresent(Bool.self, forKey: .exit) ?? false)
+                  id: try c.decode(String.self, forKey: .id), exit: try c.decodeIfPresent(Bool.self, forKey: .exit) ?? false,
+                  dns: try c.decodeIfPresent(String.self, forKey: .dns) ?? "",
+                  ip6: try c.decodeIfPresent(String.self, forKey: .ip6) ?? "")
     }
 }
 
@@ -285,14 +492,26 @@ nonisolated extension EngineWire {
         var online: Bool
         var lastSeen: Int64
         var exitOption, exit, sharee: Bool
+        var canReceiveFiles = false
+        /// When its sign-in ends, in seconds since 1970; 0 when it doesn't.
+        var keyExpiry: Int64 = 0
+        /// Its sign-in ran out, which the online flag can outlast.
+        var expired = false
 
-        var name: String { host.isEmpty ? String(dns.split(separator: ".").first ?? "") : host }
+        /// The first label of its MagicDNS name, which is the name the admin console gives it, so a renamed device is
+        /// listed as renamed; without one, the name the device reports itself.
+        var name: String {
+            let label = (dns.split(separator: ".", omittingEmptySubsequences: false).first ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            return label.isEmpty ? host : label
+        }
+        /// The MagicDNS name without its final dot.
+        var domain: String { String(dns.reversed().drop(while: { $0 == "." }).reversed()) }
         var device: Devices.Device? {
             guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-            let domain = String(dns.reversed().drop(while: { $0 == "." }).reversed())
             return .init(id: id, name: name, os: os, dns: domain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : domain,
                          ipv4: ips.first { !$0.contains(":") }, ipv6: ips.first { $0.contains(":") },
-                         online: online, lastSeen: lastSeen, exitOption: exitOption)
+                         online: online && !expired, lastSeen: lastSeen, exitOption: exitOption && !expired, canReceiveFiles: canReceiveFiles,
+                         expired: expired ? true : nil)
         }
     }
 
@@ -306,11 +525,13 @@ nonisolated extension EngineWire {
         var me: DevicePeer?
         var groups: [DeviceGroup]
         var network: String
+        var login: String? = nil
 
         var nodes: [Tailscale.Node] {
             groups.flatMap(\.peers).compactMap { peer -> Tailscale.Node? in
-                guard peer.exitOption, let ip = peer.ips.first else { return nil }
-                return .init(name: peer.name, ip: ip, online: peer.online, id: peer.id, exit: peer.exit)
+                guard peer.exitOption, !peer.expired, let ip = peer.ips.first else { return nil }
+                return .init(name: peer.name, ip: ip, online: peer.online, id: peer.id, exit: peer.exit, dns: peer.domain,
+                             ip6: peer.ips.first { $0.contains(":") } ?? "")
             }.sorted { $0.name.lowercased() < $1.name.lowercased() }
         }
 
@@ -328,7 +549,9 @@ nonisolated extension EngineWire {
                 if a.devices.count != b.devices.count { return a.devices.count > b.devices.count }
                 return (a.label ?? "Other devices") < (b.label ?? "Other devices")
             }
-            return Devices(me: local, owners: owners, network: network.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : network)
+            return Devices(me: local, owners: owners, network: network.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : network,
+                           login: login ?? groups.first { group in group.peers.contains { $0.id == local?.id } }?.login,
+                           signInEnds: me.flatMap { $0.keyExpiry > 0 ? $0.keyExpiry : nil })
         }
     }
 
@@ -339,6 +562,10 @@ nonisolated extension EngineWire {
             var online: Bool
             var lastSeen: Int64
             var exitOption: Bool
+            /// Tailscale lists it as a device files can be sent to.
+            var canReceiveFiles: Bool? = nil
+            /// Its sign-in ran out; absent from what an older extension sends.
+            var expired: Bool? = nil
         }
         struct Owner: Codable, Equatable, Sendable {
             var label: String?
@@ -347,6 +574,9 @@ nonisolated extension EngineWire {
         var me: Device?
         var owners: [Owner]
         var network: String?
+        var login: String? = nil
+        /// When this Mac's sign-in ends, in seconds since 1970.
+        var signInEnds: Int64? = nil
     }
 
     /// The status stream previously carried only JSON objects. Older receivers ignore

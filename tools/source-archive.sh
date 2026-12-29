@@ -5,7 +5,8 @@
 # bindings; and BUILDING.txt, which names the toolchain and gives the commands. Usage: tools/source-archive.sh <commit>
 # <out.tar.gz>. The pins, patches and build recipe are the commit's own; sing-box's git objects come from $WORK/sing-box,
 # which is only read, as tools/build-cli.sh does. tools/release.sh also passes LOCAL_XCCONFIG, the Config/Local.xcconfig
-# the release was built with (empty: none), and RELEASE_BUILD, its build number.
+# the release was built with (empty: none), and RELEASE_BUILD, its build number. A GitHub build supplies the Xcode
+# and SDK recorded in the app instead of the versions installed on the signing Mac.
 set -euo pipefail
 export LC_ALL=C
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
@@ -49,9 +50,9 @@ BIND_CMD=$(sed -n '/^gomobile bind /,/\.\/experimental\/libbox$/p' "$U/tools/bui
   || { echo "can't read the pin, Go, gomobile, tags or bind command from tools/build-libbox.sh"; exit 1; }
 PATCHES=("$U"/tools/sing-box-*.patch) OVPN_PATCHES=("$U"/tools/sing-openvpn-*.patch)
 [ -f "${PATCHES[0]}" ] && [ -f "${OVPN_PATCHES[0]}" ] || { echo "no engine patches in tools/"; exit 1; }
-# sing-tun and gVisor are patched only when the commit has patches for them.
+# sing-tun, gVisor, wireguard-go and tailscale are patched only when the commit has patches for them.
 MODULES=()
-for m in sing-tun gvisor; do P=("$U"/tools/"$m"-*.patch); if [ -f "${P[0]}" ]; then MODULES+=("$m"); fi; done
+for m in sing-tun gvisor wireguard-go tailscale; do P=("$U"/tools/"$m"-*.patch); if [ -f "${P[0]}" ]; then MODULES+=("$m"); fi; done
 
 # sing-box at the pinned commit with the patches, through a private index and object store (the checkout's are read).
 (
@@ -82,7 +83,7 @@ cp -R "$("$GOCMD" list -m -f '{{.Dir}}' github.com/sagernet/sing-openvpn)" "$D/s
 chmod -R u+w "$D/sing-openvpn"
 (cd "$D/sing-openvpn" && git init -q && git apply "${OVPN_PATCHES[@]}" && rm -rf .git)
 "$GOCMD" mod edit -replace github.com/sagernet/sing-openvpn=../sing-openvpn
-# sing-tun and gVisor with their patches the same way, each in name order and checked to have landed before the next.
+# sing-tun, gVisor, wireguard-go and tailscale with their patches the same way, each in name order and checked to have landed before the next.
 for m in ${MODULES[@]+"${MODULES[@]}"}; do
   P=("$U"/tools/"$m"-*.patch)
   "$GOCMD" mod download github.com/sagernet/"$m"
@@ -92,6 +93,15 @@ for m in ${MODULES[@]+"${MODULES[@]}"}; do
     || { echo "the $m patches don't apply"; exit 1; }
   "$GOCMD" mod edit -replace github.com/sagernet/"$m"=../"$m"
 done
+# NetBird's client and its fork of wireguard-go, as tools/build-libbox.sh builds them.
+"$U/tools/netbird-source.sh" "$D/netbird" "$U/tools" "$WORK"
+"$GOCMD" mod edit -replace github.com/netbirdio/netbird=../netbird
+"$GOCMD" mod download github.com/netbirdio/wireguard-go
+cp -R "$("$GOCMD" list -m -f '{{.Dir}}' github.com/netbirdio/wireguard-go)" "$D/netbird-wireguard-go"
+chmod -R u+w "$D/netbird-wireguard-go"
+(cd "$D/netbird-wireguard-go" && git init -q && for p in "$U"/tools/netbird-wireguard-go-*.patch; do git apply "$p" && git apply --reverse --check "$p" || exit 1; done && rm -rf .git) \
+  || { echo "the netbird-wireguard-go patches don't apply"; exit 1; }
+"$GOCMD" mod edit -replace github.com/netbirdio/wireguard-go=../netbird-wireguard-go
 MODULE_NOTE=
 for m in ${MODULES[@]+"${MODULES[@]}"}; do
   MODULE_NOTE="$MODULE_NOTE
@@ -122,7 +132,8 @@ cp -R "$T/modcache/cache/download" "$D/goproxy"
 rm -rf "$D/goproxy/sumdb"
 find "$D/goproxy" \( -name '*.lock' -o -name '*.partial' \) -delete
 
-XCODE=$(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')
+XCODE=${RELEASE_BUILD_XCODE:-$(xcodebuild -version 2>/dev/null | tr '\n' ' ' | sed 's/ *$//')}
+SDK=${RELEASE_BUILD_SDK:-$(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo "?")}
 cat > "$D/BUILDING.txt" <<EOF
 unbraid for Mac: complete source of $NAME
 unbraid commit $COMMIT, engine sing-box $PIN (v1.14.7) with unbraid's patches.
@@ -132,11 +143,14 @@ unbraid/        The app, its tunnel extension and widgets (GPL-3.0-or-later), at
 sing-box/       sing-box v1.14.7 with unbraid/tools/sing-box-*.patch applied. Its go.mod replaces the OpenVPN module with
                 ../sing-openvpn.
 sing-openvpn/   sing-box's OpenVPN module at the version sing-box pins, with unbraid/tools/sing-openvpn-*.patch applied.$MODULE_NOTE
+netbird/        NetBird's client v0.86.0 with unbraid/tools/netbird-embed.patch and netbird-mac.patch applied and one protocol
+                name changed (unbraid/tools/netbird-source.sh); sing-box's go.mod replaces the module with ../netbird.
+netbird-wireguard-go/ NetBird's fork of wireguard-go at the version its client pins, with netbird-wireguard-go-*.patch applied.
 goproxy/        Every other Go module the engine, its bindings (gomobile $BIND) and the gomobile tools are built from, as
                 a Go module proxy folder: the module zips, checked against the go.sum files when they are used.
 gomobile-$GOMOBILE/ The gomobile and gobind tools that generate the engine's Objective-C bindings.
 
-The release was built with $XCODE (macOS SDK $(xcrun --sdk macosx --show-sdk-version 2>/dev/null || echo "?")),
+The release was built with $XCODE (macOS SDK $SDK),
 Go ${GO#go}, gomobile $GOMOBILE and XcodeGen. The licences of everything here are in unbraid/Resources/notices.txt.
 
 1. The engine, Libbox.xcframework, with no network needed. Install Go ${GO#go} first (https://go.dev/dl/), its bin folder

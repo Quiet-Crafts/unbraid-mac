@@ -54,6 +54,7 @@ final class PromisesTests: XCTestCase {
             s.prefs.directPing = n.isMultiple(of: 2)
             s.prefs.killLevel = KillLevel.allCases[next(3)]
             s.home.tailscale = coin()
+            if n.isMultiple(of: 3) { s.home.tsAccount = "abcd1234" }
             if n.isMultiple(of: 5) { s.localTailscaleName = "synthetic-node" }
             if next(3) == 0 { s.home.tsControlUrl = "https://hs.example" }
             s.home.tsMethod = [.key, .browser, nil][n % 3]
@@ -128,6 +129,8 @@ final class PromisesTests: XCTestCase {
                                        probe: next(4) == 0 ? (port: 18080, password: "probe") : nil, ownerless: ownerless,
                                        tsLoginPending: next(5) == 0)
             input.socks5 = passwords
+            // Incoming connections on: no promise about where anything goes may change with it.
+            if next(3) == 0 { input.inbound = "100.64.0.7" }
             // The tailnet domain the app judges websites by, sometimes not the one this setup holds (a recovery's older
             // setup, a pause). The app takes it and the engine's tailnet domain from the same saved settings, so the two
             // agree whenever Tailscale runs.
@@ -143,6 +146,34 @@ final class PromisesTests: XCTestCase {
         }
     }
 
+    func testGeneratedSetupsRoundTripWithNetbird() throws {
+        let decoder = Setup.trustedDecoder()
+        decoder.userInfo[Setup.readNetbird] = true
+        for (index, example) in Self.cases(30).enumerated() {
+            var setup = example.setup
+            setup.routes.append(Route(id: "nb", nbExit: "exit-\(index)", nbName: "Example peer \(index)"))
+            setup.home.netbird = index.isMultiple(of: 2)
+            setup.home.nbManagementUrl = "https://example.org"
+            setup.home.nbSetupKey = index.isMultiple(of: 3) ? "fixture-enrolment-key" : nil
+            setup.home.nbNew = setup.home.nbSetupKey != nil
+            setup.home.nbPrivateKey = "fixture-device-key-\(index)"
+            setup.home.nbBrowserSignIn = setup.home.nbNew ? nil : Int64(index)
+            setup.home.nbHost = "example-device-\(index)"
+            setup.home.nbSuffixAllowed = "lab.example.org"
+            setup.home.nbDns = [.init(names: "lab.example.org", servers: [], applies: true)]
+            setup.home.nbRefused = index.isMultiple(of: 5)
+            setup.home.nbFilter = "192.0.2.53"
+            setup.home.nbSignInHost = "login.example.org"
+            setup.home.nbSignInApp = "org.example.browser"
+            setup.prefs.netbirdDns = index.isMultiple(of: 4)
+            setup.prefs.dnsRules = [.init(names: "lab.example.org", server: "192.0.2.53", via: .netbird)]
+            setup.requireKillSwitchForBlocks()
+            let bytes = try Setup.trustedEncoder().encode(setup)
+            setup.home.nbSignInHost = nil; setup.home.nbSignInApp = nil; setup.testing = []
+            XCTAssertEqual(try decoder.decode(Setup.self, from: bytes), setup, example.label)
+        }
+    }
+
     // MARK: Every setting is generated or says why not
 
     /// The generator's field list. "gen" = generated above; anything else is the reason it isn't (yet).
@@ -155,6 +186,7 @@ final class PromisesTests: XCTestCase {
             "profile": "a profile becomes the setup it names", "pendingSwitch": "switch by network: batch 3",
             "profileSalt": "profile ids only", "localTailscaleName": "gen (trusted local hostname)",
             "blockedForLostRoute": "a count the window shows",
+            "pristine": "whether the first route is still the sample: NbStatusTests, StoreTests",
         ],
         "Prefs": [
             // Generated, but only public traffic is walked: the LAN and home paths they decide are batch 2.
@@ -162,24 +194,43 @@ final class PromisesTests: XCTestCase {
             "threatProtection": "lookups: batch 2", "customDns": "lookups: batch 2", "filter": "lookups: batch 2",
             "stats": "not read by the compiler", "testAllRoutes": "not read by the compiler", "alwaysOn": "not read by the compiler",
             "dnsRules": "gen: testProductionRefusesUnplacedLocalNamesInEveryMode; placed groups: ConfigVetTests.testProductionManualRulesUseThePreviewAndRequireWholeGroups",
+            "netbirdDns": "gen: saved settings round trip",
             "tailnetDns": "stored default-on switch; compiler gate: CompilerTests.testTailnetDNSDisabledKeepsProtectionBytes",
         ],
         "Home": [
-            "tailscale": "gen", "tsControlUrl": "gen (sign-in hosts walk: batch 2)", "tsSuffix": "gen", "tsSuffixConfirmed": "gen",
+            "tsAccount": "gen", "tailscale": "gen", "tsControlUrl": "gen (sign-in hosts walk: batch 2)", "tsSuffix": "gen", "tsSuffixConfirmed": "gen",
             "subnets": "gen (home walk: batch 2)",
             "tsAuthKey": "sign-in only", "tsEnrolled": "sign-in only", "tsMethod": "gen (display only)",
             "wg": "home WireGuard tunnel: batch 2",
+            "pauseOnWifi": "only branches a config with a home tunnel: PauseWifiTests (off is as before, on takes only home ranges)",
+            "netbird": "gen: saved settings round trip", "nbManagementUrl": "gen: saved settings round trip",
+            "nbSetupKey": "gen: saved settings round trip", "nbNew": "gen: saved settings round trip",
+            "nbPrivateKey": "gen: saved settings round trip", "nbBrowserSignIn": "gen: saved settings round trip",
+            "nbSignInHost": "gen: transient during saved settings round trip", "nbSignInApp": "gen: transient during saved settings round trip",
+            "nbHost": "gen: saved settings round trip", "nbSuffixAllowed": "gen: saved settings round trip",
+            "nbDns": "gen: saved settings round trip", "nbRefused": "gen: saved settings round trip",
+            "nbFilter": "gen: saved settings round trip",
             "tsDns": "device-local format 11: StoreTests.testTailnetDNSReportSavesLocallyIncludingEmptyReport",
         ],
         "Route": [
-            "id": "gen", "loc": "gen", "tsExit": "gen", "tsName": "gen", "hue": "window only",
+            "id": "gen", "loc": "gen", "tsExit": "gen", "tsName": "gen", "nbExit": "gen: saved settings round trip", "nbName": "gen: saved settings round trip", "hue": "window only",
             "customName": "display only: RouteRenameTests.testRenameDoesNotChangeCompiledConfig",
             "wg": "imported: batch 4", "ovpn": "imported: batch 4", "ss": "imported: batch 4", "keyless": "imported: batch 4",
             "via": "gen", "viaNative": "gen", "socks5": "gen", "own": "own servers: batch 4", "filter": "lookups: batch 2", "checkInternet": "health checks: batch 5",
         ],
         "Input": [
             "setup": "gen", "links": "gen", "blocked": "gen", "apps": "gen", "remembered": "gen", "selfPattern": "gen",
-            "tsSuffix": "gen", "probe": "gen (its own path: batch 2)", "ownerless": "gen", "tsLoginPending": "gen (sign-in hosts walk: batch 2)",
+            "tsSuffix": "gen", "inbound": "gen; what it changes: CompilerTests.testIncomingConnectionsChangeTheTunnelAndTheEndpointOnly",
+            "taildrop": "two endpoint keys and nothing about where anything goes: TaildropTests.testOnAsksForFilesOnlyWithReachYourTailnet",
+            "networks": "selected ranges only: CompilerTests.testSharedNetworks",
+            "nbNets": "reported private ranges: CompilerTests.testNetbirdNetworkOrderAndConflictingPeerAddresses",
+            "heldNetbird": "NetBird DNS names held on pause and deny-all",
+            "offeredNetbirdExits": "server reports: LinkPickerTests.testNetbirdExitNeedsNoProviderAndAReportedRemovalBlocksIt",
+            "exitNode": "one endpoint key and nothing about where anything goes: CompilerTests.testThisMacIsOfferedAsAnExitNodeOnlyByThePlan",
+            "tsPort": "Tailscale's port number and nothing about where anything goes: CompilerTests.testTailscaleKeepsItsPortFromOneEngineToTheNext",
+            "probe": "gen (its own path: batch 2)", "ownerless": "gen", "tsLoginPending": "gen (sign-in hosts walk: batch 2)",
+            "nbSignInBrowser": "one browser its person let out of a NetBird exit for ten minutes at most: NbStatusTests",
+            "signInBrowser": "one browser its person let out of a Tailscale exit for ten minutes at most: CompilerTests.testTheSignInBrowserGoesDirectWhileTheSignInWaits, testTheSignInBrowserIsLetOutOfNothingElse",
             "portStep": "ports step: batch 4", "siteDomain": "gen (and the named case below)", "socks5": "gen",
             "fallback": "stale copy only: FallbackRules below",
             "protonSourceSelectionEnabled": "Proton enforcement switch, on in this build (ProtonSetup.production); the off path pinned by CatalogTrustTests, CompilerTests Proton tests",
@@ -193,6 +244,12 @@ final class PromisesTests: XCTestCase {
         "EngineWire.Tailscale": [
             "authURL": "sign-in only", "backendState": "engine status", "suffix": "reported by the engine",
             "nodes": "exit node picker", "exitNode": "engine status", "sealed": "enrolment proof",
+            "inbound": "the engine's report on incoming connections: InboundTests.testOnlyTheEnginesReportSaysOpen",
+            "inboundOn": "the saved choice, told by the extension: InboundTests", "inboundAddress": "the node address saved with it: InboundTests",
+            "filesOn": "the saved choice, told by the extension: TaildropTests",
+            "canShareFiles": "the tailnet's own answer, only shown: FileSendTests.testTheSwitch",
+            "networks": "the extension reports presence and approval: InboundTests.testLocalNetworksWords",
+            "exitNodeOn": "the saved choice, told by the extension: TaildropTests", "exitNodeApproved": "the tailnet's own answer, only shown: InboundTests.testEveryStateOfTheExitNodeOffer",
             "dnsConfig": "optional status compatibility field: StagingTests.testTailscaleStatusFromAnOlderExtensionStillDecodes",
         ],
         "FallbackRules": [

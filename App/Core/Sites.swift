@@ -20,8 +20,8 @@ nonisolated enum Sites {
     /// more, at most 253 bytes, the last not a number. Syntax only, never the list of shared endings, so every saved and
     /// restored rule reads the same whether that list is sound or not.
     static func isClean(_ name: String) -> Bool {
-        let labels = name.split(separator: ".", omittingEmptySubsequences: false)
-        guard name.utf8.count <= 253, labels.count >= 2, labels.allSatisfy(label), let last = labels.last else { return false }
+        guard SiteMatch.isName(name), let dot = name.utf8.lastIndex(of: 46) else { return false }
+        let last = name[name.index(after: dot)...]
         return !(last.allSatisfy(\.isNumber) || (last.hasPrefix("0x") && last.dropFirst(2).allSatisfy(\.isHexDigit)))
     }
 
@@ -35,7 +35,7 @@ nonisolated enum Sites {
         case .name(let name, let full):
             // The whole name as typed first: "www.example.org" when that is the tailnet's domain must not be saved as the
             // public example.org above it.
-            for n in [full, name] { if let kind = ownNetwork(n, tailnet: tailnet) { return kind.refusal(n) } }
+            for n in full == name ? [name] : [full, name] { if let kind = ownNetwork(n, tailnet: tailnet) { return kind.refusal(n) } }
             guard let list else { return damaged }
             return list.shared(name) ? "\(name) ends many websites' names: add one website under it" : nil
         }
@@ -44,7 +44,7 @@ nonisolated enum Sites {
     /// Names on the own network or in a Tailscale network: their devices, private-network names, this Mac, the
     /// internet's own infrastructure and Tailscale's names, so a website rule never applies to one, whatever is running.
     enum Own: Equatable, Sendable {
-        case device, privateName, thisMac, address, infrastructure, tailscale
+        case device, privateName, thisMac, address, infrastructure, tailscale, netbird
 
         /// What the name is, in a sentence the refusal and the row both use.
         func sentence(_ name: String) -> String {
@@ -54,6 +54,7 @@ nonisolated enum Sites {
             case .thisMac: "\(name) is this Mac itself, which apps reach without unbraid"
             case .address: "\(name) is a lookup of an address, not a website"
             case .infrastructure: "\(name) is part of the internet's own infrastructure, not a website"
+            case .netbird: "\(name) belongs to the NetBird network"
             case .tailscale: "\(name) belongs to a Tailscale network, which Settings › Tailscale looks after"
             }
         }
@@ -92,16 +93,67 @@ nonisolated enum Sites {
     /// Tailscale network (a backup or the Android app may hold one). The compiler writes rules for these only, and the
     /// routes that run, statistics, every count, the widgets and the rows go by the same.
     static func applied(_ setup: Setup, tailnet: String?) -> [String: String] {
-        setup.sites.filter { isClean($0.key) && ($0.value == BLOCK || ownNetwork($0.key, tailnet: tailnet) == nil) }
+        setup.sites.filter { isClean($0.key) && ($0.value == BLOCK
+            || ownNetwork($0.key, tailnet: tailnet) == nil && !DnsRules.netbirdAnswers($0.key, setup.home)) }
     }
 
     /// `applied` with `setup`'s own accepted domain.
     static func applied(_ setup: Setup) -> [String: String] { applied(setup, tailnet: tailnet(of: setup)) }
 
     /// Why `setup`'s saved rule for `name` doesn't apply, in the same words as Add Website's refusal; nil when it does.
-    static func notApplied(_ name: String, in setup: Setup) -> String? {
-        guard let route = setup.sites[name], route != BLOCK, let kind = ownNetwork(name, tailnet: tailnet(of: setup)) else { return nil }
-        return "Not applied: " + kind.sentence(name)
+    static func notApplied(_ name: String, in setup: Setup, nbReport: [TsDns.Route]? = nil,
+                           netbirdSupported: Bool = Setup.netbirdSupported) -> String? {
+        guard let route = setup.sites[name], route != BLOCK else { return nil }
+        let tailnet = tailnet(of: setup)
+        let domains = Compiler.tailnetDomains(setup.home, suffix: tailnet)
+        if netbirdSupported, DnsRules.netbirdAnswersFirst(name, setup.home, tailnet: domains) {
+            return "Not applied: NetBird answers this name while Reach your NetBird network is on"
+        }
+        if let kind = ownNetwork(name, tailnet: tailnet) { return "Not applied: " + kind.sentence(name) }
+        guard netbirdSupported, let record = netbirdRecord(name, in: setup, report: nbReport) else { return nil }
+        if record.action == .refuse {
+            return "Not applied: this name is refused until you sign in to NetBird again. Only the names under it take the route"
+        }
+        return "Not applied: NetBird answers this name itself while Reach your NetBird network is on, so only the names under it take the route"
+    }
+
+    static func statusNote(in setup: Setup, hasUnapplied: Bool, nbReport: [TsDns.Route]?) -> String {
+        if Setup.netbirdSupported, setup.home.netbird {
+            let records = netbirdRecords(in: setup, report: nbReport)
+            if setup.sites.contains(where: { name, route in
+                route != BLOCK && (DnsRules.netbirdAnswers(name, setup.home) || records.contains { matchesNetbirdRecord($0, name: name) })
+            }) {
+                return " A rule for a device on your own network or a Tailscale or NetBird name is not applied: the settings for those look after them."
+            }
+        }
+        return hasUnapplied ? " A rule for a device on your own network or a Tailscale name is not applied: the settings for those look after them." : ""
+    }
+
+    private static func netbirdRecord(_ name: String, in setup: Setup, report: [TsDns.Route]?) -> DnsRules.EffectiveRule? {
+        netbirdRecords(in: setup, report: report).first { matchesNetbirdRecord($0, name: name) }
+    }
+
+    private static func netbirdRecords(in setup: Setup, report: [TsDns.Route]?) -> [DnsRules.EffectiveRule] {
+        guard setup.home.netbird, setup.home.netbirdReady, setup.prefs.netbirdDns else { return [] }
+        var s = setup
+        if let report { s.home.nbDns = report }
+        guard s.home.nbDns.contains(where: { $0.servers.isEmpty }) else { return [] }
+        let tailnet = s.home.tailscale && s.prefs.tailnetDns ? s.home.tsDns : nil
+        let suffix = Sites.tailnet(of: s)
+        let carved = Compiler.tsSuffix(tailnet?.magicDNSSuffix).flatMap { value in
+            Compiler.tailnetDomains(s.home, suffix: suffix).contains(value) ? nil : value
+        }
+        let effective = DnsRules.effective(manual: [], tailnet: tailnet, acceptedSuffix: suffix)
+        return DnsRules.netbirdResolverRules(s, manual: s.prefs.dnsRules, tailnet: effective, carved: carved, hasDefaultTunnel: false)
+            .filter { $0.record != nil }
+    }
+
+    private static func matchesNetbirdRecord(_ rule: DnsRules.EffectiveRule, name: String) -> Bool {
+        switch rule.record {
+        case .exact: name == rule.names
+        case .wildcard: name != rule.names && under(name, rule.names)
+        case nil: false
+        }
     }
 
     enum InactiveReason: Equatable, Sendable {
@@ -113,9 +165,9 @@ nonisolated enum Sites {
     static func inactiveReason(_ name: String, in setup: Setup, rules: [DnsRule]) -> InactiveReason? {
         guard let route = setup.sites[name], route != BLOCK else { return nil }
         let tailnet = tailnet(of: setup)
-        if setup.home.tailscale, Compiler.tailnetDomains(setup.home, suffix: tailnet).contains(where: { under(name, $0) }) {
-            return .ownNetwork(.tailscale)
-        }
+        let domains = Compiler.tailnetDomains(setup.home, suffix: tailnet)
+        if DnsRules.netbirdAnswersFirst(name, setup.home, tailnet: domains) { return .ownNetwork(.netbird) }
+        if setup.home.tailscale, domains.contains(where: { under(name, $0) }) { return .ownNetwork(.tailscale) }
         if let rule = DnsRules.covering(name, rules: rules) { return .dnsRule(ending: rule.names) }
         return ownNetwork(name, tailnet: tailnet).map(InactiveReason.ownNetwork)
     }
@@ -130,7 +182,8 @@ nonisolated enum Sites {
     /// The website name cell keeps its short status on screen and gives the reason on hover and to VoiceOver. `rules`
     /// are this Mac's local DNS rules when the caller has them: the table supplies none today, so what it says now stays
     /// exactly as it is.
-    static func rowText(_ id: String, name: String, route: String, in setup: Setup, rules: [DnsRule] = []) -> RowText {
+    static func rowText(_ id: String, name: String, route: String, in setup: Setup, rules: [DnsRule] = [],
+                        nbReport: [TsDns.Route]? = nil, netbirdSupported: Bool = Setup.netbirdSupported) -> RowText {
         // a name one of this Mac's local rules matches is said as a match, in the Apps table route
         // cell's own words (`LocalNamesWording`), and never as a rule or a server that answered: nothing here has seen a
         // lookup answered, so the rule's ending is not named either.
@@ -139,7 +192,7 @@ nonisolated enum Sites {
         } else {
             nil
         }
-        let inactive = dnsReason ?? notApplied(id, in: setup)
+        let inactive = dnsReason ?? notApplied(id, in: setup, nbReport: nbReport, netbirdSupported: netbirdSupported)
         let limit = limited(id, in: setup)
         let aside = inactive != nil ? "Not applied" : limit != nil ? "Partly blocked" : nil
         let reason = inactive ?? limit
@@ -166,7 +219,10 @@ nonisolated enum Sites {
     }
 
     /// Whether `setup`'s rule for `name` applies (see `applied`).
-    static func isApplied(_ name: String, in setup: Setup) -> Bool { applied(setup)[name] != nil }
+    static func isApplied(_ name: String, in setup: Setup) -> Bool {
+        guard let route = setup.sites[name], isClean(name) else { return false }
+        return route == BLOCK || ownNetwork(name, tailnet: tailnet(of: setup)) == nil && !DnsRules.netbirdAnswers(name, setup.home)
+    }
 
     /// The websites blocked in `before` that `after` opens, whole or in part: no longer blocked itself, or a name under
     /// it given a route or Direct of its own there (the most specific rule wins, Block included). A name under it that
@@ -184,7 +240,11 @@ nonisolated enum Sites {
     }
 
     /// Whether `name` is `suffix` or a name under it.
-    static func under(_ name: String, _ suffix: String) -> Bool { name == suffix || name.hasSuffix("." + suffix) }
+    static func under(_ name: String, _ suffix: String) -> Bool {
+        let more = name.utf8.count - suffix.utf8.count
+        guard more >= 0, name.utf8.dropFirst(more).elementsEqual(suffix.utf8) else { return false }
+        return more == 0 || name.utf8.prefix(more).last == 46
+    }
 
     /// A name as a rule keeps it, and the whole name as typed (before "www." went); or why there is none.
     private enum Read { case name(String, full: String), refused(String) }
@@ -224,7 +284,7 @@ nonisolated enum Sites {
         if last.allSatisfy(\.isNumber) || (last.hasPrefix("0x") && last.dropFirst(2).allSatisfy(\.isHexDigit)) {
             return .refused(labels.count > 1 && !last.isEmpty ? address : notAName)
         }
-        guard name.utf8.count <= 253, labels.allSatisfy(label) else { return .refused(notAName) }
+        guard name.utf8.count <= 253, labels.allSatisfy({ SiteMatch.label($0.utf8) }) else { return .refused(notAName) }
         guard labels.count >= 2 else {
             return .refused(ownNetwork(name, tailnet: nil).map { $0.refusal(name) } ?? "Add the whole name, such as \(name).com")
         }
@@ -236,6 +296,9 @@ nonisolated enum Sites {
     /// Whether `name` is itself an ending many unrelated websites share ("co.uk"), the base of one ("sch.uk", above
     /// every "*.sch.uk"), or above one ("nordland.no"): a rule would cover them all. By the bundled list, and without a
     /// sound list by the platforms alone.
+    /// Whether many unrelated websites share the ending `name`, a last label ("bank") included, or that can't be told.
+    static func shares(_ name: String) -> Bool { name.contains(".") ? list == nil || shared(name) : list?.oneLabel.contains(name) ?? true }
+
     static func shared(_ name: String) -> Bool { list?.shared(name) ?? (platforms.contains(name) || platformAncestors.contains(name)) }
 
     /// The shared endings: the Public Suffix List's ICANN section as `Resources/shared_suffixes.txt` holds it (its
@@ -243,6 +306,8 @@ nonisolated enum Sites {
     /// private section, kept short).
     struct Endings: Sendable {
         let rules: Set<String>
+        /// The last label of every rule of the whole list ("com", "bank", "ck" from "*.ck"), on one line of the file.
+        let oneLabel: Set<String>
         /// Every name of two or more labels above a listed ending ("nordland.no" above "bo.nordland.no", "amazonaws.com"
         /// above "s3.amazonaws.com"): a rule for one would cover all the websites under the endings below it.
         let ancestors: Set<String>
@@ -252,6 +317,8 @@ nonisolated enum Sites {
             guard let data, SHA256.hash(data: data).map({ String(format: "%02x", $0) }).joined() == Sites.suffixesDigest,
                   let text = String(data: data, encoding: .utf8) else { return nil }
             rules = Set(text.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty && !$0.hasPrefix("#") })
+            let mark = "# ONE LABEL: "
+            oneLabel = Set(text.split(separator: "\n").first { $0.hasPrefix(mark) }.map { $0.dropFirst(mark.count).split(separator: " ").map(String.init) } ?? [])
             ancestors = Sites.ancestors(of: Array(rules.filter { !$0.hasPrefix("!") }) + Array(Sites.platforms))
         }
 
@@ -285,7 +352,7 @@ nonisolated enum Sites {
     static var suffixes: Set<String>? { list?.rules }
 
     /// SHA-256 of `Resources/shared_suffixes.txt` as shipped.
-    static let suffixesDigest = "f29b2747d562a0eaa907af6fee2b35805789121f9a19dfad9d6b3561be465e47"
+    static let suffixesDigest = "348e329df8e96c9d27aa22d456279cbfa0511a5ae70ebeaf9245f84aa2aee648"
 
     /// Why no website can be added while the list is unsound.
     static let damaged = "unbraid's list of shared name endings is damaged, so no website can be added: install unbraid again"
@@ -300,12 +367,9 @@ nonisolated enum Sites {
     /// and its addresses. The engine takes the first rule that matches, so a longer name must come before a shorter one
     /// that covers it.
     static func runs(_ sites: [String: String]) -> [(id: String, names: [String])] {
-        let ordered = sites.sorted { a, b in
-            let da = a.key.filter { $0 == "." }.count, db = b.key.filter { $0 == "." }.count
-            return (db, a.value, a.key) < (da, b.value, b.key)
-        }
+        let ordered = sites.map { (depth: -$0.key.utf8.count { $0 == 46 }, id: $0.value, site: $0.key) }.sorted { $0 < $1 }
         var runs: [(id: String, names: [String])] = []
-        for (site, id) in ordered {
+        for (_, id, site) in ordered {
             if runs.last?.id == id { runs[runs.count - 1].names.append(site) } else { runs.append((id, [site])) }
         }
         return runs
@@ -334,12 +398,6 @@ nonisolated enum Sites {
     }
 
     /// A label of a name: letters, digits and hyphens, neither first nor last a hyphen, at most 63.
-    private static func label(_ l: Substring) -> Bool {
-        let u = Array(l.utf8)
-        func alnum(_ c: UInt8) -> Bool { (c >= 97 && c <= 122) || (c >= 48 && c <= 57) }
-        return (1...63).contains(u.count) && alnum(u[0]) && alnum(u[u.count - 1]) && u.allSatisfy { alnum($0) || $0 == 45 }
-    }
-
     /// `host` in lower case, an international name in its ASCII (punycode) form; nil when it can't be one.
     private static func ascii(_ host: String) -> String? {
         let lower = host.lowercased()
@@ -417,6 +475,7 @@ nonisolated enum Punycode {
 nonisolated struct DnsRule: Codable, Hashable, Sendable {
     enum Via: String, Codable, Hashable, Sendable {
         case tailscale = "ts"
+        case netbird = "nb"
         case wireGuard = "wg"
     }
 

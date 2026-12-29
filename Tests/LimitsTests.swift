@@ -1,6 +1,12 @@
 import XCTest
 
 final class LimitsTests: XCTestCase {
+    /// A warning the person set themselves is no plan's limit.
+    func testTheQuestionNamesWhoSetTheLimit() {
+        XCTAssertEqual(Limits.title(noFixedCap: false), "Over your plan's limit")
+        XCTAssertEqual(Limits.title(noFixedCap: true), "Over your connection warning")
+    }
+
     func testLatestEditWinsOnlyForItsTarget() {
         var edits = RouteEdits()
         let first = edits.begin([.app("browser")])
@@ -522,6 +528,28 @@ final class LimitsTests: XCTestCase {
         for invalid in ["", "0", "1000", "abc"] { XCTAssertEqual(Limits.effective(l, invalid), 10) }
     }
 
+    func testPlansWithoutAFixedCapShowUsageAndKeepPersonalWarnings() async throws {
+        for provider in [Pia() as any Provider, Surfshark(), Windscribe()] {
+            let limit = try await provider.limit(""), plan = try XCTUnwrap(limit)
+            XCTAssertEqual(plan, Limit(unit: "connection", perTunnel: true, noFixedCap: true))
+            XCTAssertEqual(Limits.dropping("Home", provider.name, plan.unit, noFixedCap: Limits.noFixedCap(provider.id)), "Home keeps dropping.")
+            XCTAssertEqual(Limits.line(provider.name, nil, plan.unit, 2, noFixedCap: true), "unbraid is using 2 \(provider.name) connections.")
+            XCTAssertEqual(Limits.line(provider.name, 3, plan.unit, 1, noFixedCap: true), "unbraid is using 1 \(provider.name) connection. Your warning is set to 3.")
+            var two = Setup(); two.routes = [Route(id: "a", loc: Location(provider: provider.id)), Route(id: "b", loc: Location(provider: provider.id))]
+            two.defaultRoute = "a"; two.apps = ["test": "b"]
+            var one = two; one.apps = [:]
+            XCTAssertNil(Limits.over(one, two) { _ in plan })
+            two.opts = [provider.id: ["limit": "1"]]
+            let over = try XCTUnwrap(Limits.over(one, two) { _ in plan })
+            XCTAssertEqual(Limits.warning(provider.name, over.limit, over.unit, over.count, others: over.others, noFixedCap: over.noFixedCap),
+                           "You set a warning at 1 connection for \(provider.name). This would make it 2.")
+        }
+    }
+
+    func testAnEmptyServerListIsAFailedFetch() {
+        XCTAssertThrowsError(try Catalog.located([])) { XCTAssertEqual($0.localizedDescription, "No locations returned.") }
+    }
+
     func testCountsActiveRoutesAndOnlyWarnsOnIncrease() {
         let a = Route(id: "a", loc: Location(provider: "proton-free"))
         let b = Route(id: "b", loc: Location(provider: "proton-free"))
@@ -564,7 +592,7 @@ final class LimitsTests: XCTestCase {
         XCTAssertEqual(free, Limit(unit: "connection", perTunnel: true, value: 1))
         XCTAssertEqual(mullvad, Limit(unit: "device", perTunnel: false, value: 5))
         XCTAssertEqual(proton, Limit(unit: "connection", perTunnel: true, value: 10))
-        XCTAssertEqual(pia, Limit(unit: "connection", perTunnel: true, value: nil))
+        XCTAssertEqual(pia, Limit(unit: "connection", perTunnel: true, value: nil, noFixedCap: true))
         XCTAssertEqual(air, Limit(unit: "connection", perTunnel: true, value: 5))
         let old = #"{"accountId":"a","sessionToken":"t","privateKey":"k","ipAddress":"10.0.0.2"}"#
         let oldLimit = try await Ivpn().limit(old)

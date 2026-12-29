@@ -1,0 +1,408 @@
+Changes to sing-box 1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-23:
+Which program on this Mac receives what a peer of the tailnet sends to a port (FindTailnetInboundListener).
+The lookup for outgoing connections wants the exact pair of ends, so it can't find a program that only listens.
+
+- common/process: whether a TCP socket listens is read from the system's list. A socket for this peer alone (UDP) comes
+  first, then one on this address, then one on every address. 127.0.0.1 only, or reserved without listening: nobody.
+  Two programs or users on one port, or a program that can't be named: unknown, which lets nothing in. Read afresh every time.
+- experimental/libbox/tailnet_listener_darwin.go: a number that stands for the program, for the check that a
+  conversation still belongs to the same one: all programs of a user share the user ID here. It also gives the user ID of
+  the sockets, so the app can refuse what root or another user runs.
+
+Needs sing-box-darwin-udp-socket-both-families.patch: a socket for IPv4 and IPv6 is found from both.
+
+Tests: TestDarwinListener..., TestTailnetInboundListener.
+
+diff --git a/common/process/listener_darwin.go b/common/process/listener_darwin.go
+new file mode 100644
+index 0000000..68d8f68
+--- /dev/null
++++ b/common/process/listener_darwin.go
+@@ -0,0 +1,102 @@
++//go:build darwin
++
++package process
++
++import (
++	"net/netip"
++
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Unbraid: the program that receives what a peer sends to a local address and port.
++
++var ErrListenerUnknown = E.New("the listening program is unknown")
++
++// FindDarwinListener returns the path of that program, ErrNotFound when nobody listens there, and another error when
++// it can't be told, also when two programs share the port. Nothing is taken from an earlier list: the port can belong
++// to another program a moment later.
++func FindDarwinListener(network string, local netip.AddrPort, peer netip.AddrPort) (string, error) {
++	path, _, err := FindDarwinListenerOwner(network, local, peer)
++	return path, err
++}
++
++// FindDarwinListenerOwner also returns the user ID of the sockets, which the system gives whoever opened them (root for
++// one that launchd holds for a service started on demand). Sockets of two users on one port are unknown.
++func FindDarwinListenerOwner(network string, local netip.AddrPort, peer netip.AddrPort) (string, int32, error) {
++	return sharedDarwinConnectionFinder.findListenerOwner(network, local, peer)
++}
++
++func (f *darwinConnectionFinder) findListener(network string, local netip.AddrPort, peer netip.AddrPort) (string, error) {
++	path, _, err := f.findListenerOwner(network, local, peer)
++	return path, err
++}
++
++func (f *darwinConnectionFinder) findListenerOwner(network string, local netip.AddrPort, peer netip.AddrPort) (string, int32, error) {
++	network = N.NetworkName(network)
++	local, peer = normalizeDarwinAddrPort(local), normalizeDarwinAddrPort(peer)
++	if !local.IsValid() || local.Port() == 0 {
++		return "", 0, ErrListenerUnknown
++	}
++	snapshot, _, err := f.loadSnapshot(network, true)
++	if err != nil {
++		return "", 0, err
++	}
++	entries := matchDarwinListeners(snapshot.entries, network, local, peer)
++	if len(entries) == 0 {
++		return "", 0, ErrNotFound
++	}
++	var program string
++	var user int32
++	for _, entry := range entries {
++		if entry.pid == 0 {
++			return "", 0, ErrListenerUnknown
++		}
++		path, ok := f.processPath(entry.pid)
++		if !ok && entry.lastPID != 0 && entry.lastPID != entry.pid {
++			path, ok = f.processPath(entry.lastPID)
++		}
++		if !ok || program != "" && (program != path || user != entry.uid) {
++			return "", 0, ErrListenerUnknown
++		}
++		program, user = path, entry.uid
++	}
++	return program, user, nil
++}
++
++// matchDarwinListeners returns the sockets that the system would choose from: those for this peer alone (UDP), else
++// those on this very address, else those on every address. One that listens on 127.0.0.1 only is none of them.
++func matchDarwinListeners(entries []darwinConnectionEntry, network string, local netip.AddrPort, peer netip.AddrPort) []darwinConnectionEntry {
++	var connected, exact, wildcard []darwinConnectionEntry
++	for _, entry := range entries {
++		if entry.localPort != local.Port() || entry.localAddr.BitLen() != local.Addr().BitLen() && !entry.takesIPv6Too() {
++			continue
++		}
++		here, everywhere := entry.localAddr == local.Addr(), entry.localAddr.IsUnspecified()
++		if !here && !everywhere {
++			continue
++		}
++		if network == N.NetworkTCP {
++			if !entry.listening {
++				continue
++			}
++		} else if entry.remotePort != 0 || !entry.remoteAddr.IsUnspecified() {
++			if peer.IsValid() && entry.remotePort == peer.Port() && entry.remoteAddr == peer.Addr() {
++				connected = append(connected, entry)
++			}
++			continue
++		}
++		if here {
++			exact = append(exact, entry)
++		} else {
++			wildcard = append(wildcard, entry)
++		}
++	}
++	if len(connected) > 0 {
++		return connected
++	}
++	if len(exact) > 0 {
++		return exact
++	}
++	return wildcard
++}
+diff --git a/common/process/listener_darwin_test.go b/common/process/listener_darwin_test.go
+new file mode 100644
+index 0000000..744c5bf
+--- /dev/null
++++ b/common/process/listener_darwin_test.go
+@@ -0,0 +1,124 @@
++//go:build darwin
++
++package process
++
++import (
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"strconv"
++	"testing"
++	"time"
++)
++
++func listenerFinder(entries ...darwinConnectionEntry) *darwinConnectionFinder {
++	f := newDarwinConnectionFinder(time.Hour)
++	f.builder = func(string) (darwinSnapshot, error) {
++		return darwinSnapshot{createdAt: time.Now(), entries: entries}, nil
++	}
++	f.execPath = func(pid uint32) (string, error) {
++		if pid >= 90 {
++			return "", os.ErrNotExist
++		}
++		return "/program/" + strconv.Itoa(int(pid)), nil
++	}
++	return f
++}
++
++func TestDarwinListener(t *testing.T) {
++	const port = 8080
++	self, any4, loopback := netip.MustParseAddr("100.64.0.1"), netip.IPv4Unspecified(), netip.MustParseAddr("127.0.0.1")
++	peer, other := netip.MustParseAddrPort("100.64.0.2:4000"), netip.MustParseAddrPort("100.64.0.3:4000")
++	socket := func(local netip.Addr, pid uint32, listening bool) darwinConnectionEntry {
++		return darwinConnectionEntry{localAddr: local, remoteAddr: any4, localPort: port, pid: pid, lastPID: pid, listening: listening}
++	}
++	to := func(e darwinConnectionEntry, remote netip.AddrPort) darwinConnectionEntry {
++		e.remoteAddr, e.remotePort = remote.Addr(), remote.Port()
++		return e
++	}
++	gone := socket(any4, 90, true)
++	gone.lastPID = 7
++	for name, c := range map[string]struct {
++		network string
++		entries []darwinConnectionEntry
++		want    string
++		err     error
++	}{
++		"nobody":                         {"tcp", nil, "", ErrNotFound},
++		"every address":                  {"tcp", []darwinConnectionEntry{socket(any4, 1, true)}, "/program/1", nil},
++		"this address first":             {"tcp", []darwinConnectionEntry{socket(any4, 1, true), socket(self, 2, true)}, "/program/2", nil},
++		"this Mac only":                  {"tcp", []darwinConnectionEntry{socket(loopback, 1, true)}, "", ErrNotFound},
++		"reserved, not listening":        {"tcp", []darwinConnectionEntry{socket(any4, 1, false)}, "", ErrNotFound},
++		"only its open connections":      {"tcp", []darwinConnectionEntry{to(socket(self, 1, false), peer)}, "", ErrNotFound},
++		"one program, two sockets":       {"tcp", []darwinConnectionEntry{socket(any4, 1, true), socket(any4, 1, true)}, "/program/1", nil},
++		"two programs":                   {"tcp", []darwinConnectionEntry{socket(any4, 1, true), socket(any4, 2, true)}, "", ErrListenerUnknown},
++		"program gone":                   {"tcp", []darwinConnectionEntry{socket(any4, 90, true)}, "", ErrListenerUnknown},
++		"opened for a program that went": {"tcp", []darwinConnectionEntry{gone}, "/program/7", nil},
++		"no program":                     {"tcp", []darwinConnectionEntry{socket(any4, 0, true)}, "", ErrListenerUnknown},
++		"udp":                            {"udp", []darwinConnectionEntry{socket(any4, 1, false)}, "/program/1", nil},
++		"udp for this peer first":        {"udp", []darwinConnectionEntry{socket(self, 1, false), to(socket(self, 2, false), peer)}, "/program/2", nil},
++		"udp for another peer":           {"udp", []darwinConnectionEntry{to(socket(self, 2, false), other)}, "", ErrNotFound},
++	} {
++		got, err := listenerFinder(c.entries...).findListener(c.network, netip.AddrPortFrom(self, port), peer)
++		if got != c.want || !errors.Is(err, c.err) {
++			t.Errorf("%s: %q, %v", name, got, err)
++		}
++	}
++}
++
++// A port that changed hands is seen at once, whatever the list for other questions remembers.
++func TestDarwinListenerIsNeverRemembered(t *testing.T) {
++	local := netip.MustParseAddrPort("100.64.0.1:80")
++	f, pid := listenerFinder(), uint32(1)
++	f.builder = func(string) (darwinSnapshot, error) {
++		return darwinSnapshot{createdAt: time.Now(), entries: []darwinConnectionEntry{{
++			localAddr: netip.IPv4Unspecified(), remoteAddr: netip.IPv4Unspecified(), localPort: 80, pid: pid, listening: true,
++		}}}, nil
++	}
++	for ; pid < 4; pid++ {
++		if got, err := f.findListener("tcp", local, netip.AddrPort{}); err != nil || got != "/program/"+strconv.Itoa(int(pid)) {
++			t.Fatal(pid, got, err)
++		}
++	}
++}
++
++// The system's own list: this test's sockets, which it may read without being root.
++func TestDarwinListenerOfThisProcess(t *testing.T) {
++	want, err := getExecPathFromPID(uint32(os.Getpid()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	self, self6 := netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")
++	for _, c := range []struct {
++		network, address string
++		found4, found6   bool
++	}{
++		{"tcp4", "0.0.0.0:0", true, false}, {"tcp4", "127.0.0.1:0", false, false},
++		{"tcp", "[::]:0", true, true}, {"tcp6", "[::]:0", false, true}, {"tcp6", "[::1]:0", false, false},
++	} {
++		l, err := net.Listen(c.network, c.address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		port := uint16(l.Addr().(*net.TCPAddr).Port)
++		for address, found := range map[netip.Addr]bool{self: c.found4, self6: c.found6} {
++			got, err := FindDarwinListener("tcp", netip.AddrPortFrom(address, port), netip.AddrPort{})
++			if found && (err != nil || got != want) || !found && !errors.Is(err, ErrNotFound) {
++				t.Errorf("%s %s from %v: %q, %v", c.network, c.address, address, got, err)
++			}
++		}
++		_ = l.Close()
++	}
++	u, err := net.ListenPacket("udp", "[::]:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer u.Close()
++	for _, address := range []netip.Addr{self, self6} {
++		got, err := FindDarwinListener("udp", netip.AddrPortFrom(address, uint16(u.LocalAddr().(*net.UDPAddr).Port)), netip.AddrPort{})
++		if err != nil || got != want {
++			t.Errorf("udp from %v: %q, %v", address, got, err)
++		}
++	}
++}
+diff --git a/common/process/searcher_darwin_shared.go b/common/process/searcher_darwin_shared.go
+index 5b3a191..7222143 100644
+--- a/common/process/searcher_darwin_shared.go
++++ b/common/process/searcher_darwin_shared.go
+@@ -32,6 +32,12 @@ const (
+ 	darwinXsocketLastPID      = 68
+ 	darwinXsocketEffectivePID = 72
+ 	darwinTCPExtraStructSize  = 208
++
++	// Unbraid: xtcpcb_n, behind the rest of a TCP entry.
++	darwinXtcpcbKind     = 4
++	darwinXtcpcbState    = 36
++	darwinXsoTCPCB       = 0x20
++	darwinTCPStateListen = 1
+ )
+ 
+ type darwinConnectionEntry struct {
+@@ -44,6 +50,7 @@ type darwinConnectionEntry struct {
+ 	uid        int32
+ 
+ 	bothFamilies bool // Unbraid: an IPv6 socket that serves IPv4 too; its addresses are read as IPv4
++	listening    bool // Unbraid: a TCP socket that accepts connections
+ }
+ 
+ // takesIPv6Too reports whether an entry that is read as IPv4 is as much an IPv6 one: a socket for both families, on every
+@@ -198,6 +205,10 @@ func parseDarwinSnapshot(buf []byte, itemSize int) []darwinConnectionEntry {
+ 		so := i + darwinXsocketOffset
+ 		entry, ok := parseDarwinConnectionEntry(buf[inp:so], buf[so:so+structSize-darwinXsocketOffset])
+ 		if ok {
++			if tcp := buf[i+structSize : i+itemSize]; len(tcp) >= darwinXtcpcbState+4 {
++				entry.listening = binary.NativeEndian.Uint32(tcp[darwinXtcpcbKind:]) == darwinXsoTCPCB &&
++					binary.NativeEndian.Uint32(tcp[darwinXtcpcbState:]) == darwinTCPStateListen
++			}
+ 			entries = append(entries, entry)
+ 		}
+ 	}
+diff --git a/experimental/libbox/tailnet_listener_darwin.go b/experimental/libbox/tailnet_listener_darwin.go
+new file mode 100644
+index 0000000..4b4b14d
+--- /dev/null
++++ b/experimental/libbox/tailnet_listener_darwin.go
+@@ -0,0 +1,68 @@
++package libbox
++
++import (
++	"errors"
++	"sync"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/process"
++	E "github.com/sagernet/sing/common/exceptions"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Unbraid: on the Mac every program of a user shares its user ID, so the program itself is what a TailnetInboundOwner
++// has to judge. ID stands for it as long as this process lives: positive, or -1 when nobody listens.
++type TailnetInboundListener struct {
++	ID   int32
++	Path string
++	// UID is the user of the listening sockets, -1 when nobody listens.
++	UID int32
++}
++
++var tailnetPrograms struct {
++	sync.Mutex
++	ids map[string]int32
++}
++
++func tailnetProgramID(path string) int32 {
++	tailnetPrograms.Lock()
++	defer tailnetPrograms.Unlock()
++	id, known := tailnetPrograms.ids[path]
++	if !known {
++		if tailnetPrograms.ids == nil {
++			tailnetPrograms.ids = make(map[string]int32)
++		}
++		id = int32(len(tailnetPrograms.ids) + 1)
++		tailnetPrograms.ids[path] = id
++	}
++	return id
++}
++
++// FindTailnetInboundListener takes what FindTailnetInboundOwner is asked. An error means unknown.
++func FindTailnetInboundListener(ipProtocol int32, localAddress string, localPort int32, peerAddress string, peerPort int32) (*TailnetInboundListener, error) {
++	local, err := parseConnectionOwnerAddrPort(localAddress, localPort)
++	if err != nil {
++		return nil, E.Cause(err, "parse local address")
++	}
++	peer, err := parseConnectionOwnerAddrPort(peerAddress, peerPort)
++	if err != nil {
++		return nil, E.Cause(err, "parse peer")
++	}
++	var network string
++	switch ipProtocol {
++	case syscall.IPPROTO_TCP:
++		network = N.NetworkTCP
++	case syscall.IPPROTO_UDP:
++		network = N.NetworkUDP
++	default:
++		return nil, E.New("unknown protocol: ", ipProtocol)
++	}
++	path, uid, err := process.FindDarwinListenerOwner(network, local, peer)
++	if errors.Is(err, process.ErrNotFound) {
++		return &TailnetInboundListener{ID: -1, UID: -1}, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	return &TailnetInboundListener{ID: tailnetProgramID(path), Path: path, UID: uid}, nil
++}
+diff --git a/experimental/libbox/tailnet_listener_darwin_test.go b/experimental/libbox/tailnet_listener_darwin_test.go
+new file mode 100644
+index 0000000..965ffe0
+--- /dev/null
++++ b/experimental/libbox/tailnet_listener_darwin_test.go
+@@ -0,0 +1,39 @@
++package libbox
++
++import (
++	"net"
++	"os"
++	"testing"
++)
++
++func TestTailnetInboundListener(t *testing.T) {
++	l, err := net.Listen("tcp4", "0.0.0.0:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := int32(l.Addr().(*net.TCPAddr).Port)
++	ask := func() *TailnetInboundListener {
++		found, err := FindTailnetInboundListener(6, "100.64.0.1", port, "100.64.0.2", 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return found
++	}
++	first, second := ask(), ask()
++	if first.ID <= 0 || first.Path == "" || first.UID != int32(os.Getuid()) || *first != *second {
++		t.Error("listening:", *first, *second)
++	}
++	_ = l.Close()
++	if nobody := ask(); nobody.ID != -1 || nobody.UID != -1 || nobody.Path != "" {
++		t.Error("closed:", *nobody)
++	}
++	if tailnetProgramID("/one") == tailnetProgramID("/two") {
++		t.Error("two programs, one number")
++	}
++	if _, err := FindTailnetInboundListener(1, "100.64.0.1", port, "100.64.0.2", 0); err == nil {
++		t.Error("ping has no listener")
++	}
++	if _, err := FindTailnetInboundListener(6, "name", port, "100.64.0.2", 0); err == nil {
++		t.Error("a name is no address")
++	}
++}

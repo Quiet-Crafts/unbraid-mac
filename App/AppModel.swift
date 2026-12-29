@@ -74,14 +74,19 @@ final class AppModel {
     @ObservationIgnored private var signingOut: Set<String> = []
     @ObservationIgnored private var signOutTasks: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var tailscaleSignOutTask: Task<Void, Never>?
+    @ObservationIgnored private var netbirdSignOutTask: Task<Void, Never>?
     /// The secrets of a sign-in attempt that didn't succeed, per provider: taken off the clipboard when the form closes.
     @ObservationIgnored private var refusedSecrets: [String: [String]] = [:]
 
-    /// Signed in to at least one provider, or holding something else to route through (Home WireGuard included).
-    var signedIn: Bool { setup.hasExit(signedIn: !accounts.isEmpty) }
+    /// Removing the last provider must leave even an unused or temporarily unreadable account alone.
+    private var keepsAccount: Bool {
+        store.tsAccounts.keepsSetup(held: store.tsAccountsHeld, home: setup.home, name: setup.localTailscaleName)
+    }
+    var canConnect: Bool { setup.hasExit(signedIn: !accounts.isEmpty) }
+    var signedIn: Bool { keepsAccount || canConnect }
 
     var widgetRouteUnavailable: Bool {
-        !signedIn || disclosure || limitAsk != nil || switchingProfile != nil || setup.pendingSwitch != nil ||
+        !canConnect || disclosure || limitAsk != nil || switchingProfile != nil || setup.pendingSwitch != nil ||
             store.setupStandIn || store.extensionWipePending || store.tourPending || signingOutAll || !signingOut.isEmpty
     }
 
@@ -106,6 +111,11 @@ final class AppModel {
         refreshApps()
         watchProfileSwitch()
         autoSwitch.start(self)
+        InboundControl.shared.start()
+        trustedWifi.start(self)
+        FilesControl.shared.start()
+        ExitNodeControl.shared.start()
+        LocalNetworksControl.shared.start()
         NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { _ in
             // Also where a setup saved with apps blocked and no kill switch gets its question, once, when the user is here.
             MainActor.assumeIsolated { AppModel.shared.store.reloadHeld(); AppModel.shared.refreshApps(); AppModel.shared.askBlockScope() }
@@ -266,13 +276,14 @@ final class AppModel {
         // The extension's sealed copy drops this provider's account, connected or not. Owed before the account goes, so
         // no quit in between leaves its credentials sealed.
         vpn.forgetSealed(provider)
-        let last = signing.isEmpty && !setup.hasExit(signedIn: accounts.keys.contains { $0 != provider })
+        let idle = signing.isEmpty && !setup.hasExit(signedIn: accounts.keys.contains { $0 != provider })
+        let last = store.tsAccounts.lastSignOut(held: store.tsAccountsHeld, home: setup.home, name: setup.localTailscaleName)
         // Recorded before any wait, so a quit meanwhile still erases before the next start.
-        if last { vpn.requestErase() }
+        if idle, last.erases { vpn.requestErase(account: nil) }
         signOutTasks[blob] = Task {
             defer { signingOut.remove(blob); signOutTasks[blob] = nil }
             if let proton { await clearProtonDirectory(provider, blob: blob, setup: proton) }
-            if last { await vpn.disconnect() }
+            if idle, last.stops { await vpn.disconnect() }
             // Only the account this sign-out was for: one signed in again meanwhile stays.
             if accounts[provider] == blob { store.account(provider, nil); Limits.forgetExcept(Set(accounts.keys)) }
             // Released alongside the extension's erase (which can take a minute), not after it.
@@ -304,6 +315,7 @@ final class AppModel {
     func settleSignOuts() async {
         for task in Array(signOutTasks.values) { await task.value }
         await tailscaleSignOutTask?.value
+        await netbirdSignOutTask?.value
         await signOutAllTask?.value
     }
 
@@ -323,11 +335,21 @@ final class AppModel {
         nextLimitAsk()
         vpn.endTesting()
         cancelTailscaleBrowserSetup()
+        let netbirdHome = setup.home
+        netbirdSignIn.cancel()
+        accountTimeout?.cancel()
+        accountChange = nil
+        addingAccount = false
+        accountMessage = nil
+        failedSignOut = nil
+        retryAccount = nil
+        retryAdding = false
         // Recorded before any wait: a quit or crash from here on still erases the extension's copy before the next start.
-        vpn.requestErase()
+        vpn.requestErase(account: nil)
         signOutEpoch += 1
         identityEpoch += 1
         signingOutAll = true
+        clearSharing()
         if ProtonSetup.production {
             ProtonSetup.paid.clearChoiceAccount()
             ProtonSetup.free.clearChoiceAccount()
@@ -342,7 +364,13 @@ final class AppModel {
         let local = SignOutAllLocalWork(
             leaveTailnet: { await self.leaveTailnet() },
             stop: { await self.vpn.disconnect() },
-            forget: { await self.forgetSignOutAll() }
+            forget: {
+                if netbirdHome.netbirdReady {
+                    let result = await NetbirdSignIn.removeDevice(netbirdHome)
+                    if let warning = NbSignIn.signOutWarning(result, was: netbirdHome) { self.warn(warning) }
+                }
+                return await self.forgetSignOutAll()
+            }
         )
         signOutAllLocalWork = local
         let task = Task {
@@ -515,11 +543,12 @@ final class AppModel {
             do {
                 let result = try await p.freshCountries(acc, opts: opts)
                 guard accounts[provider] == acc, (setup.opts[provider] ?? [:]) == opts else { return }
+                let list = try Catalog.located(result.countries)
                 if result.failed { catalogFailures.insert(provider) } else { catalogFailures.remove(provider) }
                 catalogDates[provider] = result.published
                 // From a kept or bundled list only: shown, but not cached as today's, so the next hourly check tries again.
-                if result.live { store.countries(provider, result.countries, published: result.published) }
-                countries[provider] = result.countries
+                if result.live { store.countries(provider, list, published: result.published) }
+                countries[provider] = list
             } catch {
                 guard accounts[provider] == acc, !(error is CancellationError) else { return }
                 catalogFailures.insert(provider)
@@ -527,13 +556,13 @@ final class AppModel {
         }
     }
 
-    private var groupCache: [String: Set<String>] = [:]
+    private var groupCache: [Nord.GroupKey: NordApi.GroupPlaces] = [:]
 
-    /// Countries offering a Nord specialty group; nil if unknown (offline).
-    func nordGroupCountries(_ group: String) async -> Set<String>? {
-        if let c = groupCache[group] { return c }
-        let c = try? await Nord.groupCountries(group)
-        groupCache[group] = c
+    /// Places offering a Nord specialty group; nil if unknown (offline).
+    func nordGroupPlaces(_ key: Nord.GroupKey) async -> NordApi.GroupPlaces? {
+        if let c = groupCache[key] { return c }
+        let c = try? await NordApi.groupPlaces(key.group, key.tech)
+        groupCache[key] = c
         return c
     }
 
@@ -543,7 +572,7 @@ final class AppModel {
         // Sign Out of Everything is taking the setup apart: nothing starts from it meanwhile.
         guard !signingOutAll else { return }
         // Nothing set up yet (the stored setup is a placeholder): ⌘K, the panel and the widget all lead to setting up.
-        guard signedIn else { AppDelegate.openMain(); return }
+        guard canConnect else { AppDelegate.openMain(); return }
         guard store.disclosed && store.termsAccepted else {
             connectAfterDisclosure = true
             requestDisclosure()
@@ -568,10 +597,14 @@ final class AppModel {
 
     func cancelDisclosure() { disclosure = false; connectAfterDisclosure = false }
 
-    func disconnect() { Task { await vpn.disconnect() } }
+    func disconnect() {
+        if addingAccount { cancelAccountAddition(stopping: true); return }
+        Task { await vpn.disconnect() }
+    }
     private(set) var tsSignInNeededAtPause = false
 
     func pause(_ minutes: Int) {
+        if addingAccount, vpn.state.phase == .on { cancelAccountAddition(stopping: true, pause: minutes); return }
         Task {
             let state = vpn.state
             guard state.phase == .on else { return }
@@ -588,6 +621,7 @@ final class AppModel {
 
     final class LimitAsk {
         let valid: () -> Bool
+        let title: String
         let text: String
         let server: String?
         private let accept: () -> Void
@@ -596,9 +630,9 @@ final class AppModel {
         private let refresh: () -> Void
         private var answered = false
 
-        init(valid: @escaping () -> Bool, text: String, server: String?, confirm: @escaping () -> Void,
+        init(valid: @escaping () -> Bool, title: String, text: String, server: String?, confirm: @escaping () -> Void,
              share: (() -> Void)?, refresh: @escaping () -> Void, cancel: @escaping () -> Void) {
-            self.valid = valid; self.text = text; self.server = server; accept = confirm; sharing = share; self.cancel = cancel; self.refresh = refresh
+            self.valid = valid; self.title = title; self.text = text; self.server = server; accept = confirm; sharing = share; self.cancel = cancel; self.refresh = refresh
         }
         var confirm: () -> Void { { guard !self.answered else { return }; self.answered = true; self.accept() } }
         var share: (() -> Void)? { sharing.map { action in { guard !self.answered else { return }; self.answered = true; action() } } }
@@ -607,7 +641,7 @@ final class AppModel {
     }
     var limitAsk: LimitAsk? {
         didSet {
-            if let ask = limitAsk { AccessibilityNotification.Announcement("Over your plan's limit. " + ask.text).post() }
+            if let ask = limitAsk { AccessibilityNotification.Announcement(ask.title + ". " + ask.text).post() }
             else {
                 let previous = oldValue
                 Task { @MainActor [weak self] in previous?.dismiss(); self?.nextLimitAsk() }
@@ -627,15 +661,17 @@ final class AppModel {
     /// Runs a setup change against the current setup, including after a question has been answered.
     private func guarded(_ change: @escaping (inout Setup) -> Void, targets: Set<RouteEdits.Target>,
                          after: @escaping (Setup, Setup) -> Void = { _, _ in }, valid: @escaping () -> Bool = { true },
-                         finished: @escaping (Bool) -> Void = { _ in }) {
+                         faithful: Bool = false, finished: @escaping (Bool) -> Void = { _ in }) {
         let ticket = routeEdits.begin(targets)
         nextLimitAsk()
-        checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, finished: finished)
+        checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, faithful: faithful, finished: finished)
     }
 
+    /// - Parameter faithful: puts back what was there before (Undo, Redo, a restored backup): never refused for two exit
+    ///   nodes of one network, whose second route the engine then holds as it did.
     private func checkLimit(_ change: @escaping (inout Setup) -> Void, ticket: RouteEdits.Ticket,
                             after: @escaping (Setup, Setup) -> Void, accepted: Limits.Over?, valid: @escaping () -> Bool,
-                            finished: @escaping (Bool) -> Void = { _ in }) {
+                            faithful: Bool = false, finished: @escaping (Bool) -> Void = { _ in }) {
         Task { @MainActor in
             var waiting = false
             var applied = false
@@ -649,7 +685,8 @@ final class AppModel {
             let currentAccounts = accounts
             let targets = routeEdits.targets(ticket)
             let new = Store.edited(old, change)
-            guard valid() else { return }
+            guard valid(), allowsNetbirdRouteChange(from: old, to: new) else { return }
+            if !faithful, let why = new.exitRefusal(from: old) { warn(why); return }
             var limits: [String: Limit] = [:]
             for p in Set(new.activeRoutes.filter { !$0.imported }.map { $0.loc.provider }) {
                 if let account = currentAccounts[p], let provider = Providers.get(p), let limit = try? await provider.limit(account) {
@@ -661,8 +698,9 @@ final class AppModel {
             guard routeEdits.contains(ticket), valid() else { return }
             guard old == setup, old.profileSalt == setup.profileSalt, currentAccounts == accounts, targets == routeEdits.targets(ticket) else {
                 waiting = true
-                checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, finished: finished); return
+                checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, faithful: faithful, finished: finished); return
             }
+            guard allowsNetbirdRouteChange(from: old, to: new) else { return }
             let live = vpn.state.phase == .on && record?.setup == vpn.running && record?.accounts == Running.fingerprints(accounts) ? record : nil
             let currentServers = vpn.state.servers
             func usable(_ s: Setup) -> [String: Link] {
@@ -679,8 +717,8 @@ final class AppModel {
                 let anchor = candidate?.0
                 let server = candidate?.1
                 waiting = true
-                limitQueue.append(LimitAsk(valid: { [weak self] in self?.routeEdits.targets(ticket) == targets && valid() }, text: Limits.warning(name, over.limit, over.unit, over.count, others: over.others), server: server?.name,
-                    confirm: { [weak self] in self?.checkLimit(change, ticket: ticket, after: after, accepted: over, valid: valid, finished: finished) },
+                limitQueue.append(LimitAsk(valid: { [weak self] in self?.routeEdits.targets(ticket) == targets && valid() }, title: Limits.title(noFixedCap: over.noFixedCap), text: Limits.warning(name, over.limit, over.unit, over.count, others: over.others, noFixedCap: over.noFixedCap), server: server?.name,
+                    confirm: { [weak self] in self?.checkLimit(change, ticket: ticket, after: after, accepted: over, valid: valid, faithful: faithful, finished: finished) },
                     share: anchor.flatMap { a in server.map { sv in { [weak self] in
                         var handed = false
                         defer { if !handed { self?.routeEdits.finish(ticket); finished(false) } }
@@ -706,9 +744,9 @@ final class AppModel {
                             return self.vpn.state.phase == .on && self.accounts[over.provider] == currentAccounts[over.provider]
                                 && Limits.stillShareable(self.setup, running: self.vpn.running, servers: self.vpn.state.servers,
                                                          provider: over.provider, anchor: a, server: sv, proposed: proposed)
-                        }, finished: finished)
+                        }, faithful: faithful, finished: finished)
                     } } }, refresh: { [weak self] in
-                        self?.checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, finished: finished)
+                        self?.checkLimit(change, ticket: ticket, after: after, accepted: nil, valid: valid, faithful: faithful, finished: finished)
                     }, cancel: { [weak self] in self?.routeEdits.finish(ticket); finished(false) }))
                 nextLimitAsk()
                 return
@@ -733,7 +771,7 @@ final class AppModel {
     /// `finished`: whether the switch was made, for the switch by network.
     func switchProfile(_ name: String, connectIfOff: Bool = false, offeredGeneration: String? = nil, wanted: (@MainActor () -> Bool)? = nil,
                        finished: ((Bool) -> Void)? = nil) {
-        guard setup.profiles.contains(where: { $0.name == name }) else { finished?(false); return }
+        guard accountChange == nil, setup.profiles.contains(where: { $0.name == name }) else { finished?(false); return }
         autoSwitch.pickedByHand()
         // Any request still waiting (one by network included) is superseded, even by choosing the profile in use.
         let id = UUID()
@@ -754,9 +792,21 @@ final class AppModel {
             guard let self, self.profileSwitchID == id, self.setup.pendingSwitch?.id == id else { return }
             if self.vpn.state.phase != .on, connectIfOff { self.connect(observeKey: false) }
         }, valid: { [weak self] in
-            guard let self, self.profileSwitchID == id, changesProfile, wanted?() ?? true else { return false }
+            guard let self, self.accountChange == nil, self.profileSwitchID == id, changesProfile, wanted?() ?? true else { return false }
             return offeredGeneration == nil || self.profileGeneration == offeredGeneration
         }, finished: finished ?? { _ in })
+    }
+
+    func saveProfile(_ name: String) {
+        var picked = false
+        store.update { s in
+            var next = s
+            let changed = AutoSwitchRun.saveAs(name, in: &next)
+            guard allowsNetbirdRouteChange(from: s, to: next) else { return }
+            s = next
+            picked = changed
+        }
+        if picked { autoSwitch.savedAsFromSavedProfile() }
     }
 
     /// Edit › Undo and Redo of app and website moves name the profile they were made in: once another is in use (a
@@ -768,6 +818,7 @@ final class AppModel {
 
     /// Switches profile by network while connected (Profiles › Switch by Itself).
     let autoSwitch = AutoSwitchWatch()
+    let trustedWifi = TrustedWifiWatch()
 
     @ObservationIgnored private var profileWatcher: ChangeObserver?
     @ObservationIgnored private var lastProfileError: String?
@@ -784,12 +835,20 @@ final class AppModel {
             _ = self.vpn.tunnel.status
             _ = self.vpn.tunnel.statusLoaded
             _ = self.vpn.profileSwitchEngine
+            _ = self.vpn.tsDevices
+            _ = self.vpn.tsStatus?.state
+            _ = self.store.extensionWipePending
+            _ = self.store.tsAccounts
+            _ = self.store.widgetSetupReady
+            _ = self.accountChange
+            _ = self.tailscaleIdentityChange
             _ = self.notice
         }, reconcile: { @MainActor [weak self] in self?.resolveProfileSwitch() })
         profileWatcher?.start()
     }
 
     private func resolveProfileSwitch() {
+        resolveAccountChange()
         let state = vpn.state
         if state.phase == .on { store.nudge { Nudges.connectedDay($0, now: .now) } }
         if let error = state.error, error != lastProfileError { AccessibilityNotification.Announcement(error).post() }
@@ -844,22 +903,37 @@ final class AppModel {
     /// changes if the limit question is answered with Cancel. `completion` says whether the change was made.
     /// The route keeps its Via (the entry stays whatever the exit is); `via`, when given, sets it in the same change.
     func setLocation(_ id: String, _ loc: Location, filter: Bool?? = nil, via: ViaChoice? = nil, completion: @escaping (Bool) -> Void = { _ in }) {
+        var refusal: String?
         guarded({ s in
             guard let i = s.routes.firstIndex(where: { $0.id == id }) else { return }
             let r = s.routes[i]
-            s.routes[i] = r.changingLocation(to: loc)
-            if let filter { s.routes[i].filter = filter }
-            if let via { (s.routes[i].via, s.routes[i].viaNative) = via.applied(to: r) }
-        }, targets: [.location(id)], finished: completion)
+            var next = r.changingLocation(to: loc)
+            if let filter { next.filter = filter }
+            if let via { (next.via, next.viaNative) = via.applied(to: r) }
+            s = s.withRoute(next) { why in refusal = why; self.warn(why) }
+        }, targets: [.location(id)], valid: { refusal == nil }, finished: completion)
     }
 
     /// Route `id` goes through route `entry` first (`native`: as one tunnel, by the provider's own multi-hop), or straight
     /// to its server when `entry` is nil.
     func setVia(_ id: String, _ entry: String?, native: Bool = false) {
         guarded({ s in
-            guard let i = s.routes.firstIndex(where: { $0.id == id }) else { return }
-            (s.routes[i].via, s.routes[i].viaNative) = (entry, entry != nil && native)
+            let next = s.withVia(id, entry, native: native) { [weak self] why in self?.warn(why) }
+            s = next
         }, targets: [.location(id)])
+    }
+
+    func editProfile(_ old: String, to name: String?) {
+        guard accountChange == nil, store.editProfile(old, to: name) else {
+            warn("The profile couldn't be changed. Try again in a moment.")
+            return
+        }
+        if let name {
+            store.updateNetworks { $0.renamed(old, to: name) }
+            autoSwitch.profileRenamed(old, to: name)
+        } else {
+            store.updateNetworks { $0.deleted(old) }
+        }
     }
 
     func renameRoute(_ id: String, _ name: String) {
@@ -873,21 +947,26 @@ final class AppModel {
     func removeRoute(_ id: String) { store.update { $0.removeRoute(id) } }
 
     func setDefault(_ id: String) {
+        guard allowsNetbirdAssignment(id) else { return }
+        let asked = Asked(setup)
         guarded({ s in
             guard id == DIRECT || s.route(id) != nil else { return }
             s.defaultRoute = id
-        }, targets: [.defaultRoute])
+        }, targets: [.defaultRoute], valid: { [weak self] in self.map { asked.holds($0.setup) } == true })
     }
 
     /// The app that runs route `id`'s proxy on this Mac (`Setup.setProxyApp`); with `makeDefault` the route becomes the
     /// default in the same change.
     func setProxyApp(_ id: String, _ app: String, makeDefault: Bool) {
-        guarded({ $0.setProxyApp(id, app, makeDefault: makeDefault) }, targets: makeDefault ? [.location(id), .defaultRoute] : [.location(id)])
+        let asked = Asked(setup)
+        guarded({ $0.setProxyApp(id, app, makeDefault: makeDefault) }, targets: makeDefault ? [.location(id), .defaultRoute] : [.location(id)],
+                valid: { [weak self] in !makeDefault || self.map { asked.holds($0.setup) } == true })
     }
 
     /// `routeId` nil: the app follows the default. Any route, the default included, is the app's own choice, which a
     /// later change of the default never moves.
     func assign(_ app: String, _ routeId: String?) {
+        guard allowsNetbirdAssignment(routeId) else { return }
         #if DEBUG
         Log.info("assign", detail: "\(app) -> \(routeId ?? "default")") // traces unexpected changes while testing
         #endif
@@ -933,7 +1012,7 @@ final class AppModel {
     /// Moves apps to a route (nil = follow the default) in one change that Edit > Undo takes back, and Redo repeats.
     func move(_ apps: [String], to routeId: String?, undo: UndoManager?, completion: @escaping (Bool) -> Void = { _ in }) {
         let keys = Array(Set(apps))
-        guard !keys.isEmpty else { completion(false); return }
+        guard !keys.isEmpty, allowsNetbirdAssignment(routeId) else { completion(false); return }
         let change = Dictionary(uniqueKeysWithValues: keys.map { ($0, routeId) })
         let name = keys.count == 1 ? "Move App" : "Move \(keys.count) Apps"
         apply(change, after: { [weak self, weak undo] before, after, keys in
@@ -949,13 +1028,14 @@ final class AppModel {
     private func apply(_ change: AppMove.Assignments, after: @escaping (Setup, Setup, [String]) -> Void, finished: @escaping (Bool) -> Void = { _ in }) {
         let ticket = routeEdits.begin(Set(change.keys.map { .app($0) }), move: true)
         nextLimitAsk()
+        let asked = Asked(setup)
         checkLimit({ [self] in AppMove.apply(routeEdits.remaining(change, in: ticket), to: &$0) }, ticket: ticket, after: { [weak self] old, new in
             guard let self else { return }
             let keys = Array(self.routeEdits.remaining(change, in: ticket).keys)
             self.apps.reassigned(keys)
             self.askBlockScope(old.apps.values.contains(BLOCK))
             after(old, new, keys)
-        }, accepted: nil, valid: { true }, finished: finished)
+        }, accepted: nil, valid: { [weak self] in self.map { asked.holds($0.setup) } == true }, finished: finished)
     }
 
     private func replay(_ change: AppMove.Assignments, completed: @escaping (Bool) -> Void) {
@@ -967,7 +1047,7 @@ final class AppModel {
                 guard let self else { return }
                 self.apps.reassigned(Array(self.routeEdits.remaining(change, in: ticket).keys))
                 self.askBlockScope(old.apps.values.contains(BLOCK))
-            }, accepted: nil, valid: { true }, finished: { applied in completed(applied); finished() })
+            }, accepted: nil, valid: { true }, faithful: true, finished: { applied in completed(applied); finished() })
         }
     }
 
@@ -983,9 +1063,24 @@ final class AppModel {
         case .refused(let why): return why
         case .valid(let name):
             guard routeId == DIRECT || routeId == BLOCK || setup.route(routeId) != nil else { return "That route is gone" }
+            if let why = netbirdAssignmentRefusal(routeId) { return why }
             changeSites([name: routeId], name: "Add Website", typed: raw, undo: undo, finished: completion)
             return nil
         }
+    }
+
+    /// Blocks the websites of an imported list in `profile`, all of them in one change Edit > Undo takes back, or none:
+    /// false when the setup changed under the sheet's preview, and a notice when it does before the change is saved. A
+    /// website that has a route keeps it.
+    func importSites(_ names: Set<String>, to profile: String?, undo: UndoManager?) -> Bool {
+        let holds = { [weak self] in self.map { $0.setup.profile == profile && SiteImport.change(names, in: $0.setup) != nil } == true }
+        guard holds(), let change = SiteImport.change(names, in: setup) else { return false }
+        changeSites(change, name: "Import List", undo: undo, holds: { [weak self] in
+            if holds() { return true }
+            self?.warn(SiteImport.changedMeanwhile)
+            return false
+        })
+        return true
     }
 
     /// Moves websites to a route, Direct or Blocked, in one undoable change.
@@ -997,7 +1092,7 @@ final class AppModel {
             if let kind = Sites.ownNetwork(site, tailnet: tailnet) { warn(kind.refusal(site)) }
         }
         let keys = Set(sites).filter { setup.sites[$0] != nil && setup.sites[$0] != routeId && Sites.ownNetwork($0, tailnet: tailnet) == nil }
-        guard !keys.isEmpty else { completion(false); return }
+        guard !keys.isEmpty, allowsNetbirdAssignment(routeId) else { completion(false); return }
         changeSites(Dictionary(uniqueKeysWithValues: keys.map { ($0, routeId) }), name: keys.count == 1 ? "Move Website" : "Move \(keys.count) Websites", undo: undo, finished: completion)
     }
 
@@ -1009,12 +1104,15 @@ final class AppModel {
     }
 
     /// As `apply` for apps: a website on a route not in use yet activates it, so the plan's limit is asked about first.
-    /// `typed`: an Add's address as typed, validated again in full against the setup the change is committed to.
-    private func changeSites(_ change: SiteEdits.Assignments, name: String, typed: String? = nil, undo: UndoManager?, finished: @escaping (Bool) -> Void = { _ in }) {
+    /// `typed`: an Add's address as typed, validated again in full against the setup the change is committed to. `holds`:
+    /// what else must be true by then.
+    private func changeSites(_ change: SiteEdits.Assignments, name: String, typed: String? = nil, undo: UndoManager?,
+                             holds: @escaping () -> Bool = { true }, finished: @escaping (Bool) -> Void = { _ in }) {
         let ticket = routeEdits.begin(Set(change.keys.map { .site($0) }), move: true)
         nextLimitAsk()
+        let asked = Asked(setup)
         let valid = { [weak self] () -> Bool in
-            guard let self else { return false }
+            guard let self, asked.holds(self.setup), holds() else { return false }
             let remaining = self.routeEdits.remainingSites(change, in: ticket)
             return self.sitesAllowed(remaining, typed: remaining.isEmpty ? nil : typed, faithful: false)
         }
@@ -1045,7 +1143,7 @@ final class AppModel {
             self.checkLimit({ [self] in SiteEdits.apply(routeEdits.remainingSites(change, in: ticket), to: &$0, faithful: true) }, ticket: ticket,
                 after: { _, _ in }, accepted: nil,
                 valid: { [weak self] in self?.sitesAllowed(self?.routeEdits.remainingSites(change, in: ticket) ?? [:], typed: nil, faithful: true) ?? false },
-                finished: { applied in completed(applied); finished() })
+                faithful: true, finished: { applied in completed(applied); finished() })
         }
     }
 
@@ -1118,16 +1216,24 @@ final class AppModel {
     @discardableResult
     func useServer(_ target: String, _ s: OwnServer, via: ViaChoice? = nil) -> String {
         let before = setup.route(target)
-        return addImported(target) {
-            $0.wg = s.wg; $0.ovpn = s.ovpn; $0.ss = s.ss; $0.own = s.id
+        let source: (inout Route) -> Void = { r in
+            r.wg = s.wg; r.ovpn = s.ovpn; r.ss = s.ss; r.own = s.id
             // An own server has no provider multi-hop: a choice made here is two tunnels.
-            if let via { ($0.via, $0.viaNative) = before.map { via.applied(to: $0, native: false) } ?? (via.entry, false) }
+            if let via { (r.via, r.viaNative) = before.map { via.applied(to: $0, native: false) } ?? (via.entry, false) }
         }
+        if let before {
+            var proposed = Route(id: before.id, hue: before.hue, via: before.via, viaNative: before.viaNative)
+            source(&proposed)
+            var refusal: String?
+            _ = setup.withRoute(proposed) { why in refusal = why; self.warn(why) }
+            if refusal != nil { return before.id }
+        }
+        return addImported(target, source)
     }
 
     /// Renames a saved server and every route using it.
     func renameServer(_ id: String, _ name: String) {
-        let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let n = Manual.cleanName(name)
         guard !n.isEmpty else { return }
         store.update { s in
             for i in s.servers.indices where s.servers[i].id == id { s.servers[i].wg?.name = n; s.servers[i].ovpn?.name = n; s.servers[i].ss?.name = n }
@@ -1160,25 +1266,449 @@ final class AppModel {
         return id
     }
 
-    /// Tailscale runs one exit node at a time: an existing exit route is retargeted instead of adding another. True if
-    /// one was. `ip` is the node's tailnet address; `name` is only for display.
-    @discardableResult
-    func addTsExit(_ target: String, ip: String, name: String?) -> Bool {
-        let old = setup.routes.first { $0.tsExit != nil }
-        store.update { s in for i in s.routes.indices where s.routes[i].tsExit != nil { s.routes[i].tsExit = ip; s.routes[i].tsName = name } }
-        if let t = setup.route(target), t.tsExit == nil { addImported(target) { $0.tsExit = ip; $0.tsName = name } }
-        else if let old { if target.hasPrefix("app:") { assign(String(target.dropFirst(4)), old.id) } }
-        else { addImported(target) { $0.tsExit = ip; $0.tsName = name } }
-        return old != nil
+    var netbirdExitNodes: [NbStatus.ExitNode] {
+        guard Setup.netbirdSupported, let account = setup.home.nbAccount else { return [] }
+        return NbPicker.nodes(status: netbirdPresentationStatus, remembered: store.netbirdExitNodes(for: account))
+    }
+
+    static func openNetbirdSettings() {
+        guard Setup.netbirdSupported else { return }
+        Presentation.shared.settingsTab = NbPicker.settingsTab
+        AppDelegate.openSettingsWindow()
+    }
+
+    var netbirdPresentationStatus: NbStatus? {
+        guard Setup.netbirdSupported, vpn.state.phase == .on, let account = setup.home.nbAccount,
+              vpn.running?.home.nbAccount == account else { return nil }
+        return vpn.state.runState.netbird
+    }
+
+    func addNbExit(_ target: String, id: String, name: String, via: ViaChoice? = nil, undo: UndoManager? = nil) throws {
+        if netbirdSignIn.signingOut { throw Fail(NbSignIn.leaving) }
+        store.reloadHeld()
+        let before = setup
+        let status = netbirdPresentationStatus
+        guard Setup.netbirdSupported, !store.setupStandIn, !needsAccountSelection, accountChange == nil,
+              before.home.netbirdReady, NbPicker.validID(id) else { throw Automation.Failure.notReady }
+        if let why = NbPicker.signIn(home: before.home, status: status, hasExit: true)?.picker { throw Fail(why) }
+        if let why = NbPicker.profileRefusal(id, editing: before, running: vpn.running) { throw Fail(why) }
+        if status?.running == true, status?.offered.contains(id) != true { throw Fail(NbPicker.Warning.gone.text) }
+        if let via, via != ViaChoice() { throw Fail(NbPicker.viaRefusal) }
+        if via == nil, let route = before.route(target), route.via != nil || route.viaNative { throw Fail(NbPicker.viaRefusal) }
+        var next = before
+        try Automation.pickExit(target, address: id, name: name, straight: via != nil, signedIn: Set(accounts.keys), in: &next, netbird: true)
+        guard setExitSetup(next, from: before, undo: undo) else { throw Automation.Failure.notReady }
+    }
+
+    func addTsExit(_ target: String, ip: String, name: String?, via: ViaChoice? = nil, undo: UndoManager? = nil) throws {
+        store.reloadHeld()
+        guard !store.setupStandIn, !needsAccountSelection, accountChange == nil else { throw Automation.Failure.notReady }
+        if let via, via != ViaChoice() { throw Automation.Failure.exitUsesVia }
+        let before = setup
+        var next = before
+        try Automation.pickExit(target, address: ip, name: name, straight: via != nil, signedIn: Set(accounts.keys), in: &next)
+        guard setExitSetup(next, from: before, undo: undo) else { throw Automation.Failure.notReady }
+    }
+
+    /// Commits the route and its assignments together. Undo cannot restore a superseded setup.
+    private func setExitSetup(_ next: Setup, from before: Setup, undo: UndoManager?) -> Bool {
+        guard allowsNetbirdRouteChange(from: before, to: next) else { return false }
+        var applied = false
+        store.update { current in
+            guard !store.setupStandIn, current == before, current.profileSalt == before.profileSalt else { return }
+            current = next
+            applied = true
+        }
+        guard applied else { return false }
+        let after = setup
+        guard after != before else { return true }
+        let moved = Set(before.apps.keys).union(after.apps.keys).filter { before.apps[$0] != after.apps[$0] }
+        if !moved.isEmpty { apps.reassigned(Array(moved)) }
+        undo?.registerUndo(withTarget: self) { [weak undo] model in
+            MainActor.assumeIsolated { _ = model.setExitSetup(before, from: after, undo: undo) }
+        }
+        undo?.setActionName("Choose Exit Node")
+        return true
+    }
+
+    func retargetTsExit(ip: String, name: String?) throws {
+        store.reloadHeld()
+        guard !store.setupStandIn, !needsAccountSelection, accountChange == nil else { throw Automation.Failure.notReady }
+        let before = setup
+        var next = before
+        try Automation.retargetExit(ip, name: name, in: &next)
+        guard setExitSetup(next, from: before, undo: nil) else { throw Automation.Failure.notReady }
     }
 
     /// Skips providers: Tailscale becomes the only network feature.
     func useTailscaleOnly() {
+        guard !needsAccountSelection, !store.tsAccountsHeld else { return }
         let noProviders = accounts.isEmpty
         store.update { $0.useTailscaleOnly(noProviders: noProviders) }
     }
 
+    // MARK: NetBird
+
+    var netbirdSignIn: NetbirdSignIn { .shared }
+
+    private func netbirdAssignmentRefusal(_ route: String?) -> String? {
+        guard Setup.netbirdSupported, netbirdSignIn.signingOut, setup.route(route)?.nbExit != nil else { return nil }
+        return NbSignIn.leaving
+    }
+
+    private func allowsNetbirdAssignment(_ route: String?) -> Bool {
+        guard let why = netbirdAssignmentRefusal(route) else { return true }
+        warn(why)
+        return false
+    }
+
+    private func allowsNetbirdRouteChange(from before: Setup, to next: Setup) -> Bool {
+        guard Setup.netbirdSupported, let why = NbSignIn.routeChangeRefusal(from: before, to: next, signingOut: netbirdSignIn.signingOut) else { return true }
+        warn(why)
+        return false
+    }
+
+    func startNetbirdSignIn() {
+        netbirdSignIn.start(allowed: Setup.netbirdSupported && canChangeAccount)
+    }
+
+    func cancelNetbirdSignIn() { netbirdSignIn.cancel() }
+
+    func saveNetbirdKey(_ pasted: String, opened: NbTexts.EditContext) -> String? {
+        store.reloadHeld()
+        guard Setup.netbirdSupported, canChangeAccount, !netbirdSignIn.signingOut,
+              opened.matches(setup.home), setup.home.nbBrowserSignIn == nil,
+              let key = NbTexts.setupKey(pasted) else { return NbTexts.editorExpired }
+        if let server = setup.home.nbManagementUrl, NbSignIn.server(server) == nil { return NbTexts.invalidServer }
+        cancelNetbirdSignIn()
+        var applied = false
+        store.update { s in
+            guard !store.setupStandIn, opened.matches(s.home) else { return }
+            if s.home.nbSetupKey == key, vpn.state.runState.netbird?.state == "failed" { notice = NbTexts.keyAlreadySaved }
+            s = NbSignIn.preparingFirstSetup(s, noProviders: !store.isHeld && accounts.isEmpty)
+            s.home = NbTexts.savingKey(key, in: s.home, privateKey: s.home.nbPrivateKey ?? WgKeys.generate().privateKey)
+            applied = true
+        }
+        guard applied else { return NbTexts.editorExpired }
+        clearClipboardAfterSave([key])
+        return nil
+    }
+
+    func changeNetbirdServer(_ server: String?, opened: NbTexts.EditContext) -> String? {
+        store.reloadHeld()
+        guard Setup.netbirdSupported, canChangeAccount, !netbirdSignIn.signingOut,
+              opened.matches(setup.home), NbTexts.canEdit(setup.home) else { return NbTexts.editorExpired }
+        let change = NbTexts.ServerChange(next: server, setup: setup)
+        guard change.changes else { return nil }
+        if let refusal = change.refusal { return refusal }
+        cancelNetbirdSignIn()
+        var error: String?
+        store.update { s in
+            guard !store.setupStandIn, opened.matches(s.home), NbTexts.canEdit(s.home) else {
+                error = NbTexts.editorExpired
+                return
+            }
+            let current = NbTexts.ServerChange(next: server, setup: s)
+            error = current.refusal
+            s = current.applying(to: s)
+        }
+        return error
+    }
+
+    func signOutNetbird() async {
+        guard canChangeAccount, !netbirdSignIn.signingOut, netbirdSignOutTask == nil else { return }
+        // Kept for a quit meanwhile, which waits for it (`settleSignOuts`).
+        let task = Task {
+            defer { netbirdSignOutTask = nil }
+            let account = setup.home.nbAccount
+            if let warning = await netbirdSignIn.signOut() { warn(warning) }
+            guard account != setup.home.nbAccount else { return }
+            // Nothing runs that would replace the sealed copy: it goes, with the sign-in it holds.
+            if vpn.state.phase == .off { vpn.forgetSealed("") }
+            resetIfEmpty()
+        }
+        netbirdSignOutTask = task
+        await task.value
+    }
+
     // MARK: Tailscale
+
+    private(set) var accountChange: TsAccounts.Change?
+    private(set) var addingAccount = false
+    private var connectedBeforeAdding = false
+    private var additionStarted = false
+    private(set) var accountMessage: String?
+    private(set) var retryAccount: TsAccount?
+    private(set) var failedSignOut: String?
+    private(set) var signingOutTailscale = false
+    private var sharingTask: Task<Void, Never>?
+    var changingSharing: Bool { sharingTask != nil }
+    private(set) var signOutLabel = "Tailscale account"
+    private(set) var retryAdding = false
+    @ObservationIgnored private var accountTimeout: Task<Void, Never>?
+
+    var currentAccount: TsAccount? {
+        guard let id = setup.currentTsID else { return nil }
+        var value = store.tsAccounts.entries.first { $0.id == id } ?? TsAccount(id: id)
+        value.home = setup.home.withoutNetbird()
+        if vpn.running?.currentTsID == id, vpn.state.phase == .on {
+            if vpn.tsStatus?.state == "Running", let devices = vpn.tsDevices {
+                if let login = devices.login { value.login = login }
+                if let network = devices.network { value.network = network }
+                value.expired = false
+            } else if vpn.tsStatus?.state == "NeedsLogin", setup.home.tsEnrolled != nil || !value.login.isEmpty {
+                value.expired = true
+            }
+        }
+        return value
+    }
+
+    var knownAccounts: [TsAccount] {
+        var list = store.tsAccounts
+        if let currentAccount { list.put(currentAccount) }
+        return list.entries
+    }
+
+    var needsAccountSelection: Bool { setup.currentTsID == nil && !store.tsAccounts.entries.isEmpty }
+
+    var canChangeAccount: Bool {
+        !signingOutAll && !store.setupStandIn && !store.tsAccountsHeld && !store.unsaved &&
+        (!store.extensionWipePending || vpn.state.phase == .off) && store.tsAccounts.adding == nil &&
+        tailscaleIdentityChange == nil && accountChange == nil && setup.pendingSwitch == nil &&
+        vpn.state.phase != .connecting && !SpeedTest.shared.testingNode
+    }
+
+    private func clearSharing() {
+        InboundControl.shared.clear()
+        FilesControl.shared.clear()
+        ExitNodeControl.shared.clear()
+        LocalNetworksControl.shared.clear()
+    }
+
+    private func prepareSharing(to account: String?) {
+        vpn.forgetTailscaleState()
+        let prior = sharingTask
+        prior?.cancel()
+        sharingTask = Task {
+            await prior?.value
+            defer { if !Task.isCancelled { sharingTask = nil } }
+            guard !Task.isCancelled else { return }
+            guard let account else { return }
+            _ = await EngineLink.call { $0.selectSharingAccount(account, reply: $1) }
+        }
+    }
+
+    func addAccount() {
+        guard canChangeAccount, knownAccounts.count < 8, vpn.state.phase != .paused else { return }
+        var id = ""
+        if !knownAccounts.isEmpty { id = newId("", taken: knownAccounts.map(\.id)) }
+        var account = TsAccount(id: id)
+        account.home.tsControlUrl = setup.home.tsControlUrl
+        switchAccount(account, adding: true)
+    }
+
+    func switchAccount(_ next: TsAccount, adding: Bool = false) {
+        guard canChangeAccount, next.id != setup.currentTsID,
+              adding || store.tsAccounts.entries.contains(where: { $0.id == next.id }) else { return }
+        let epoch = beginTailscaleIdentityChange()
+        defer { finishTailscaleIdentityChange(epoch) }
+        var list = store.tsAccounts
+        let change = list.prepare(next, in: setup, current: currentAccount)
+        if adding { list.adding = setup.currentTsID ?? "*" }
+        guard store.saveTsAccounts(list) else { accountFailed(change, adding: adding); return }
+        Presentation.shared.cancelWidgetRoute()
+        clearSharing()
+        prepareSharing(to: next.id)
+        vpn.endKeyWait()
+        store.withdrawTsOffer()
+        store.forgetNodeTest()
+        forgetMoves()
+        retryAdding = false
+        retryAccount = nil
+        accountMessage = nil
+        addingAccount = adding
+        connectedBeforeAdding = adding && vpn.state.phase == .on
+        additionStarted = connectedBeforeAdding
+        accountChange = change
+        store.update { $0 = change.after }
+        if adding {
+            accountTimeout = Task {
+                // Time for a password, a second factor and a look at the phone.
+                do { try await Task.sleep(for: .seconds(600)) } catch { return }
+                if epoch == identityEpoch { cancelAccountAddition(failed: true) }
+            }
+            if vpn.state.phase == .off { connect() }
+        }
+    }
+
+    private func accountFailed(_ change: TsAccounts.Change, adding: Bool) {
+        retryAdding = adding
+        retryAccount = adding ? nil : change.next
+        accountMessage = adding ? "Couldn't sign in. Check your internet connection and try again." : nil
+    }
+
+    private func resolveAccountChange() {
+        if !store.extensionWipePending, failedSignOut != nil { failedSignOut = nil }
+        guard !signingOutAll, tailscaleIdentityChange == nil, !store.setupStandIn, !store.tsAccountsHeld else { return }
+        let state = vpn.state
+        let erasing = setup.currentTsID.map { store.pendingErasures.contains($0) } ?? false
+        if state.phase == .on, vpn.tsStatus?.state == "NeedsMachineAuth", let id = setup.currentTsID, vpn.running?.currentTsID == id,
+           addingAccount || store.tsAccounts.adding != nil, id != store.tsAccounts.adding, !erasing {
+            // The addition is over: an approval can take days, and this account may be left and come back to meanwhile.
+            var list = store.tsAccounts
+            var entry = list.entries.first { $0.id == id } ?? TsAccount(id: id)
+            entry.pending = true
+            list.put(entry)
+            list.adding = nil
+            guard store.saveTsAccounts(list) else { return }
+            accountTimeout?.cancel()
+            accountChange = nil
+            addingAccount = false
+        }
+        if !addingAccount, let previous = store.tsAccounts.adding {
+            guard vpn.tunnel.statusLoaded, state.phase != .connecting,
+                  state.phase != .off || (vpn.tunnel.status != .connected && vpn.tunnel.status != .connecting) else { return }
+            var list = store.tsAccounts
+            let on = state.phase == .on
+            // Another account's engine says nothing about this one, unless it runs because this one was refused.
+            let refused = setup.currentTsID != nil && state.runState.refusedSetup?.currentTsID == setup.currentTsID
+            let status = on && vpn.running?.currentTsID == setup.currentTsID ? vpn.tsStatus?.state : refused ? "" : nil
+            switch list.recovery(current: currentAccount, on: on, status: status, erasing: erasing) {
+            case .wait: return
+            case .finish: break
+            case .undo(let id):
+                if !store.pendingErasures.contains(id), !store.pendingErasures.contains(nil) { vpn.requestErase(account: id) }
+                if setup.currentTsID == id {
+                    var unfinished = TsAccount(id: id)
+                    let old = list.entries.first { $0.id == previous }
+                    clearSharing()
+                    prepareSharing(to: old?.id)
+                    store.update {
+                        if let old { $0.useAccount(old, settingAside: &unfinished) }
+                        else { $0.dropTailscale() }
+                    }
+                }
+                list.entries.removeAll { $0.id == id }
+                if on {
+                    let epoch = beginTailscaleIdentityChange()
+                    tailscaleSignOutTask = Task {
+                        defer { finishTailscaleIdentityChange(epoch) }
+                        guard epoch == identityEpoch else { return }
+                        if await eraseExtension(account: id) == .failed { failedSignOut = id }
+                        if epoch == identityEpoch, canConnect { await vpn.connect() }
+                    }
+                }
+            }
+            list.adding = nil
+            guard store.saveTsAccounts(list) else { return }
+        }
+        guard let current = currentAccount else { return }
+        if let change = accountChange {
+            guard current.id == change.next.id else { return }
+            // The initial Off, including an error from an earlier connection, belongs to the previous setup.
+            if addingAccount {
+                if state.phase == .connecting || state.phase == .on { additionStarted = true }
+                if additionStarted, state.phase == .off, state.error == nil {
+                    cancelAccountAddition(stopping: true)
+                    return
+                }
+            }
+            let refused = state.runState.refusedSetup?.currentTsID == current.id && vpn.running?.currentTsID != current.id
+            if refused || store.unsaved || (addingAccount && additionStarted && state.phase == .off && state.error != nil) {
+                if addingAccount { cancelAccountAddition(failed: true) }
+                else {
+                    accountChange = nil
+                    clearSharing()
+                    prepareSharing(to: change.before.currentTsID)
+                    store.update { change.rollback(&$0) }
+                    accountFailed(change, adding: false)
+                }
+                return
+            }
+            guard store.widgetSetupReady else { return }
+            if !addingAccount && (state.phase == .off || state.phase == .paused || vpn.running?.currentTsID == current.id) {
+                accountChange = nil
+            }
+        }
+        guard !store.extensionWipePending, state.phase == .on, vpn.running?.currentTsID == current.id, vpn.tsStatus?.state == "Running",
+              vpn.tsDevices != nil else { return }
+        var list = store.tsAccounts
+        if addingAccount {
+            if let duplicate = list.duplicate(of: current) {
+                cancelAccountAddition(duplicate: duplicate)
+                return
+            }
+            guard setup.home.tsEnrolled != nil else { return }
+            accountTimeout?.cancel()
+            list.adding = nil
+            accountChange = nil
+            addingAccount = false
+        }
+        // Only the label follows status. The setup is authoritative for all live settings.
+        var entry = list.entries.first { $0.id == current.id } ?? TsAccount(id: current.id)
+        guard store.tsAccounts.adding != nil || entry.login != current.login || entry.network != current.network || entry.expired || entry.pending != nil ||
+              !list.entries.contains(where: { $0.id == current.id }) else { return }
+        entry.login = current.login
+        entry.network = current.network
+        entry.expired = false
+        entry.pending = nil
+        list.put(entry)
+        store.saveTsAccounts(list)
+    }
+
+    func cancelAccountAddition(failed: Bool = false, duplicate: TsAccount? = nil, stopping: Bool = false, pause: Int? = nil) {
+        guard addingAccount, let change = accountChange, !signingOutAll else { return }
+        accountTimeout?.cancel()
+        addingAccount = false
+        let epoch = beginTailscaleIdentityChange()
+        let id = change.next.id
+        signOutLabel = change.next.label
+        let reconnect = connectedBeforeAdding && !stopping
+        vpn.requestErase(account: id)
+        tailscaleSignOutTask = Task {
+            defer { finishTailscaleIdentityChange(epoch) }
+            guard epoch == identityEpoch else { return }
+            if duplicate != nil {
+                tailscaleLeft(await leaveTailnet())
+                guard epoch == identityEpoch else { return }
+                accountMessage = "This account is already saved. Choose it from the account menu."
+            }
+            clearSharing()
+            prepareSharing(to: change.before.currentTsID)
+            store.update { change.rollback(&$0) }
+            var list = store.tsAccounts
+            list.adding = nil
+            list.entries.removeAll { $0.id == id }
+            store.saveTsAccounts(list)
+            accountChange = nil
+            if failed { accountFailed(change, adding: true) }
+            if let pause {
+                await vpn.pause(minutes: pause)
+                guard epoch == identityEpoch, vpn.state.phase != .paused else { return }
+            }
+            if await eraseExtension(account: id) == .failed { failedSignOut = id }
+            if epoch == identityEpoch, reconnect, canConnect { await vpn.connect() }
+        }
+    }
+
+    func retrySignOut() {
+        guard let id = failedSignOut, canChangeAccount else { return }
+        let epoch = beginTailscaleIdentityChange()
+        signingOutTailscale = true
+        tailscaleSignOutTask = Task {
+            defer { signingOutTailscale = false; finishTailscaleIdentityChange(epoch) }
+            var list = store.tsAccounts
+            list.entries.removeAll { $0.id == id }
+            guard store.saveTsAccounts(list) else { return }
+            let reconnect = vpn.state.phase == .on
+            failedSignOut = nil
+            let result = await eraseExtension(account: id)
+            if result == .failed { failedSignOut = id }
+            if result == .erased {
+                if epoch == identityEpoch, reconnect, setup.hasExit(signedIn: !accounts.isEmpty) { await vpn.connect() }
+            }
+        }
+    }
 
     private(set) var browserAttempt: TailscaleBrowserSetup.Attempt?
     @ObservationIgnored private var browserSetupTimeout: Task<Void, Never>?
@@ -1186,8 +1716,10 @@ final class AppModel {
     private var tailscaleIdentityChange: Int?
 
     func startTailscaleSignIn(_ choice: TsLogin.SignInChoice) {
-        guard !signingOutAll, vpn.state.phase != .connecting else { return }
+        guard !signingOutAll, accountChange == nil, vpn.state.phase != .connecting, store.retiringErase == nil,
+              !needsAccountSelection, !store.tsAccountsHeld else { return }
         vpn.endKeyWait()
+        if choice == .browser { clearSharing() }
         if choice == .browser || !setup.tailscale {
             store.update { TsLogin.prepareSignIn(choice, in: &$0) }
         }
@@ -1250,6 +1782,11 @@ final class AppModel {
     // change the other two parts of engineEpoch without giving the run to another operation.
     private var browserSetupVPNGeneration: Int { vpn.engineEpoch[0] }
 
+    /// Its person is asked something first: that takes as long as it takes.
+    func holdTailscaleBrowserSetup(_ id: UUID?) {
+        if let id, browserAttempt?.id == id { browserSetupTimeout?.cancel(); browserSetupTimeout = nil }
+    }
+
     func settleTailscaleBrowserSetup(_ id: UUID) {
         guard let attempt = browserAttempt, attempt.id == id else { return }
         if attempt.shouldFinish(operation: identityEpoch, enabled: setup.home.tailscale,
@@ -1310,14 +1847,16 @@ final class AppModel {
     }
 
     var tailscaleKeyEditorContext: TsLogin.KeyEditorContext? {
-        guard !signingOutAll, !store.setupStandIn, !store.extensionWipePending, vpn.state.phase != .paused else { return nil }
+        guard !signingOutAll, !addingAccount, accountChange == nil, !store.setupStandIn, !store.extensionWipePending, store.retiringErase == nil,
+              vpn.state.phase != .paused else { return nil }
         return .init(server: setup.home.tsControlUrl, identity: store.tailscaleTimerIdentity, operation: identityEpoch)
     }
 
     /// A new control server or auth key means a new node: the old one logs out of its tailnet if it can (the engine must
     /// be running for that). An unrelated engine can keep running. `url` is normalised (`TsLogin.controlUrl`).
     func setTailscaleServer(_ url: String?, authKey: String?, openedFor editor: TsLogin.KeyEditorContext? = nil) async {
-        guard !signingOutAll, vpn.state.phase != .paused else { return }
+        guard !signingOutAll, accountChange == nil, vpn.state.phase != .paused, store.retiringErase == nil,
+              !needsAccountSelection, !store.tsAccountsHeld else { return }
         if let editor {
             guard !Task.isCancelled, tailscaleKeyEditorContext == editor else { return }
         }
@@ -1347,7 +1886,7 @@ final class AppModel {
                     isCurrent: current,
                     refuses: { self.setup.refusesTailscaleServerChange(to: url) },
                     erase: {
-                        return await self.vpn.tunnel.resetUnusedIdentity {
+                        return await self.vpn.tunnel.resetUnusedIdentity(account: self.setup.home.tsAccount ?? "") {
                             current() && !self.setup.refusesTailscaleServerChange(to: url) &&
                                 self.vpn.state.phase == .on && usesTailscale() == false
                         }
@@ -1359,6 +1898,7 @@ final class AppModel {
                             applied = s.applyTailscaleCredentials(url: url, key: nil, pastedKey: false)
                         }
                         if applied {
+                            self.clearAccountLabel(old.tsAccount ?? "")
                             self.vpn.clearTailscaleDevices()
                             self.store.tsSuffix = nil
                             self.store.forgetNodeTest()
@@ -1385,14 +1925,28 @@ final class AppModel {
     }
 
     /// Turns Tailscale off, drops its exit routes (their apps follow the default) and logs this Mac out of the tailnet.
-    func signOutTailscale() {
-        guard !signingOutAll else { return }
+    private func clearAccountLabel(_ id: String) {
+        var list = store.tsAccounts
+        guard list.entries.contains(where: { $0.id == id }) else { return }
+        list.clearLabel(id, home: setup.home)
+        store.saveTsAccounts(list)
+    }
+
+    func signOutTailscale(_ account: TsAccount) {
+        guard canChangeAccount, setup.currentTsID == account.id else { return }
+        accountMessage = nil
+        retryAdding = false
+        retryAccount = nil
+        failedSignOut = nil
+        signingOutTailscale = true
+        signOutLabel = account.label
+        clearSharing()
         let epoch = beginTailscaleIdentityChange()
         // Kept so a quit lets it finish (bounded by the caller): the VPN stop and the old exit routes aren't skipped.
         tailscaleSignOutTask = Task {
-            defer { finishTailscaleIdentityChange(epoch) }
+            defer { signingOutTailscale = false; finishTailscaleIdentityChange(epoch) }
             if let stop = browserSetupStop { await stop.value }
-            guard epoch == identityEpoch, !signingOutAll else { return }
+            guard epoch == identityEpoch, !signingOutAll, setup.currentTsID == account.id else { return }
             await changeTailscale(to: nil, epoch: epoch)
         }
     }
@@ -1400,9 +1954,10 @@ final class AppModel {
     private func changeTailscale(to credentials: (url: String?, key: String?)?, pastedKey: String? = nil, epoch: Int) async {
         Presentation.shared.cancelWidgetRoute()
         // Recorded before any wait: a quit from here on still erases the old identity before the next start.
-        vpn.requestErase()
+        let account = setup.home.tsAccount ?? ""
+        let erase = vpn.requestErase()
         if credentials == nil { store.clearTailscaleSignOutCredentials() }
-        let reconnect = vpn.state.phase == .on || vpn.state.phase == .connecting
+        var reconnect = vpn.state.phase == .on || vpn.state.phase == .connecting
         let loggedOut = await leaveTailnet()
         var savedKeyIdentity: Int?
         if let credentials {
@@ -1425,6 +1980,7 @@ final class AppModel {
             guard epoch == identityEpoch else { return }
             if outcome == .refused { warn(Setup.refusedServerChange) }
             guard outcome == .applied else { return }
+            clearAccountLabel(account)
             tailscaleLeft(loggedOut)
             store.tsSuffix = nil
             store.forgetNodeTest()
@@ -1432,23 +1988,78 @@ final class AppModel {
         } else {
             // A newer identity operation can take over during logout or disconnect.
             guard epoch == identityEpoch else { return }
-            await vpn.disconnect()
-            guard epoch == identityEpoch else { return }
-            // Routing stays in place until the VPN has stopped.
-            store.update { $0.dropTailscale() }
+            var rest = setup
+            rest.dropTailscale()
+            // With something left to run, only the engine restarts, without the account: the tunnel stays, so no app uses the
+            // Mac's own connection meanwhile. The erase isn't owed until then, or that restart would wait for it.
+            let staysOn = TailscaleSignOut.keepsVPN(phase: vpn.state.phase, rest: rest, signedIn: !accounts.isEmpty)
+                && store.retireErase(account: account)
+            if staysOn { vpn.eraseRetired(erase) } else {
+                await vpn.disconnect()
+                guard epoch == identityEpoch else { return }
+            }
+            // Routing stays in place until the VPN has stopped, or its engine restarts.
+            store.update {
+                $0.dropTailscale()
+                $0.home.subnets = []
+            }
+            var list = store.tsAccounts
+            list.entries.removeAll { $0.id == account }
+            store.saveTsAccounts(list)
             store.tsSuffix = nil
             store.forgetNodeTest()
             tailscaleLeft(loggedOut)
+            if staysOn {
+                let outcome = await eraseWhileOn(account: account, epoch: epoch)
+                // Owed again before the retiring record goes. Sign Out of Everything already owes every account.
+                if outcome == .needsStop || outcome == .superseded && !signingOutAll { vpn.requestErase(account: account) }
+                store.endRetiring()
+                if outcome == .needsStop {
+                    // A Disconnect or a pause made meanwhile stays.
+                    reconnect = vpn.state.phase == .on || vpn.state.phase == .connecting
+                } else { return }
+            }
         }
         // The old node's identity: erased now, or before the VPN next starts, so the new server never sees it.
-        let erased = await eraseExtension()
-        if reconnect, credentials != nil || signedIn, epoch == identityEpoch {
+        let erased = await eraseExtension(account: account)
+        if credentials == nil, erased == .failed { failedSignOut = account }
+        if reconnect, credentials != nil || setup.hasExit(signedIn: !accounts.isEmpty), epoch == identityEpoch {
             let observes = TsLogin.KeyWait.observesSavedReconnect(identity: savedKeyIdentity, current: store.tailscaleCredentialIdentity,
                                                             erased: erased == .erased)
             let key = observes ? vpn.selectKeyWait() : nil
             await vpn.connect(observeKey: key)
         }
         if credentials == nil { resetIfEmpty(erase: false) }
+    }
+
+    /// Waits up to 20 s for the engine without the account, and has the extension erase its identity.
+    private func eraseWhileOn(account: String, epoch: Int) async -> TailscaleSignOut.Outcome {
+        func current() -> Bool { epoch == identityEpoch && !signingOutAll }
+        func mayWait() -> Bool {
+            (vpn.state.phase == .on || vpn.state.phase == .connecting) && !setup.tailscaleConfigured &&
+                !store.extensionWipePending && !store.isHeld
+        }
+        func usesTailscale() -> Bool { !vpn.leftTailscale }
+        let end = ContinuousClock.now + .seconds(20)
+        let outcome = await TailscaleSignOut.whileOn(expired: { ContinuousClock.now >= end }, isCurrent: current, mayWait: mayWait, attempt: {
+            // Not before the engine let go of it; then between engine changes, where only the extension can prove that
+            // neither the running nor the sealed configuration uses the identity.
+            guard !usesTailscale() else { return nil }
+            let result = await self.vpn.steady { _ in
+                await TailscaleServerChange.whileUnused(
+                    phase: { self.vpn.state.phase }, usesTailscale: usesTailscale,
+                    isCurrent: { current() && mayWait() }, refuses: { false },
+                    erase: {
+                        await self.vpn.tunnel.resetUnusedIdentity(account: account) {
+                            current() && mayWait() && !usesTailscale()
+                        }
+                    }, apply: { true })
+            }
+            return result ?? nil
+        }, pause: { try? await Task.sleep(for: .milliseconds(200)) })
+        // The setup and the running record without the account are written before nothing says it is owed.
+        if outcome == .erased { await FileWork.shared.drain() }
+        return outcome
     }
 
     func importHomeWireGuard(_ text: String) -> String? {
@@ -1511,15 +2122,15 @@ final class AppModel {
     /// false = couldn't, so the device lingers in the admin console. An exit route no app uses counts too: the engine
     /// then runs no Tailscale, but the identity stays.
     private func leaveTailnet() async -> Bool? {
-        guard setup.tailscaleConfigured else { return nil }
+        guard setup.tailscaleConfigured, vpn.running?.home.tsAccount == setup.home.tsAccount else { return nil }
         guard vpn.state.phase == .on else { return false }
         return await EngineLink.call(timeout: 15) { $0.tailscaleLogout(Compiler.tsTag, reply: $1) } ?? false
     }
 
     /// The extension's copy of the setup and its Tailscale identity; the app's own are already gone.
     @discardableResult
-    private func eraseExtension(while still: (() -> Bool)? = nil) async -> Connection.EraseOutcome {
-        let outcome = await vpn.eraseExtension(while: still)
+    private func eraseExtension(account: String? = nil, while still: (() -> Bool)? = nil) async -> Connection.EraseOutcome {
+        let outcome = await vpn.eraseExtension(account: account, while: still)
         if outcome == .failed {
             warn("unbraid's network extension didn't answer, so the copy of your setup it keeps isn't erased yet. unbraid erases it before it starts another connection.")
         }
@@ -1620,7 +2231,7 @@ final class AppModel {
             // ahead: the request makes a connect under way give way, and nothing would take over its state otherwise.
             if erase {
                 Presentation.shared.cancelWidgetRoute()
-                vpn.requestErase()
+                vpn.requestErase(account: nil)
             }
             await store.forgetBadCopies()
             if erase { await eraseExtension(while: nothing) } else { await vpn.disconnect(while: nothing) }
@@ -1679,20 +2290,29 @@ extension AppModel {
         let written = Backup.passwords(content, onto: setup, held: held)
         let rejected = Set(written.filter { !Socks5Secrets.set($0.key, $0.value) }.map(\.key))
         let unwritten = Set(content.passwords.keys).subtracting(written.keys)
-        guarded({ s in s = Backup.waiting(Backup.plan(onto: s, from: content, keepPrevious: keepPrevious, now: now, held: held, judge: false).setup,
-                                          for: rejected.union(unwritten)) },
-                targets: targets, after: { [weak self] _, new in
+        guarded({ s in s = Backup.applied(onto: s, from: content, keepPrevious: keepPrevious, now: now, held: held,
+                                          waitingFor: rejected.union(unwritten)) },
+                targets: targets, after: { [weak self] old, new in
             let missing = rejected.union(unwritten.filter { item in new.routes.contains { $0.socks5?.item == item } })
             // Apps the backup routes that this Mac has never seen keep their choice a while (`AppPresence.restoreGrace`).
             UserDefaults.standard.set(now, forKey: AppPresence.restoredKey)
             MoveHistory.generation += 1
             for w in NSApp.windows { w.undoManager?.removeAllActions() }
             guard let self else { return }
+            if Mullvad.countriesChanged(old, new) {
+                countries["mullvad"] = []
+                catalogDates["mullvad"] = nil
+                store.forgetCountries("mullvad")
+                refreshCountries("mullvad")
+            }
             refusedProfile = nil
+            if let wifi = content.wifi {
+                store.updateNetworks { $0.restore(wifi) }
+            }
             autoSwitch.replaced()
             if missing.isEmpty { notice = [notice, BackupTexts.restoredNotice(signedIn: signedIn)].compactMap { $0 }.joined(separator: "\n") }
             else { warn("The backup was restored, but the keychain didn't keep \(missing.count) proxy server password(s). The apps on those routes are blocked until you enter them again.") }
-        }, finished: { [weak self] applied in
+        }, faithful: true, finished: { [weak self] applied in
             guard !applied, let self else { return }
             warn("The backup wasn't restored. Nothing changed.")
             // The passwords written go too, unless an earlier restore of the same backup uses them.

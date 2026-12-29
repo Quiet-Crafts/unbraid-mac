@@ -9,8 +9,13 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     private weak var tunnel: PacketTunnelProvider?
     private var settings: NEPacketTunnelNetworkSettings?
     private let settingsLock = NSLock()
+    /// Whether a new engine leaves the settings as macOS has them. Under settingsLock.
+    private var kept = KeptSettings()
     private let stateLock = NSLock()
     private var active = true
+    /// The identity was erased while the engine runs: a late call of an engine closing now never brings it back. For good:
+    /// the next configuration with Tailscale gets a platform of its own. Under stateLock.
+    private var retired = false
     private var path: NWPath?
     private var monitor: NWPathMonitor?
     private var listener: LibboxInterfaceUpdateListenerProtocol?
@@ -18,9 +23,17 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     private var pushed: Pushed?
     private var loss: DispatchWorkItem?
     private var generation = 0
+    private var netbirdRunning = false
+    private var pathUpdatedSinceSleep = false
+    /// The network the last path was on; nil while there is none.
+    private var netbirdNetwork: Pushed?
 
     /// The user whose engine this is: its Tailscale identity is theirs alone.
     private let owner: uid_t
+    // Libbox can finish a write while a reload is closing the old engine.
+    // A platform never changes the record it can reach.
+    let account: String
+    private let record: TailscaleIdentity.Record
     let output: EngineOutput
     /// The tailnet's search domain for the tunnel's resolver ("" for none), set with each configuration before the engine
     /// opens the tun.
@@ -32,13 +45,25 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     /// Under stateLock.
     private var tracker: TailscaleIdentity.Tracker
 
-    init(_ tunnel: PacketTunnelProvider, owner: uid_t, output: EngineOutput) {
+    init(_ tunnel: PacketTunnelProvider, owner: uid_t, account: String, output: EngineOutput) {
         self.tunnel = tunnel
         self.owner = owner
         self.output = output
-        tracker = .init(owner: owner)
+        self.account = account
+        record = .init(owner: owner, account: account)
+        tracker = .init(owner: owner, account: account)
     }
     deinit { monitor?.cancel() }
+
+    var identityRetired: Bool { stateLock.withLock { retired } }
+
+    /// Returns once no write is under way.
+    func retireIdentity() {
+        stateLock.withLock {
+            retired = true
+            note { $0.reset() }
+        }
+    }
 
     func close() {
         stateLock.withLock {
@@ -46,12 +71,16 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
             note { $0.reset() }
         }
         queue.sync { closeMonitor() }
-        settingsLock.withLock { settings = nil }
+        settingsLock.withLock { (settings, kept) = (nil, .init()) }
     }
 
     // MARK: Tunnel interface
 
-    func use(search: String) { self.search.withLock { $0 = search } }
+    /// Before an engine is asked to run [config], as it will run.
+    func use(search: String, for config: String) {
+        self.search.withLock { $0 = search }
+        settingsLock.withLock { kept.willRun(config) }
+    }
 
     func openTun(_ options: LibboxTunOptionsProtocol?, ret0_: UnsafeMutablePointer<Int32>?) throws {
         guard let o = options, let ret0_, let tunnel else { throw Fail("No tunnel") }
@@ -82,10 +111,17 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
             if !search.isEmpty { d.searchDomains = [search] }
             s.dnsSettings = d
         }
+        let network = KeptSettings.Network(
+            mtu: Int(o.getMTU()), addresses: (v4 + v6.map { ($0.0, String($0.1)) }).map { "\($0.0)/\($0.1)" },
+            routes: prefixes(o.getInet4RouteAddress()).map { "\($0.0)/\($0.1)" },
+            excluded: prefixes(o.getInet4RouteExcludeAddress()).map { "\($0.0)/\($0.1)" }, resolvers: dns, search: search.withLock { $0 })
         // Go calls synchronously while the engine queue is occupied, so these callbacks use their own lock.
         try settingsLock.withLock {
+            guard !kept.keeps(network) else { return Log.info("tunnel: network settings kept") }
+            kept.handingOver()
             try wait { done in tunnel.setTunnelNetworkSettings(s) { done($0) } }
             settings = s
+            kept.handedOver(network)
         }
         // NetworkExtension keeps the utun descriptor private; libbox finds it by scanning its own descriptors.
         // Private keys: checked before use, since a missing one raises an exception Swift can't catch (every start would
@@ -128,6 +164,11 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
                 defer { first.signal() }
                 guard let self, self.generation == generation else { return }
                 self.stateLock.withLock { self.path = path }
+                NetworksHost.changed()
+                // At once, loss included: a vouched-for Wi-Fi is this one only.
+                let first = path.status == .satisfied ? path.availableInterfaces.first : nil
+                PacketTunnelProvider.wifiTrust.network(first.map { Pushed($0, path).identity },
+                                                       wifi: first?.type == .wifi ? first?.name : nil)
                 self.loss?.cancel()
                 self.loss = nil
                 if path.status == .satisfied, let i = path.availableInterfaces.first {
@@ -136,6 +177,11 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
                     let w = DispatchWorkItem { [weak self] in self?.push(listener, Pushed(), generation) }
                     self.loss = w
                     self.queue.asyncAfter(deadline: .now() + 3, execute: w)
+                }
+                let network = path.status == .satisfied ? path.availableInterfaces.first.map { Pushed($0, path) } : nil
+                if network != self.netbirdNetwork {
+                    self.netbirdNetwork = network
+                    if network != nil { self.notifyNetbird(.path) }
                 }
             }
             monitor.start(queue: queue)
@@ -148,6 +194,28 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
         guard generation == self.generation, now != pushed else { return }
         pushed = now
         l.updateDefaultInterface(now.name, interfaceIndex: now.index, isExpensive: now.expensive, isConstrained: now.constrained)
+    }
+
+    func netbirdRuns(_ running: Bool) {
+        queue.sync {
+            guard netbirdRunning != running else { return }
+            netbirdRunning = running
+            // The new monitor can report its first path before the engine finishes starting.
+            if running && stateLock.withLock({ path != nil }) { notifyNetbird(.path) }
+        }
+    }
+
+    func prepareForSleep() { queue.sync { pathUpdatedSinceSleep = false } }
+
+    func networkWoke() { queue.sync { notifyNetbird(.wake) } }
+
+    /// On `queue`. A stop asked for meanwhile never waits for this one: the engine takes a late call as nothing.
+    private func notifyNetbird(_ event: NetbirdNetworkChange.Event) {
+        guard netbirdRunning, let tunnel,
+              NetbirdNetworkChange.shouldNotify(event, hasListener: listener != nil, stopping: tunnel.stopAsked.withLock { $0 },
+                                                pathUpdatedSinceSleep: pathUpdatedSinceSleep), let listener else { return }
+        if event == .path { pathUpdatedSinceSleep = true }
+        LibboxNetworkChanged(listener)
     }
 
     /// What the engine was last told about the default interface, and what it can't see changing under the same name:
@@ -170,6 +238,9 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
             gateways = path.gateways.map(\.debugDescription).sorted()
             addresses = Self.addresses(of: Set(path.availableInterfaces.map(\.name)))
         }
+
+        /// What makes it another network. Not IPv6 addresses: temporary ones change on their own.
+        var identity: String { ([name, String(index)] + gateways + addresses.filter { !$0.contains(":") }).joined(separator: "|") }
 
         /// "interface address/mask" for each IPv4 and IPv6 address of `names`.
         private static func addresses(of names: Set<String>) -> [String] {
@@ -217,6 +288,8 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
         monitor?.cancel()
         monitor = nil
         listener = nil
+        pathUpdatedSinceSleep = false
+        netbirdNetwork = nil
         pushed = nil
         stateLock.withLock { path = nil }
     }
@@ -249,7 +322,6 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
 
     // MARK: Tailscale state, sealed (tsnet would keep node keys in plaintext), one per user
 
-    static func tailscaleState(_ uid: uid_t) -> String { "tailscale-\(uid)" }
 
     /// Empty only when there is no state yet. A state that can't be read now (the keychain key unavailable, a damaged
     /// file) fails the start instead: as no state, tsnet would register a new node and later overwrite the real one.
@@ -260,14 +332,14 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
                 if active { note { $0.read(nil) } }
                 return ""
             }
-            guard active else { return fail("Tunnel stopped") }
+            guard active, !retired else { return fail("Tunnel stopped") }
             do {
-                guard let data = try PacketTunnelProvider.vault.open(Self.tailscaleState(owner)) else { note { $0.read(nil) }; return "" }
+                guard let data = try record.read(PacketTunnelProvider.vault) else { note { $0.read(nil) }; return "" }
                 guard let state = String(data: data, encoding: .utf8) else { return fail("The Tailscale state can't be read") }
                 note { $0.read(state) }
                 return state
             } catch {
-                Log.error("tailscale state", error: error)
+                Log.error("tailscale state unreadable")
                 return fail("The Tailscale state can't be read. Reconnect, or sign out of Tailscale to start over.")
             }
         }
@@ -275,9 +347,9 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
 
     func writeTailscaleState(_ state: String?) throws {
         try stateLock.withLock {
-            guard active else { throw Fail("Tailscale state not saved") }
+            guard active, !retired else { throw Fail("Tailscale state not saved") }
             // Whatever the engine holds now may differ from what is sealed: no acknowledgement until a write succeeds.
-            guard PacketTunnelProvider.vault.write(Self.tailscaleState(owner), state.map { Data($0.utf8) }) else {
+            guard record.write(state.map { Data($0.utf8) }, in: PacketTunnelProvider.vault) else {
                 note { $0.failed() }
                 throw Fail("Tailscale state not saved")
             }
@@ -320,7 +392,10 @@ final class Platform: NSObject, LibboxPlatformInterfaceProtocol, LibboxCommandSe
     func autoDetectControl(_ fd: Int32) throws {}
     func usePlatformAutoDetectControl() -> Bool { false }
     func localDNSTransport() -> (any LibboxLocalDNSTransportProtocol)? { nil }
-    func readWIFIState() -> LibboxWIFIState? { nil }
+    /// Never a real Wi-Fi name: the marker the config's branches go by (`PauseOnWifi`), while the app vouches.
+    func readWIFIState() -> LibboxWIFIState? {
+        PacketTunnelProvider.wifiTrust.trusted ? LibboxNewWIFIState(PauseOnWifi.marker, "") : nil
+    }
     func send(_ notification: LibboxNotification?) throws {}
     func cancelNotification(_ identifier: String?, typeID: Int32) throws {}
     func startNeighborMonitor(_ listener: LibboxNeighborUpdateListenerProtocol?) throws {}

@@ -59,7 +59,7 @@ final class ScryptTests: XCTestCase {
         XCTAssertThrowsError(try Scrypt.derive(passphrase: Data(), salt: Data(), logN: 31, r: 1 << 23, p: 1, length: 64)) {
             XCTAssertEqual($0 as? Scrypt.Failure, .memory)
         }
-        XCTAssertLessThan(Date().timeIntervalSince(t), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(t), 1 * SpeedLimit.slower)
     }
 
     /// The backup's own setting (64 MiB, two passes); the time is printed for the record.

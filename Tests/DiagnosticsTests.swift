@@ -1,6 +1,18 @@
 import XCTest
 
 final class DiagnosticsTests: XCTestCase {
+    /// An exit saved by its IPv6 address is found by it, in the copied report as in the window.
+    func testTheReportKnowsANodesIPv6Address() throws {
+        let node = TsNode(name: "home-mac", ip: "100.64.0.9", online: true, id: "n1", ip6: "fd7a:115c:a1e0::9")
+        func trouble(_ device: RouteHealth.ExitDevice) -> RouteHealth.ExitTrouble? {
+            RouteHealth.exitTrouble(ip: "fd7a:115c:a1e0::9", name: "home-mac", status: TailscaleStatus("Running"), nodes: [device], listed: true)
+        }
+        XCTAssertNil(trouble(node.exitDevice))
+        XCTAssertNotNil(trouble(.init(name: node.name, ip: node.ip, online: node.online, id: node.id)))
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/UI/DiagnosticsCopy.swift")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("let nodes = v.tsExitNodes.map(\\.exitDevice)"))
+    }
+
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
 
 
@@ -66,6 +78,19 @@ final class DiagnosticsTests: XCTestCase {
         XCTAssertFalse(Diagnostics.clean("profile ab refused", values: Diagnostics.values(of: shortConfig)).contains("ab"))
     }
 
+    func testNetbirdDnsAndAllowedDomainAreRemovedFromRejections() {
+        let values = ["lab-only", "other-lab", "192.0.2.53:53", "https://resolver.example.org/dns-query", "allowed-lab"]
+        let h = Home(nbSuffixAllowed: values[4], nbDns: [
+            .init(names: values[0], servers: [.init(addr: values[2], tailnet: true, useWithExitNode: false)], applies: true),
+            .init(names: values[1], servers: [.init(addr: values[3], tailnet: true, useWithExitNode: false)], applies: false),
+        ])
+        let collected = Diagnostics.netbirdValues(Setup(home: h))
+        for value in values {
+            XCTAssertTrue(collected.contains(value))
+            XCTAssertEqual(Diagnostics.clean("netbird rejected \(value)", values: collected), "netbird rejected [value]")
+        }
+    }
+
     func testCleaningDropsAddressesHostsAccountsAndSecrets() {
         let raw = """
         dial tcp 185.65.134.1:51820 and 10.64.0.0/10 via fd7a:115c:a1e0::1%utun4, ::ffff:192.168.1.2 and fe80::1/64; \
@@ -115,19 +140,19 @@ final class DiagnosticsTests: XCTestCase {
     func testLongInputStaysFast() {
         let start = Date()
         _ = Diagnostics.clean(String(repeating: "a", count: 50_000))
-        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5)
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.5 * SpeedLimit.slower)
         // Hundreds of values of many words (a real setup has under a hundred values), and text full of what Redact hid.
         let values = (0..<300).map { n in (0..<40).map { "w\(n)x\($0)" }.joined(separator: " ") }
         let text = Redact.clean(String(repeating: "password w7x0 w7x1 w7x2 ", count: 40))
         let many = Date()
         XCTAssertTrue(Diagnostics.clean(text, values: values).hasPrefix("[hidden] [value] [hidden] [value]"))
-        XCTAssertLessThan(Date().timeIntervalSince(many), 2)
+        XCTAssertLessThan(Date().timeIntervalSince(many), 2 * SpeedLimit.slower)
         // Values sharing most of their words.
         let alike = (0..<300).map { "v\($0) " + String(repeating: "a ", count: 39) + "end" }
         let same = Date()
         XCTAssertEqual(Diagnostics.clean(Redact.clean("password v1 " + String(repeating: "a ", count: 30) + "is wrong"), values: alike),
                        "[hidden] [value] is wrong")
-        XCTAssertLessThan(Date().timeIntervalSince(same), 2)
+        XCTAssertLessThan(Date().timeIntervalSince(same), 2 * SpeedLimit.slower)
     }
 
     func testFailuresKeepOnlyTheirKindTypeAndCode() {
@@ -452,5 +477,72 @@ final class DiagnosticsTests: XCTestCase {
         Diagnostics.noteRejection("first 192.0.2.1", at: t0)
         Diagnostics.noteRejection("second", at: t0.addingTimeInterval(5))
         XCTAssertEqual(Diagnostics.lastRejection, Diagnostics.Rejection(at: t0.addingTimeInterval(5), text: "second"))
+    }
+
+    func testTheReportSaysFilterRoutesAndRestartWithoutNamingAnything() {
+        var setup = Setup()
+        let nord = Location(provider: "nord", countryCode: "NL", country: "CanaryLand", city: "CanaryCity", proto: "openvpn_tcp")
+        let wg = WgPeer(name: "CanaryServer", privateKey: "canaryKey=", address: ["192.0.2.7/32"], publicKey: "canaryPeer=",
+                        endpoint: "canary.example.org:51820", allowedIps: ["0.0.0.0/0"])
+        setup.routes = [Route(id: "r1", loc: nord, customName: "CanaryRoute"), Route(id: "r2", loc: Location(), wg: wg),
+                        Route(id: "r3", loc: Location(), tsExit: "100.64.0.9", tsName: "canary-node"),
+                        Route(id: "r4", loc: Location(provider: "canary-provider", proto: "canary-proto"), customName: "CanarySpare")]
+        setup.defaultRoute = "r1"
+        setup.apps = ["app.canary.one": "r2", "app.canary.two": DIRECT, "app.canary.three": BLOCK, "app.canary.four": "r3"]
+        setup.sites = ["canary-site.example.org": "r2", "canary-direct.example.org": DIRECT]
+        setup.prefs.filter = Filter(id: "own", value: "https://canary-dns.example.org/dns-query", routes: true, apps: ["app.canary.two": true])
+        var live = Diagnostics.Live()
+        live.on = true
+        live.blocked = ["r1"]; live.signIn = ["r1"]
+        live.silent = ["r2"]
+        live.trouble = ["r3": .gone("canary-node")]
+        let report = DiagnosticsReport(
+            app: "1", system: "macOS", extensionState: "ready", extensionAnswers: true, phase: "on",
+            killSwitch: false, killSwitchApplied: false, onDemand: false, onDemandApplied: false, onDemandUnavailable: false,
+            providers: [], imported: 0, home: nil, runningDiffers: false,
+            settings: [Diagnostics.filterLine(setup), Diagnostics.tunnelLine(setup, live)], routes: Diagnostics.routeLines(setup, live),
+            restart: .init(at: t0, kind: Diagnostics.Restart.resume.rawValue, facts: ""))
+        let text = report.text(now: t0) { _ in nil }
+        for line in ["Protection filter: own server (VPN routes on, Direct default off, filtered Direct apps: 1, Direct websites off)",
+                     "Routes without a tunnel: 1, needing sign-in: 1",
+                     "Automatic restart failed (just now): resume after a pause",
+                     "Routes (default: #1)",
+                     "1. NordVPN OpenVPN TCP, no tunnel, the rest of the apps",
+                     "2. Own WireGuard, not answering, 1 app, 1 website",
+                     "3. Tailscale exit, withdrawn, 1 app",
+                     "4. Other provider, unused, 0 apps",
+                     "- Direct, 1 app, 1 website",
+                     "- Block, 1 app"] {
+            XCTAssertTrue(text.contains(line), "\(line) in \(text)")
+        }
+        for leak in ["canary", "Canary", "192.0.2", "100.64", "example", "51820", "NL"] {
+            XCTAssertFalse(text.contains(leak), "\(leak) in \(text)")
+        }
+    }
+
+    /// Fixed words for what the last exit check found, a missing tunnel or a gone exit first.
+    func testARoutesStatusNamesTheLastExitChecksOutcome() {
+        var live = Diagnostics.Live()
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "active")
+        XCTAssertEqual(Diagnostics.status("r", used: false, live), "unused")
+        live.on = true
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "unchecked")
+        live.failed = ["r"]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "last check failed")
+        live.seen = ["r"]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "address seen")
+        live.trouble = ["r": .offline("x")]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "offline")
+        live.trouble = ["r": .signedOut]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "needs sign-in")
+        live.dropping = ["r"]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "dropping")
+        live.silent = ["r"]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "not answering")
+        live.blocked = ["r"]
+        XCTAssertEqual(Diagnostics.status("r", used: true, live), "no tunnel")
+        XCTAssertTrue(LinkPicker.Blocked.signedOut("p").needsSignIn)
+        XCTAssertTrue(LinkPicker.Blocked.removed("p").needsSignIn)
+        XCTAssertFalse(LinkPicker.Blocked.waiting.needsSignIn)
     }
 }

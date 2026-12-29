@@ -627,6 +627,39 @@ final class StagingTests: XCTestCase {
         func advance(_ d: Duration) { offset.withLock { $0 += d } }
     }
 
+    /// Rules that let a browser out bring the ones that end it, and run only while the app that asked is there.
+    func testRulesWithABrowserOutRunOnlyWhileItLasts() throws {
+        let s = Staging()
+        let staged = try s.stage("out", persist: false, back: "in", uid: 501, epoch: s.epoch(for: 501))
+        let entry = try XCTUnwrap(s.take(staged.token))
+        XCTAssertEqual(entry.back, "in")
+        XCTAssertNil(s.take(try s.stage("any", persist: true, uid: 501, epoch: s.epoch(for: 501)).token)?.back)
+
+        var hold = LetOut.Hold()
+        let first = UUID(), second = UUID()
+        XCTAssertFalse(hold.allows(entry.back, uid: 501), "Nobody asked")
+        XCTAssertTrue(hold.allows(nil, uid: 501), "Every other change runs as before")
+        XCTAssertTrue(hold.begin(first, uid: 501))
+        XCTAssertTrue(hold.allows(entry.back, uid: 501))
+        XCTAssertFalse(hold.allows(entry.back, uid: 502), "Another user's")
+        hold.runs(entry.back)
+        // The app quits: what runs goes back, and a change it still had on its way comes too late.
+        XCTAssertFalse(hold.end(second), "An older connection's end")
+        XCTAssertTrue(hold.end(first))
+        XCTAssertEqual(hold.back, "in")
+        XCTAssertFalse(hold.allows(entry.back, uid: 501))
+        XCTAssertFalse(hold.end(first), "Once")
+        XCTAssertFalse(hold.begin(second, uid: 501), "The first browser is still out")
+        hold.runs(nil)
+        // A pause, a block of everything or the browser back on its route ran since: nothing is put in its place.
+        XCTAssertTrue(hold.begin(second, uid: 501))
+        XCTAssertFalse(hold.begin(first, uid: 501), "One at a time")
+        hold.runs("in")
+        hold.runs(nil)
+        XCTAssertTrue(hold.end(second))
+        XCTAssertNil(hold.back)
+    }
+
     func testATokenWorksOnceAndOnlyForItsConfig() throws {
         let s = Staging()
         let a = try s.stage("A", persist: true, uid: 501, epoch: s.epoch(for: 501))
@@ -1130,6 +1163,24 @@ final class StagingTests: XCTestCase {
         keys["_profiles"] = try! JSONSerialization.data(withJSONObject: ["ab12": login]).base64EncodedString()
         keys[profile] = try! JSONSerialization.data(withJSONObject: prefs).base64EncodedString()
         return String(decoding: try! JSONSerialization.data(withJSONObject: keys), as: UTF8.self)
+    }
+
+    func testDeviceFeedCarriesTheLocalLoginEvenWithNoOtherDevices() throws {
+        let snapshot = EngineWire.DeviceSnapshot(state: "Running", groups: [], network: "tailnet.example", login: "ada@example.com")
+        var feed = EngineWire.DeviceFeed()
+        let data = try XCTUnwrap(feed.update(snapshot.devices))
+        let devices = try XCTUnwrap(EngineWire.DeviceEvent.decode(data)?.devices)
+        XCTAssertEqual(devices.login, snapshot.login)
+        XCTAssertEqual(devices.network, snapshot.network)
+        XCTAssertTrue(devices.owners.isEmpty)
+    }
+
+    func testAccountScopesTheReportedIdentity() {
+        var a = TailscaleIdentity.Tracker(owner: 501), b = TailscaleIdentity.Tracker(owner: 501, account: "abcd1234")
+        a.read(state())
+        b.read(state())
+        XCTAssertNotNil(a.told)
+        XCTAssertNotEqual(a.told?.sealed.id, b.told?.sealed.id)
     }
 
     func testTheNodeIdentityIsReadFromTheCurrentProfile() throws {

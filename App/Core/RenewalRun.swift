@@ -245,7 +245,10 @@ enum RenewalRun {
             return await acknowledgeUnusable() ? .unusableSuccess : .storageFailure
         case .lostReply: return .lostReply
         case .busy: return .busy
-        case .accountProblem: return .accountProblem
+        case .accountProblem:
+            // Signed out: keep the key for a connect to finish, and leave health rounds alone (as Android).
+            if before.phase != .observed { _ = await advance(.observed, before.payload) }
+            return .accountProblem
         }
     }
 

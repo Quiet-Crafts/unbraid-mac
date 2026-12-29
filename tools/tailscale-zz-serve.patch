@@ -1,0 +1,1129 @@
+Changes to tailscale (BSD-3-Clause), made by the unbraid authors on 2026-12-25:
+For a state store the app brings itself, Serve keeps its configuration in memory only, and certificates and their keys go
+into that store instead of files. Certificates are asked for with the backend's own HTTP client. A connection through a
+Serve port ends when the port leaves the configuration or reaches something else. The app can make the connection to
+what is served itself (LocalBackend.SetServeDial).
+
+Tests: TestCustomStoreKeepsNoServeConfig, TestServePortChangeEndsItsConnections, TestServeDialHookDialsTheTarget,
+TestACMEClientUsesTheBackendsOwnClient, TestCustomStateStoreKeepsCertificates
+
+diff --git a/feature/acme/cert.go b/feature/acme/cert.go
+index acac250..cc12b2b 100644
+--- a/feature/acme/cert.go
++++ b/feature/acme/cert.go
+@@ -286,7 +286,7 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
+ 	if len(blocks) < 1 {
+ 		return time.Time{}, fmt.Errorf("could not parse certificate chain from certStore, got %d PEM block(s)", len(blocks))
+ 	}
+-	ac, err := e.acmeClient(cs)
++	ac, err := e.acmeClient(b, cs)
+ 	if err != nil {
+ 		return time.Time{}, err
+ 	}
+@@ -343,7 +343,7 @@ func (e *extension) domainRenewalTimeByARI(b *ipnlocal.LocalBackend, cs certStor
+ 		defer e.setCertPending(b, domain, false)
+ 	}
+ 
+-	ac, err := e.acmeClient(cs)
++	ac, err := e.acmeClient(b, cs)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/feature/acme/certstore.go b/feature/acme/certstore.go
+index 0cfcab2..2e7085e 100644
+--- a/feature/acme/certstore.go
++++ b/feature/acme/certstore.go
+@@ -26,7 +26,6 @@
+ 	"github.com/sagernet/tailscale/atomicfile"
+ 	"github.com/sagernet/tailscale/envknob"
+ 	"github.com/sagernet/tailscale/feature/buildfeatures"
+-	"github.com/sagernet/tailscale/hostinfo"
+ 	"github.com/sagernet/tailscale/ipn"
+ 	"github.com/sagernet/tailscale/ipn/ipnlocal"
+ 	"github.com/sagernet/tailscale/ipn/store"
+@@ -86,12 +85,11 @@ func (e *extension) getCertStore(b *ipnlocal.LocalBackend) (certStore, error) {
+ 	case *store.FileStore:
+ 	case *mem.Store:
+ 	default:
+-		if hostinfo.GetEnvType() == hostinfo.Kubernetes {
+-			// We're running in Kubernetes with a custom StateStore,
+-			// use that instead of the cert directory.
+-			// TODO(maisem): expand this to other environments?
+-			return certStateStore{StateStore: st}, nil
+-		}
++		// A custom StateStore keeps the certificates, the keys and the ACME account
++		// key, and no file is written. Unbraid: the engine's store is sealed, so the
++		// certificate directory is neither readable nor writable there; the store is
++		// the only place they can be.
++		return certStateStore{StateStore: st}, nil
+ 	}
+ 	dir, err := certDir(b)
+ 	if err != nil {
+@@ -360,7 +358,7 @@ func (e *extension) acmeKey(cs certStore) (crypto.Signer, error) {
+ 	return privKey, nil
+ }
+ 
+-func (e *extension) acmeClient(cs certStore) (*xacme.Client, error) {
++func (e *extension) acmeClient(b *ipnlocal.LocalBackend, cs certStore) (*xacme.Client, error) {
+ 	key, err := e.acmeKey(cs)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("acmeKey: %w", err)
+@@ -372,6 +370,10 @@ func (e *extension) acmeClient(cs certStore) (*xacme.Client, error) {
+ 		Key:          key,
+ 		UserAgent:    "tailscaled/" + version.Long(),
+ 		DirectoryURL: envknob.String("TS_DEBUG_ACME_DIRECTORY_URL"),
++		// The backend's own client, never http.DefaultClient: it is the one that
++		// reaches the ACME server from inside this backend. Unbraid: the default
++		// client does not work in the engine's environment.
++		HTTPClient: b.HTTPClient(),
+ 	}, nil
+ }
+ 
+diff --git a/feature/acme/unbraid_test.go b/feature/acme/unbraid_test.go
+new file mode 100644
+index 0000000..9b81068
+--- /dev/null
++++ b/feature/acme/unbraid_test.go
+@@ -0,0 +1,136 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package acme
++
++import (
++	"net/http"
++	"sync"
++	"testing"
++
++	"github.com/sagernet/sing/common/network"
++	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/ipn/ipnlocal"
++	"github.com/sagernet/tailscale/net/netmon"
++	"github.com/sagernet/tailscale/net/tsdial"
++	"github.com/sagernet/tailscale/tsd"
++	"github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/logid"
++	"github.com/sagernet/tailscale/wgengine"
++)
++
++// Unbraid: how serve's certificates behave for the engine, whose state is sealed in a
++// custom StateStore (neither FileStore nor mem.Store), and whose lookups must go through
++// the backend's own HTTP client.
++
++// acmeTestStore is that custom StateStore: it keeps everything, in memory.
++type acmeTestStore struct {
++	access sync.Mutex
++	state  map[ipn.StateKey][]byte
++}
++
++func (s *acmeTestStore) ReadState(id ipn.StateKey) ([]byte, error) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	state, loaded := s.state[id]
++	if !loaded {
++		return nil, ipn.ErrStateNotExist
++	}
++	return state, nil
++}
++
++func (s *acmeTestStore) WriteState(id ipn.StateKey, state []byte) error {
++	s.access.Lock()
++	defer s.access.Unlock()
++	if s.state == nil {
++		s.state = make(map[ipn.StateKey][]byte)
++	}
++	s.state[id] = state
++	return nil
++}
++
++// newAcmeTestBackend is a whole LocalBackend on a userspace engine, offline, whose state
++// is sealed in the custom StateStore.
++func newAcmeTestBackend(t *testing.T, store ipn.StateStore) *ipnlocal.LocalBackend {
++	t.Helper()
++	sys := tsd.NewSystem()
++	monitor, err := netmon.New(sys.Bus.Get(), logger.Discard, network.SystemDialer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = monitor.Close() })
++	sys.Set(monitor)
++	sys.Set(&tsdial.Dialer{Logf: logger.Discard})
++	sys.Dialer.Get().SetNetMon(monitor)
++	sys.Dialer.Get().SetBus(sys.Bus.Get())
++	sys.Set(store)
++	engine, err := wgengine.NewUserspaceEngine(logger.Discard, wgengine.Config{
++		NetMon: monitor, Dialer: sys.Dialer.Get(), SetSubsystem: sys.Set,
++		HealthTracker: sys.HealthTracker.Get(), Metrics: sys.UserMetricsRegistry(), EventBus: sys.Bus.Get(),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(engine.Close)
++	sys.Set(engine)
++	backend, err := ipnlocal.NewLocalBackend(logger.Discard, logid.PublicID{}, sys, 0, nil, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(backend.Shutdown)
++	return backend
++}
++
++// The ACME client of serve is the LocalBackend's own HTTP client, never http.DefaultClient.
++func TestACMEClientUsesTheBackendsOwnClient(t *testing.T) {
++	store := new(acmeTestStore)
++	b := newAcmeTestBackend(t, store)
++	client := &http.Client{}
++	b.SetHTTPTestClient(client)
++	e := &extension{logf: logger.Discard}
++	ac, err := e.acmeClient(b, certStateStore{StateStore: store})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if ac.HTTPClient != client {
++		t.Errorf("the ACME client is %v, not the backend's own", ac.HTTPClient)
++	}
++}
++
++// A custom StateStore keeps the certificates, the keys and the ACME account key: no file
++// is written.
++func TestCustomStateStoreKeepsCertificates(t *testing.T) {
++	store := new(acmeTestStore)
++	b := newAcmeTestBackend(t, store)
++	e := &extension{logf: logger.Discard}
++	cs, err := e.getCertStore(b)
++	if err != nil {
++		t.Fatal(err)
++	}
++	sealed, kept := cs.(certStateStore)
++	if !kept {
++		t.Fatalf("the certificates go to %T, not the sealed store", cs)
++	}
++	if sealed.StateStore != ipn.StateStore(store) {
++		t.Error("the cert store does not hold the backend's own store")
++	}
++	if err = cs.WriteTLSCertAndKey("host.tailnet.example", []byte("cert"), []byte("key")); err != nil {
++		t.Fatal(err)
++	}
++	if cert, err := store.ReadState(ipn.StateKey("host.tailnet.example.crt")); err != nil || string(cert) != "cert" {
++		t.Errorf("the certificate is not in the sealed store: %q %v", cert, err)
++	}
++	if key, err := store.ReadState(ipn.StateKey("host.tailnet.example.key")); err != nil || string(key) != "key" {
++		t.Errorf("the key is not in the sealed store: %q %v", key, err)
++	}
++	account, err := e.acmeKey(cs)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if account == nil {
++		t.Fatal("no ACME account key")
++	}
++	if stored, err := store.ReadState(ipn.StateKey(acmePEMName)); err != nil || len(stored) == 0 {
++		t.Errorf("the ACME account key is not in the sealed store: %v", err)
++	}
++}
+diff --git a/ipn/ipnlocal/local.go b/ipn/ipnlocal/local.go
+index 82185f3..180c911 100644
+--- a/ipn/ipnlocal/local.go
++++ b/ipn/ipnlocal/local.go
+@@ -383,9 +383,18 @@ type LocalBackend struct {
+ 	capForcedNetfilter string // TODO(nickkhyl): move to nodeBackend
+ 
+ 	// ServeConfig fields. (also guarded by mu)
+-	lastServeConfJSON mem.RO                   // last JSON that was parsed into serveConfig
+-	serveConfig       ipn.ServeConfigView      // or !Valid if none
+-	ipVIPServiceMap   netmap.IPServiceMappings // map of VIPService IPs to their corresponding service names; TODO(nickkhyl): move to nodeBackend
++	lastServeConfJSON mem.RO              // last JSON that was parsed into serveConfig
++	serveConfig       ipn.ServeConfigView // or !Valid if none
++	// serveConfProfile is the profile the in-memory serve configuration was set for.
++	serveConfProfile ipn.ProfileID
++	// Unbraid: serveConnsAccess guards what each serve port reaches and the connections open through it. Taken after mu.
++	serveConnsAccess sync.Mutex
++	servePortTargets map[uint16]string
++	serveConns       map[uint16]map[net.Conn]struct{}
++	// serveDial, when set, dials the local target of serve in place of the system
++	// dialer. Unbraid: used by serve only.
++	serveDial       atomic.Pointer[func(ctx context.Context, target uint16) (net.Conn, error)]
++	ipVIPServiceMap netmap.IPServiceMappings // map of VIPService IPs to their corresponding service names; TODO(nickkhyl): move to nodeBackend
+ 
+ 	webClient          webClient
+ 	webClientListeners map[netip.AddrPort]*localListener // listeners for local web client traffic
+@@ -2993,6 +3002,15 @@ func (b *LocalBackend) SetHTTPTestClient(c *http.Client) {
+ 	b.httpTestClient = c
+ }
+ 
++// HTTPClient returns the HTTP client set with SetHTTPTestClient: the one that reaches
++// the network from inside this backend. Unbraid: serve's certificates use it, as the
++// default client does not work in the engine's environment.
++func (b *LocalBackend) HTTPClient() *http.Client {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	return b.httpTestClient
++}
++
+ func (b *LocalBackend) getNewControlClientFuncLocked() clientGen {
+ 	if b.ccGen == nil {
+ 		// Initialize it rather than just returning the
+@@ -4586,8 +4604,9 @@ func (b *LocalBackend) setAtomicValuesFromPrefsLocked(p ipn.PrefsView) {
+ 		if f, ok := hookServeClearVIPServicesTCPPortsInterceptedLocked.GetOk(); ok {
+ 			f(b)
+ 		}
+-		b.lastServeConfJSON = mem.B(nil)
+-		b.serveConfig = ipn.ServeConfigView{}
++		// Unbraid: without preferences no port is served; every connection open
++		// through one ends.
++		b.applyServeConfigLocked(nil)
+ 	} else {
+ 		filtered := tsaddr.FilterPrefixesCopy(p.AdvertiseRoutes(), tsaddr.IsViaPrefix)
+ 		b.containsViaIPFuncAtomic.Store(ipset.NewContainsIPFunc(views.SliceOf(filtered)))
+@@ -8337,8 +8356,9 @@ func (b *LocalBackend) resetForProfileChangeLocked() error {
+ 	// TKA errors should not prevent resetting the backend state.
+ 	// However, we should still return the error to the caller.
+ 	tkaErr := b.initTKALocked()
+-	b.lastServeConfJSON = mem.B(nil)
+-	b.serveConfig = ipn.ServeConfigView{}
++	// Unbraid: the state of a new identity begins without a serve configuration, and
++	// every connection open through one ends.
++	b.applyServeConfigLocked(nil)
+ 	b.lastSuggestedExitNode = ""
+ 	b.keyExpired = false
+ 	b.overrideExitNodePolicy = false
+diff --git a/ipn/ipnlocal/serve.go b/ipn/ipnlocal/serve.go
+index 910c220..93c317d 100644
+--- a/ipn/ipnlocal/serve.go
++++ b/ipn/ipnlocal/serve.go
+@@ -35,6 +35,8 @@
+ 
+ 	"github.com/pires/go-proxyproto"
+ 	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/ipn/store"
++	memstore "github.com/sagernet/tailscale/ipn/store/mem"
+ 	"github.com/sagernet/tailscale/net/netmon"
+ 	"github.com/sagernet/tailscale/net/netutil"
+ 	"github.com/sagernet/tailscale/syncs"
+@@ -333,12 +335,15 @@ func (b *LocalBackend) setServeConfigLocked(config *ipn.ServeConfig, etag string
+ 		return errors.New("can't reconfigure tailscaled when using a config file; config file is locked")
+ 	}
+ 
+-	nm := b.NetMapNoPeers()
+-	if nm == nil {
+-		return errors.New("netMap is nil")
+-	}
+-	if !nm.SelfNode.Valid() {
+-		return errors.New("netMap SelfNode is nil")
++	// Unbraid: taking everything away needs no netmap.
++	if config != nil || !b.serveStoreKeepsNothing() {
++		nm := b.NetMapNoPeers()
++		if nm == nil {
++			return errors.New("netMap is nil")
++		}
++		if !nm.SelfNode.Valid() {
++			return errors.New("netMap SelfNode is nil")
++		}
+ 	}
+ 
+ 	// If etag is present, check that it has
+@@ -358,19 +363,27 @@ func (b *LocalBackend) setServeConfigLocked(config *ipn.ServeConfig, etag string
+ 		return err
+ 	}
+ 
+-	var bs []byte
+-	if config != nil {
+-		j, err := json.Marshal(config)
+-		if err != nil {
+-			return fmt.Errorf("encoding serve config: %w", err)
+-		}
+-		bs = j
+-	}
+-
+ 	profileID := b.pm.CurrentProfile().ID()
+-	confKey := ipn.ServeConfigKey(profileID)
+-	if err := b.store.WriteState(confKey, bs); err != nil {
+-		return fmt.Errorf("writing ServeConfig to StateStore: %w", err)
++	if b.serveStoreKeepsNothing() {
++		// Unbraid: the engine's state store is sealed, and the serve configuration is
++		// never kept in it: what is set here lives in memory alone, and a fresh start
++		// begins without one.
++		b.serveConfProfile = profileID
++		b.applyServeConfigLocked(config)
++		b.updateCertRefreshLoopLocked()
++	} else {
++		var bs []byte
++		if config != nil {
++			j, err := json.Marshal(config)
++			if err != nil {
++				return fmt.Errorf("encoding serve config: %w", err)
++			}
++			bs = j
++		}
++		confKey := ipn.ServeConfigKey(profileID)
++		if err := b.store.WriteState(confKey, bs); err != nil {
++			return fmt.Errorf("writing ServeConfig to StateStore: %w", err)
++		}
+ 	}
+ 
+ 	b.setTCPPortsInterceptedFromNetmapAndPrefsLocked(b.pm.CurrentPrefs())
+@@ -626,6 +639,9 @@ func (b *LocalBackend) tcpHandlerForVIPService(dstAddr, srcAddr netip.AddrPort)
+ func (b *LocalBackend) tcpHandlerForServe(dport uint16, srcAddr netip.AddrPort, f *funnelFlow) (handler func(net.Conn) error) {
+ 	b.mu.Lock()
+ 	sc := b.serveConfig
++	b.serveConnsAccess.Lock()
++	target := b.servePortTargets[dport]
++	b.serveConnsAccess.Unlock()
+ 	b.mu.Unlock()
+ 
+ 	if !sc.Valid() {
+@@ -637,11 +653,23 @@ func (b *LocalBackend) tcpHandlerForServe(dport uint16, srcAddr netip.AddrPort,
+ 		return nil
+ 	}
+ 
+-	return b.tcpHandlerForServeTCP(tcph, dport, srcAddr, &serveHTTPContext{
++	serve := b.tcpHandlerForServeTCP(tcph, dport, srcAddr, &serveHTTPContext{
+ 		Funnel:   f,
+ 		SrcAddr:  srcAddr,
+ 		DestPort: dport,
+ 	}, "")
++	if serve == nil {
++		return nil
++	}
++	// Unbraid: every connection through a serve port is known until it is closed, and ends when its port leaves the
++	// configuration or reaches something else. HTTP/2, WebSocket and plain TCP all live on this one connection.
++	return func(conn net.Conn) error {
++		tracked := b.trackServeConn(dport, target, conn)
++		if tracked == nil {
++			return conn.Close()
++		}
++		return serve(tracked)
++	}
+ }
+ 
+ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport uint16, srcAddr netip.AddrPort, httpCtx *serveHTTPContext, forVIPService tailcfg.ServiceName) func(net.Conn) error {
+@@ -678,7 +706,7 @@ func (b *LocalBackend) tcpHandlerForServeTCP(tcph ipn.TCPPortHandlerView, dport
+ 				var d net.Dialer
+ 				backConn, err = d.DialContext(ctx, "unix", socketPath)
+ 			} else {
+-				backConn, err = b.dialer.SystemDial(ctx, "tcp", backDst)
++				backConn, err = b.dialServeTarget(ctx, "tcp", backDst)
+ 			}
+ 			cancel()
+ 			if err != nil {
+@@ -1000,7 +1028,9 @@ func (rp *reverseProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+ // to the backend. The Transport gets created lazily, at most once.
+ func (rp *reverseProxy) getTransport() *http.Transport {
+ 	return rp.httpTransport.Get(func() *http.Transport {
+-		dial := rp.lb.dialer.SystemDial
++		dial := func(ctx context.Context, _, address string) (net.Conn, error) {
++			return rp.lb.dialServeTarget(ctx, "tcp", address)
++		}
+ 		if rp.socketPath != "" {
+ 			dial = func(ctx context.Context, _, _ string) (net.Conn, error) {
+ 				var d net.Dialer
+@@ -1036,7 +1066,7 @@ func (rp *reverseProxy) getH2CTransport() http.RoundTripper {
+ 					var d net.Dialer
+ 					return d.DialContext(ctx, "unix", rp.socketPath)
+ 				}
+-				return rp.lb.dialer.SystemDial(ctx, "tcp", rp.url.Host)
++				return rp.lb.dialServeTarget(ctx, "tcp", rp.url.Host)
+ 			},
+ 		}
+ 		return tr
+@@ -1611,22 +1641,28 @@ func serveSetTCPPortsInterceptedFromNetmapAndPrefsLocked(b *LocalBackend, prefs
+ // the method to only run the reset-logic and not reload the store from memory to ensure
+ // foreground sessions are not removed if they are not saved on disk.
+ func (b *LocalBackend) reloadServeConfigLocked(prefs ipn.PrefsView) {
++	if b.serveStoreKeepsNothing() {
++		// Unbraid: nothing is ever loaded from a custom StateStore, not even when
++		// the backend is between logins: what SetServeConfig put in memory lasts
++		// as long as the profile it was set for, and only the change of a profile
++		// takes it away (resetForProfileChangeLocked).
++		if b.serveConfProfile != b.pm.CurrentProfile().ID() {
++			b.resetServeConfigLocked()
++		}
++		return
++	}
+ 	if !b.currentNode().Self().Valid() || !prefs.Valid() || b.pm.CurrentProfile().ID() == "" {
+ 		// We're not logged in, so we don't have a profile.
+ 		// Don't try to load the serve config.
+-		b.lastServeConfJSON = mem.B(nil)
+-		b.serveConfig = ipn.ServeConfigView{}
++		b.resetServeConfigLocked()
+ 		return
+ 	}
+-
+ 	confKey := ipn.ServeConfigKey(b.pm.CurrentProfile().ID())
+ 	// TODO(maisem,bradfitz): prevent reading the config from disk
+ 	// if the profile has not changed.
+ 	confj, err := b.store.ReadState(confKey)
+ 	if err != nil {
+-		b.lastServeConfJSON = mem.B(nil)
+-		b.serveConfig = ipn.ServeConfigView{}
+-		b.updateCertRefreshLoopLocked()
++		b.resetServeConfigLocked()
+ 		return
+ 	}
+ 	if b.lastServeConfJSON.Equal(mem.B(confj)) {
+@@ -1636,8 +1672,7 @@ func (b *LocalBackend) reloadServeConfigLocked(prefs ipn.PrefsView) {
+ 	var conf ipn.ServeConfig
+ 	if err := json.Unmarshal(confj, &conf); err != nil {
+ 		b.logf("invalid ServeConfig %q in StateStore: %v", confKey, err)
+-		b.serveConfig = ipn.ServeConfigView{}
+-		b.updateCertRefreshLoopLocked()
++		b.resetServeConfigLocked()
+ 		return
+ 	}
+ 
+@@ -1647,10 +1682,156 @@ func (b *LocalBackend) reloadServeConfigLocked(prefs ipn.PrefsView) {
+ 		return !ok
+ 	})
+ 
+-	b.serveConfig = conf.View()
++	b.applyServeConfigLocked(&conf)
+ 	b.updateCertRefreshLoopLocked()
+ }
+ 
++// serveStoreKeepsNothing reports whether the StateStore is a custom one, neither the
++// file store nor the in-memory one. Unbraid: such a store is the engine's, sealed; the
++// serve configuration is never kept in it.
++func (b *LocalBackend) serveStoreKeepsNothing() bool {
++	switch b.store.(type) {
++	case *store.FileStore:
++	case *memstore.Store:
++	default:
++		return true
++	}
++	return false
++}
++
++// resetServeConfigLocked empties the serve configuration in memory, ending every
++// connection open through a serve port. b.mu must be held.
++func (b *LocalBackend) resetServeConfigLocked() {
++	b.lastServeConfJSON = mem.B(nil)
++	b.applyServeConfigLocked(nil)
++	b.updateCertRefreshLoopLocked()
++}
++
++// applyServeConfigLocked makes config the serve configuration in memory, ending the
++// connections of every port that is no longer in it, or whose target changed; the
++// ports that stay as they were keep theirs. b.mu must be held.
++func (b *LocalBackend) applyServeConfigLocked(config *ipn.ServeConfig) {
++	targets := servePortTargets(config)
++	var ended []net.Conn
++	b.serveConnsAccess.Lock()
++	for port, target := range b.servePortTargets {
++		if now, served := targets[port]; !served || now != target {
++			ended = slices.AppendSeq(ended, maps.Keys(b.serveConns[port]))
++			delete(b.serveConns, port)
++		}
++	}
++	b.servePortTargets = targets
++	b.serveConnsAccess.Unlock()
++	for _, conn := range ended {
++		conn.Close()
++	}
++	if config == nil {
++		b.lastServeConfJSON = mem.B(nil)
++		b.serveConfig = ipn.ServeConfigView{}
++		return
++	}
++	encoded, err := json.Marshal(config)
++	if err != nil {
++		encoded = nil
++	}
++	b.lastServeConfJSON = mem.B(encoded)
++	b.serveConfig = config.View()
++}
++
++// servePortTargets is what a connection to each serve port reaches, as one string: its
++// handler, and the web configurations that answer on it, in a fixed order. A port whose
++// string is no longer the same has changed its target.
++func servePortTargets(config *ipn.ServeConfig) map[uint16]string {
++	targets := make(map[uint16]string)
++	if config == nil {
++		return targets
++	}
++	for port, handler := range config.TCP {
++		targets[uint16(port)] = fmt.Sprint(handler.HTTPS, handler.HTTP, handler.TCPForward, handler.TerminateTLS)
++	}
++	hosts := make([]string, 0, len(config.Web))
++	for hostPort := range config.Web {
++		hosts = append(hosts, string(hostPort))
++	}
++	slices.Sort(hosts)
++	for _, hostPort := range hosts {
++		port, err := ipn.HostPort(hostPort).Port()
++		if err != nil {
++			continue
++		}
++		encoded, err := json.Marshal(config.Web[ipn.HostPort(hostPort)])
++		if err != nil {
++			continue
++		}
++		targets[port] += string(encoded)
++	}
++	return targets
++}
++
++// serveConn is a connection through a serve port. The web server returns before its connection ends, so closing is what
++// makes it forgotten.
++type serveConn struct {
++	net.Conn
++	forget func()
++}
++
++func (c *serveConn) Close() error {
++	c.forget()
++	return c.Conn.Close()
++}
++
++// trackServeConn keeps conn with the others open through port, until it is closed. Nil when the port has left the
++// configuration, or reaches something else than target, since the connection was accepted.
++func (b *LocalBackend) trackServeConn(port uint16, target string, conn net.Conn) net.Conn {
++	b.serveConnsAccess.Lock()
++	defer b.serveConnsAccess.Unlock()
++	if now, served := b.servePortTargets[port]; !served || now != target {
++		return nil
++	}
++	if b.serveConns == nil {
++		b.serveConns = make(map[uint16]map[net.Conn]struct{})
++	}
++	if b.serveConns[port] == nil {
++		b.serveConns[port] = make(map[net.Conn]struct{})
++	}
++	b.serveConns[port][conn] = struct{}{}
++	return &serveConn{Conn: conn, forget: func() {
++		b.serveConnsAccess.Lock()
++		defer b.serveConnsAccess.Unlock()
++		delete(b.serveConns[port], conn)
++		if len(b.serveConns[port]) == 0 {
++			delete(b.serveConns, port)
++		}
++	}}
++}
++
++// SetServeDial sets how serve dials the local target: the port of the target. Unbraid:
++// used by serve only. Without a hook the system dialer dials, as upstream; a hook that refuses is the last word.
++func (b *LocalBackend) SetServeDial(dial func(ctx context.Context, target uint16) (net.Conn, error)) {
++	if dial == nil {
++		b.serveDial.Store(nil)
++		return
++	}
++	b.serveDial.Store(&dial)
++}
++
++// dialServeTarget dials the target of serve. The hook is asked for every dial and dials
++// itself; without one the system dialer dials, as before.
++func (b *LocalBackend) dialServeTarget(ctx context.Context, network, target string) (net.Conn, error) {
++	if dial := b.serveDial.Load(); dial != nil {
++		_, port, err := net.SplitHostPort(target)
++		if err != nil {
++			return nil, fmt.Errorf("serve target %q is not a host and port", target)
++		}
++		number, err := strconv.ParseUint(port, 10, 16)
++		if err != nil || number == 0 {
++			return nil, fmt.Errorf("serve target %q has no port", target)
++		}
++		return (*dial)(ctx, uint16(number))
++	}
++	return b.dialer.SystemDial(ctx, network, target)
++}
++
+ func (b *LocalBackend) setVIPServicesTCPPortsInterceptedLocked(svcPorts map[tailcfg.ServiceName][]uint16) {
+ 	if len(svcPorts) == 0 {
+ 		b.shouldInterceptVIPServicesTCPPortAtomic.Store(func(netip.AddrPort) bool { return false })
+diff --git a/ipn/ipnlocal/serve_unbraid_test.go b/ipn/ipnlocal/serve_unbraid_test.go
+new file mode 100644
+index 0000000..c582545
+--- /dev/null
++++ b/ipn/ipnlocal/serve_unbraid_test.go
+@@ -0,0 +1,492 @@
++// Copyright (c) Tailscale Inc & contributors
++// SPDX-License-Identifier: BSD-3-Clause
++
++package ipnlocal
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"net"
++	"net/http"
++	"net/netip"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/sing/common/network"
++	"github.com/sagernet/tailscale/control/controlclient"
++	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/net/netmon"
++	"github.com/sagernet/tailscale/net/tsdial"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsd"
++	"github.com/sagernet/tailscale/types/key"
++	"github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/logid"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/types/persist"
++	"github.com/sagernet/tailscale/types/views"
++	"github.com/sagernet/tailscale/wgengine"
++	"github.com/sagernet/tailscale/wgengine/filter"
++)
++
++// Unbraid: how serve behaves for the engine, whose state is sealed in a custom StateStore
++// (neither FileStore nor mem.Store): nothing it shares is kept between starts, a port that
++// leaves the configuration ends its open connections, and the dial to the local target can
++// be taken over by the engine.
++
++// serveTestStore is that custom StateStore: it keeps everything it is given, in memory,
++// and says what was written to it.
++type serveTestStore struct {
++	access  sync.Mutex
++	state   map[ipn.StateKey][]byte
++	written []ipn.StateKey
++}
++
++func newServeTestStore() *serveTestStore {
++	return &serveTestStore{state: make(map[ipn.StateKey][]byte)}
++}
++
++func (s *serveTestStore) ReadState(id ipn.StateKey) ([]byte, error) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	state, loaded := s.state[id]
++	if !loaded {
++		return nil, ipn.ErrStateNotExist
++	}
++	return state, nil
++}
++
++func (s *serveTestStore) WriteState(id ipn.StateKey, state []byte) error {
++	s.access.Lock()
++	defer s.access.Unlock()
++	s.written = append(s.written, id)
++	s.state[id] = state
++	return nil
++}
++
++func (s *serveTestStore) wrote(what string) []ipn.StateKey {
++	s.access.Lock()
++	defer s.access.Unlock()
++	var keys []ipn.StateKey
++	for _, key := range s.written {
++		if strings.HasPrefix(string(key), what) {
++			keys = append(keys, key)
++		}
++	}
++	return keys
++}
++
++// serveTestConn says when it is closed.
++type serveTestConn struct {
++	net.Conn
++	closed chan struct{}
++	once   sync.Once
++}
++
++func (c *serveTestConn) Close() error {
++	c.once.Do(func() { close(c.closed) })
++	return c.Conn.Close()
++}
++
++func (c *serveTestConn) ended(within time.Duration) bool {
++	select {
++	case <-c.closed:
++		return true
++	case <-time.After(within):
++		return false
++	}
++}
++
++// newServeBackend is a whole LocalBackend on a userspace engine, offline, sharing nothing.
++func newServeBackend(t *testing.T, store ipn.StateStore) *LocalBackend {
++	t.Helper()
++	sys := tsd.NewSystem()
++	monitor, err := netmon.New(sys.Bus.Get(), logger.Discard, network.SystemDialer)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = monitor.Close() })
++	sys.Set(monitor)
++	sys.Set(&tsdial.Dialer{Logf: logger.Discard})
++	sys.Dialer.Get().SetNetMon(monitor)
++	sys.Dialer.Get().SetBus(sys.Bus.Get())
++	sys.Set(store)
++	engine, err := wgengine.NewUserspaceEngine(logger.Discard, wgengine.Config{
++		NetMon: monitor, Dialer: sys.Dialer.Get(), SetSubsystem: sys.Set,
++		HealthTracker: sys.HealthTracker.Get(), Metrics: sys.UserMetricsRegistry(), EventBus: sys.Bus.Get(),
++	})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(engine.Close)
++	sys.Set(engine)
++	backend, err := NewLocalBackend(logger.Discard, logid.PublicID{}, sys, 0, nil, false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(backend.Shutdown)
++	prefs := ipn.NewPrefs()
++	prefs.WantRunning = true
++	prefs.Persist = &persist.Persist{NodeID: "1", PrivateNodeKey: key.NewNode(), UserProfile: tailcfg.UserProfile{ID: 11, LoginName: "user@example.com"}}
++	if err = backend.pm.SetPrefs(prefs.View(), ipn.NetworkProfile{
++		DomainName: "tailnet.example.com", MagicDNSName: "tailnet.example.com", DisplayName: "tailnet",
++	}); err != nil {
++		t.Fatal(err)
++	}
++	return backend
++}
++
++// netMap installs a netmap of this node alone, the way the control server would.
++func (b *LocalBackend) serveNetMap(t *testing.T) {
++	t.Helper()
++	rules := views.SliceOf([]tailcfg.FilterRule{{
++		SrcIPs:   []string{"100.64.0.0/10"},
++		DstPorts: []tailcfg.NetPortRange{{IP: "100.64.0.1", Ports: tailcfg.PortRange{First: 1, Last: 65535}}},
++	}})
++	matches, err := filter.MatchesFromFilterRules(rules.AsSlice())
++	if err != nil {
++		t.Fatal(err)
++	}
++	b.SetControlClientStatus(nil, controlclient.Status{
++		NetMap: &netmap.NetworkMap{
++			SelfNode: (&tailcfg.Node{
++				ID: 1, StableID: "1", Key: key.NewNode().Public(),
++				Addresses:  []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
++				AllowedIPs: []netip.Prefix{netip.MustParsePrefix("100.64.0.1/32")},
++				Name:       "host.tailnet.example.com",
++			}).View(),
++			PacketFilterRules: rules, PacketFilter: matches,
++			DNS: tailcfg.DNSConfig{CertDomains: []string{"host.tailnet.example.com"}},
++		},
++	})
++}
++
++// serveForwardConfig is a serve configuration of plain TCP forwards on these ports.
++func serveForwardConfig(ports ...uint16) *ipn.ServeConfig {
++	config := &ipn.ServeConfig{TCP: make(map[uint16]*ipn.TCPPortHandler, len(ports))}
++	for _, port := range ports {
++		config.TCP[port] = &ipn.TCPPortHandler{TCPForward: "127.0.0.1:19000"}
++	}
++	return config
++}
++
++// newEchoTarget is the local target of serve: a server on loopback that answers whatever
++// the backend dials for.
++func newEchoTarget(t *testing.T) netip.AddrPort {
++	t.Helper()
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				_, _ = io.Copy(conn, conn)
++			}()
++		}
++	}()
++	return netip.MustParseAddrPort(listener.Addr().String())
++}
++
++// serveTestDialer is the system dialer of the rig: whatever address serve asks for, it
++// reaches the echo target, and says when it was asked.
++type serveTestDialer struct {
++	target netip.AddrPort
++	dialed chan struct{}
++}
++
++func (d serveTestDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	conn, err := new(net.Dialer).DialContext(ctx, network, d.target.String())
++	if err == nil {
++		d.dialed <- struct{}{}
++	}
++	return conn, err
++}
++
++func (serveTestDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("no listening in the rig")
++}
++
++// openServeConn opens a connection through serve port: what the test holds is one end
++// of it, and served is the end the backend holds, which ends when the port leaves the
++// configuration, or when the backend is closed.
++func openServeConn(t *testing.T, b *LocalBackend, port uint16, dialed <-chan struct{}) (net.Conn, *serveTestConn) {
++	t.Helper()
++	if dialed == nil {
++		target := newEchoTarget(t)
++		byTheSystemDialer := make(chan struct{}, 4)
++		b.sys.Dialer.Get().Dialer = serveTestDialer{target: target, dialed: byTheSystemDialer}
++		dialed = byTheSystemDialer
++	}
++	far, near := net.Pipe()
++	t.Cleanup(func() { _ = near.Close() })
++	served := &serveTestConn{Conn: far, closed: make(chan struct{})}
++	handler := b.tcpHandlerForServe(port, netip.MustParseAddrPort("100.64.0.2:50000"), nil)
++	if handler == nil {
++		t.Fatal("no handler for serve port ", port)
++	}
++	go func() {
++		_ = handler(served)
++	}()
++	// The dial behind the port happens once the connection is in, so by then the backend
++	// holds it: what follows cannot race with the connection being taken into account.
++	select {
++	case <-dialed:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the target of serve port ", port, " was not dialed")
++	}
++	return near, served
++}
++
++// A custom StateStore keeps no serve configuration: nothing is written to it, and one
++// left in it by an earlier start is never loaded.
++func TestCustomStoreKeepsNoServeConfig(t *testing.T) {
++	store := newServeTestStore()
++	b := newServeBackend(t, store)
++	b.serveNetMap(t)
++	stored, err := json.Marshal(serveForwardConfig(8443))
++	if err != nil {
++		t.Fatal(err)
++	}
++	store.access.Lock()
++	store.state[ipn.ServeConfigKey(b.pm.CurrentProfile().ID())] = stored
++	store.access.Unlock()
++	// A change of preferences is what makes the backend look for one.
++	b.mu.Lock()
++	b.setAtomicValuesFromPrefsLocked(b.pm.CurrentPrefs())
++	b.mu.Unlock()
++	if b.ServeConfig().Valid() {
++		t.Error("a serve configuration kept in the store was loaded")
++	}
++	if err = b.SetServeConfig(serveForwardConfig(8443), ""); err != nil {
++		t.Fatal(err)
++	}
++	if !b.ServeConfig().Valid() {
++		t.Error("the serve configuration was not set")
++	}
++	if keys := store.wrote("_serve/"); len(keys) > 0 {
++		t.Error("a serve configuration was written to the store: ", keys)
++	}
++	// A later look for one changes nothing: what was set stays as long as the profile does.
++	b.mu.Lock()
++	b.setAtomicValuesFromPrefsLocked(b.pm.CurrentPrefs())
++	b.mu.Unlock()
++	if !b.ServeConfig().Valid() {
++		t.Error("the serve configuration did not survive a preference change")
++	}
++}
++
++// When a port leaves the serve configuration, or its target changes, every connection
++// open through it ends at once, however idle it is; a port that stays as it was keeps
++// its connections.
++func TestServePortChangeEndsItsConnections(t *testing.T) {
++	b := newServeBackend(t, newServeTestStore())
++	b.serveNetMap(t)
++	if err := b.SetServeConfig(serveForwardConfig(8443, 9443), ""); err != nil {
++		t.Fatal(err)
++	}
++	_, first := openServeConn(t, b, 8443, nil)
++	_, second := openServeConn(t, b, 9443, nil)
++	if err := b.SetServeConfig(serveForwardConfig(9443), ""); err != nil {
++		t.Fatal(err)
++	}
++	if !first.ended(5 * time.Second) {
++		t.Error("the connection of the port that left the configuration is open")
++	}
++	if second.ended(500 * time.Millisecond) {
++		t.Error("the connection of the port that stayed was ended")
++	}
++	// The same port with another target is not the port that stayed.
++	changed := serveForwardConfig(9443)
++	changed.TCP[9443].TCPForward = "127.0.0.1:19001"
++	if err := b.SetServeConfig(changed, ""); err != nil {
++		t.Fatal(err)
++	}
++	if !second.ended(5 * time.Second) {
++		t.Error("the connection of the port whose target changed is open")
++	}
++	// No ports left: whatever is still open ends with the configuration.
++	_, third := openServeConn(t, b, 9443, nil)
++	if err := b.SetServeConfig(nil, ""); err != nil {
++		t.Fatal(err)
++	}
++	if !third.ended(5 * time.Second) {
++		t.Error("a connection outlived the end of the serve configuration")
++	}
++}
++
++// readServeAnswer is the answer of the target behind the port, of the length of what the
++// peer sent: the connection stays open, so only the reading waits.
++func readServeAnswer(conn net.Conn, size int) (string, error) {
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	answer := make([]byte, size)
++	_, err := io.ReadFull(conn, answer)
++	return string(answer), err
++}
++
++// newServeHTTPTarget is the local web target of serve: a server on loopback that
++// answers any request with 200 OK.
++func newServeHTTPTarget(t *testing.T) netip.AddrPort {
++	t.Helper()
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				request, err := http.ReadRequest(bufio.NewReader(conn))
++				if err != nil {
++					return
++				}
++				_ = request.Body.Close()
++				_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
++			}()
++		}
++	}()
++	return netip.MustParseAddrPort(listener.Addr().String())
++}
++
++// The dial to the local target goes through the hook of the engine, for serve only:
++// the TCP forward and the web proxy both ask it, with the port of the target, on every
++// dial. Without the hook the system dialer dials, as before.
++func TestServeDialHookDialsTheTarget(t *testing.T) {
++	b := newServeBackend(t, newServeTestStore())
++	b.serveNetMap(t)
++	echo := newEchoTarget(t)
++	asked := make(chan uint16, 8)
++	byTheHook := make(chan struct{}, 8)
++	b.SetServeDial(func(ctx context.Context, target uint16) (net.Conn, error) {
++		asked <- target
++		byTheHook <- struct{}{}
++		return new(net.Dialer).DialContext(ctx, "tcp", echo.String())
++	})
++
++	// The plain TCP forward: the hook dials the target, and the answer comes back.
++	if err := b.SetServeConfig(serveForwardConfig(8443), ""); err != nil {
++		t.Fatal(err)
++	}
++	peer, served := openServeConn(t, b, 8443, byTheHook)
++	if _, err := peer.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	if answer, err := readServeAnswer(peer, len("hello")); err != nil || answer != "hello" {
++		t.Errorf("the target behind the port answered %q, %v", answer, err)
++	}
++	select {
++	case target := <-asked:
++		if target != 19000 {
++			t.Error("the hook was asked for port ", target, ", not the target's")
++		}
++	default:
++		t.Error("the hook was not asked")
++	}
++
++	// The web proxy: a request through the port reaches the target the same way.
++	web := &ipn.ServeConfig{
++		TCP: map[uint16]*ipn.TCPPortHandler{8080: {HTTP: true}},
++		Web: map[ipn.HostPort]*ipn.WebServerConfig{
++			"host.tailnet.example.com:8080": {Handlers: map[string]*ipn.HTTPHandler{
++				"/": {Proxy: "http://127.0.0.1:19002"},
++			}},
++		},
++	}
++	if err := b.SetServeConfig(web, ""); err != nil {
++		t.Fatal(err)
++	}
++	httpTarget := newServeHTTPTarget(t)
++	b.SetServeDial(func(ctx context.Context, target uint16) (net.Conn, error) {
++		asked <- target
++		return new(net.Dialer).DialContext(ctx, "tcp", httpTarget.String())
++	})
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	accepted := make(chan net.Conn, 1)
++	go func() {
++		conn, err := listener.Accept()
++		if err == nil {
++			accepted <- conn
++		}
++	}()
++	webPeer, err := net.Dial("tcp4", listener.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	handler := b.tcpHandlerForServe(8080, netip.MustParseAddrPort("100.64.0.2:50000"), nil)
++	if handler == nil {
++		t.Fatal("no handler for the web serve port")
++	}
++	go func() { _ = handler(webPeer) }()
++	request, err := http.NewRequest(http.MethodGet, "http://host/", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	request.Host = "host"
++	transport := simpleRoundTripper{<-accepted}
++	response, err := transport.RoundTrip(request)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		t.Error("the target behind the web port answered ", response.Status)
++	}
++	select {
++	case target := <-asked:
++		if target != 19002 {
++			t.Error("the hook was asked for port ", target, ", not the target's")
++		}
++	default:
++		t.Error("the hook was not asked for the web target")
++	}
++
++	// Without the hook the system dialer dials, as before.
++	b.SetServeDial(nil)
++	if err := b.SetServeConfig(serveForwardConfig(8443), ""); err != nil {
++		t.Fatal(err)
++	}
++	peer, _ = openServeConn(t, b, 8443, nil)
++	_ = served
++	if _, err := peer.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	if answer, err := readServeAnswer(peer, len("hello")); err != nil || answer != "hello" {
++		t.Errorf("the target behind the port answered %q, %v", answer, err)
++	}
++	select {
++	case <-asked:
++		t.Error("the hook was asked without one")
++	default:
++	}
++}
++
++// simpleRoundTripper speaks HTTP over one connection the test already holds.
++type simpleRoundTripper struct{ conn net.Conn }
++
++func (r simpleRoundTripper) RoundTrip(request *http.Request) (*http.Response, error) {
++	if err := request.Write(r.conn); err != nil {
++		return nil, err
++	}
++	return http.ReadResponse(bufio.NewReader(r.conn), request)
++}

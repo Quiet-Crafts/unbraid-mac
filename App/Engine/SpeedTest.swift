@@ -91,22 +91,26 @@ final class SpeedTest {
     private var task: Task<Void, Never>?
 
     /// Tailscale exit nodes the test can switch to: online, and not already carrying a route (those test as the route).
-    static func nodes() -> [TsNode] {
+    /// None while this Mac is offered as an exit node: the engine refuses to switch to one while it shares.
+    @MainActor static func nodes() -> [TsNode] {
         // The setup that runs: an edit the engine didn't take doesn't move Tailscale's exit node.
         let c = Connection.shared
-        guard c.state.phase == .on, let routing = c.routing, routing.tailscale else { return [] }
-        return c.state.tsExitNodes.filter { $0.online && !$0.id.isEmpty && $0.ip != routing.tsExit }
+        guard c.state.phase == .on, let routing = c.routing, routing.tailscale, !c.offersExitNode else { return [] }
+        return c.state.tsExitNodes.filter { $0.online && !$0.id.isEmpty && !$0.isExit(routing.tsExit) }
     }
 
-    /// The exit a running test measures through tunnel `tag`, so its traffic is counted there; nil = none.
-    func exitOn(_ tag: String?) -> String? {
-        if testing, let e = all?.legs.first(where: { Connection.shared.tags[$0.exit] == tag })?.exit, tag != nil { return e }
-        guard testing, let e = run?.exit else { return nil }
-        return tag == (e.hasPrefix(Self.node) ? Compiler.tsTag : Connection.shared.tags[e]) ? e : nil
+    /// The exit a running test measures through tunnel `tag`, so its traffic is counted there; nil = none. On a shared
+    /// tunnel the probe `user` names the route too, even if the event is read after the test.
+    func exitOn(_ tag: String?, user: String = "") -> String? {
+        if let e = StatsMath.testExitOn(tag, user: user, testExit: nil, testTag: nil, testTags: [:]) { return e }
+        guard testing, let tag else { return nil }
+        if let e = run?.exit, tag == (e.hasPrefix(Self.node) ? Compiler.tsTag : Connection.shared.tags[e]) { return e }
+        let legs = (all?.legs ?? []).filter { Connection.shared.tags[$0.exit] == tag }
+        return legs.count == 1 ? legs[0].exit : nil
     }
 
     private struct Job {
-        var exit: String, tag: String, country: String?, missing: String?
+        var exit: String, tag: String, user: String, country: String?, missing: String?
         /// Held to `country` (the default), or `false`: the M-Lab server nearest that country, also outside it.
         var strict = true
         var via: String, name: String, ip: String
@@ -141,8 +145,8 @@ final class SpeedTest {
         let country = route.flatMap { !$0.imported && $0.tsExit == nil ? $0.loc.countryCode?.uppercased() : nil }
         attempt += 1
         tests += 1
-        var job = Job(exit: exit, tag: tag, country: country, missing: route?.loc.country ?? country,
-                      via: node != nil ? "Tailscale" : route?.source ?? "", name: node?.name ?? vpnServer?.name ?? route?.name ?? "",
+        var job = Job(exit: exit, tag: tag, user: tag, country: country, missing: route?.loc.country ?? country,
+                      via: node != nil ? "Tailscale" : route?.source ?? "", name: node?.name ?? vpnServer?.name ?? route?.choiceName ?? "",
                       ip: node?.ip ?? vpnServer?.ip ?? "", epoch: Stats.shared.epoch, mine: attempt, recordAs: StatsMath.idOf(exit, setup: setup))
         job.strict = !anywhere
         let selectedEngine = conn.engineEpoch
@@ -150,7 +154,7 @@ final class SpeedTest {
         nodeEngine = nil
         trace.reset()
         task = Task { [self] in
-            defer { if attempt == job.mine { task = nil } }
+            defer { if attempt == job.mine { task = nil }; freeSoon() }
             guard let node else {
                 if job.tag == Compiler.tsTag && store.tsTestNode {
                     guard await restoreNode(), attempt == job.mine else {
@@ -208,11 +212,15 @@ final class SpeedTest {
         pathMonitor = monitor
         monitor.pathUpdateHandler = { [weak self] path in
             let costly = path.status != .satisfied || path.isExpensive || path.isConstrained
-            Task { @MainActor in if self?.attempt == mine { self?.metered = costly } }
+            Task { @MainActor in
+                guard let self, self.attempt == mine else { return }
+                self.metered = costly
+                if costly { self.onMetered() }
+            }
         }
         monitor.start(queue: DispatchQueue(label: "app.unbraid.speedtest.path"))
         task = Task { [self] in
-            defer { if attempt == mine { task = nil; if all?.phase != .deciding { releaseTesting() } } }
+            defer { if attempt == mine { task = nil; if all?.phase != .deciding { releaseTesting() } }; freeSoon() }
             let accounts = Store.shared.accounts
             var limits: [String: Limit] = [:]
             for provider in Set(ids.compactMap { setup.route($0)?.loc.provider }) {
@@ -233,8 +241,9 @@ final class SpeedTest {
                     updateLeg(mine, id) { if $0.error == nil { $0.error = "It didn't connect for the test." } }; return nil
                 }
                 let server = conn.state.servers[id]
-                return Job(exit: id, tag: tag, country: !route.imported && route.tsExit == nil ? route.loc.countryCode?.uppercased() : nil,
-                           missing: route.loc.country, via: route.source, name: server?.name ?? route.name, ip: server?.ip ?? "",
+                return Job(exit: id, tag: tag, user: StatsMath.combinedProbeUser(tag, id, conn.tags),
+                           country: !route.imported && route.tsExit == nil ? route.loc.countryCode?.uppercased() : nil,
+                           missing: route.loc.country, via: route.source, name: server?.name ?? route.choiceName, ip: server?.ip ?? "",
                            epoch: Stats.shared.epoch, mine: mine, recordAs: StatsMath.idOf(id, setup: active), engine: conn.engineEpoch)
             }
             if allJobs.contains(where: { $0.tag == Compiler.tsTag }) && Store.shared.tsTestNode {
@@ -246,10 +255,10 @@ final class SpeedTest {
                     group.addTask {
                         var leg = Leg(exit: j.exit)
                         do {
-                            leg.server = try await Ndt7.locate(tag: j.tag, country: j.country, probe: probe)
+                            leg.server = try await Ndt7.locate(tag: j.user, country: j.country, probe: probe)
                             if leg.server == nil && j.country != nil {
                                 leg.missing = true
-                                leg.server = try? await Ndt7.locate(tag: j.tag, country: j.country, strict: false, probe: probe)
+                                leg.server = try? await Ndt7.locate(tag: j.user, country: j.country, strict: false, probe: probe)
                             }
                             if leg.server == nil && !leg.missing { leg.error = "M-Lab couldn't be reached through it." }
                         } catch is Ndt7.Limited { leg.limited = true }
@@ -272,19 +281,33 @@ final class SpeedTest {
         let mine = attempt, approved = all?.metered == true
         all?.phase = .preparing
         task = Task {
-            defer { if attempt == mine { task = nil; if all?.phase != .deciding { releaseTesting() } } }
+            defer { if attempt == mine { task = nil; if all?.phase != .deciding { releaseTesting() } }; freeSoon() }
             await measureAll(mine, nearest: nearest, approvedMetered: approved)
         }
     }
 
     private func updateLeg(_ mine: Int, _ exit: String, _ f: (inout Leg) -> Void) {
-        guard attempt == mine, let i = all?.legs.firstIndex(where: { $0.exit == exit }) else { return }
+        guard attempt == mine, all?.phase != .failed, let i = all?.legs.firstIndex(where: { $0.exit == exit }) else { return }
         f(&all!.legs[i])
     }
     private func failAll(_ mine: Int, _ message: String) {
         guard attempt == mine else { return }
         all?.phase = .failed; all?.error = message
         releaseTesting()
+    }
+
+    private var freeing: Task<Void, Never>?
+
+    /// However the test ended.
+    private func freeSoon() {
+        freeing?.cancel()
+        freeing = Task {
+            await Ndt7.giveBack {
+                // A test running by then asks when it ends.
+                guard self.task == nil, [.on, .paused].contains(Connection.shared.state.phase) else { return }
+                _ = await EngineLink.call(timeout: 5) { $0.releaseMemory(reply: $1) }
+            }
+        }
     }
 
     private func releaseTesting() {
@@ -323,15 +346,17 @@ final class SpeedTest {
         let legs = current.legs.filter { Ndt7.includeInParallel(hasServer: $0.server != nil, missing: $0.missing, limited: $0.limited, failed: $0.error != nil, useNearest: nearest.contains($0.exit)) }
         guard legs.count >= 2 else { failAll(mine, "At least two exits need a test server to run together."); return }
         guard Ndt7.canReserveParallel(legs.count, used: Store.shared.testsToday, limit: Self.perDay) else { failAll(mine, "M-Lab allows \(Self.perDay) tests a day; this run needs \(legs.count) of them. Try fewer exits, or tomorrow."); return }
-        Store.shared.testsToday += legs.count
         all?.legs = legs; all?.phase = .preparing
         let jobs = allJobs.filter { j in legs.contains { $0.exit == j.exit } }, probe = Connection.shared.probe
         await withTaskGroup(of: (String, Ndt7.Ping?).self) { group in
-            for j in jobs { if let server = legs.first(where: { $0.exit == j.exit })?.server { group.addTask { (j.exit, try? await Ndt7.ping(tag: j.tag, server: server, probe: probe)) } } }
+            for j in jobs { if let server = legs.first(where: { $0.exit == j.exit })?.server { group.addTask { (j.exit, try? await Ndt7.ping(tag: j.user, server: server, probe: probe)) } } }
             for await (id, ping) in group { updateLeg(mine, id) { $0.ping = ping } }
         }
-        guard attempt == mine else { return }
+        guard attempt == mine, all?.phase == .preparing else { return }
         markChanged(mine, jobs: jobs)
+        // A change during the pings still gets the sheet. From here on, onMetered stops the transfer.
+        if metered && !approvedMetered { all?.metered = true; all?.phase = .deciding; return }
+        Store.shared.testsToday += legs.count
         all?.phase = .download
         let started = Ndt7.uptimeMs()
         var downSamples: [String: [(time: Int64, bytes: Int64)]] = [:]
@@ -344,7 +369,7 @@ final class SpeedTest {
                         let (chosen, value) = try await Ndt7.anyOf(server) { candidate in
                             samples.clear()
                             guard let url = Ndt7.concurrentURL(candidate.download, count: legs.count) else { throw Ndt7.Refused() }
-                            return try await Ndt7.download(tag: j.tag, url: url, probe: probe, sample: { samples.add($0, $1) }) { rate in if self.all?.phase == .download { self.updateLeg(mine, j.exit) { $0.now = rate }; if self.attempt == mine { self.all?.elapsedMs = Ndt7.uptimeMs() - started } } }
+                            return try await Ndt7.download(tag: j.user, url: url, probe: probe, sample: { samples.add($0, $1) }) { rate in if self.all?.phase == .download { self.updateLeg(mine, j.exit) { $0.now = rate }; if self.attempt == mine { self.all?.elapsedMs = Ndt7.uptimeMs() - started } } }
                         }
                         return ParallelResult(exit: j.exit, server: chosen, value: value, samples: samples.read())
                     } catch { return ParallelResult(exit: j.exit, refused: error is Ndt7.Refused) }
@@ -359,7 +384,7 @@ final class SpeedTest {
                 }
             }
         }
-        guard attempt == mine else { return }
+        guard attempt == mine, all?.phase == .download else { return }
         markChanged(mine, jobs: jobs)
         guard (all?.legs.filter { $0.error == nil && $0.down != nil }.count ?? 0) >= 2 else {
             failAll(mine, "Only one exit kept going, so there's nothing to add up. Try again."); return
@@ -372,7 +397,7 @@ final class SpeedTest {
                     let samples = SpeedSamples()
                     do {
                         guard let url = Ndt7.concurrentURL(server.upload, count: legs.count) else { throw Ndt7.Refused() }
-                        let value = try await Ndt7.upload(tag: j.tag, url: url, probe: probe, sample: { samples.add($0, $1) }) { rate in if self.all?.phase == .upload { self.updateLeg(mine, j.exit) { $0.now = rate }; if self.attempt == mine { self.all?.elapsedMs = Ndt7.uptimeMs() - started } } }
+                        let value = try await Ndt7.upload(tag: j.user, url: url, probe: probe, sample: { samples.add($0, $1) }) { rate in if self.all?.phase == .upload { self.updateLeg(mine, j.exit) { $0.now = rate }; if self.attempt == mine { self.all?.elapsedMs = Ndt7.uptimeMs() - started } } }
                         return ParallelResult(exit: j.exit, value: value, samples: samples.read())
                     } catch { return ParallelResult(exit: j.exit) }
                 }
@@ -382,7 +407,7 @@ final class SpeedTest {
                 updateLeg(mine, result.exit) { $0.now = 0; $0.up = result.value; if result.value == nil { $0.error = "Stopped during the upload: the exit stopped answering. Not in the totals." } }
             }
         }
-        guard attempt == mine else { return }
+        guard attempt == mine, all?.phase == .upload else { return }
         markChanged(mine, jobs: jobs)
         let good = all?.legs.filter { $0.error == nil && $0.down != nil && $0.up != nil } ?? []
         guard good.count >= 2, let down = Ndt7.combined(good.map { downSamples[$0.exit] ?? [] }),
@@ -463,6 +488,19 @@ final class SpeedTest {
         if all != nil { failAll(mine, "The route changed during the test. Not counted.") }
     }
 
+    /// The connection turned metered: a combined run that didn't ask to use it stops. Its task is cancelled too, or a leg
+    /// whose transfer was cut would try its next server on the metered connection.
+    func onMetered() {
+        guard let a = all, Ndt7.meteredStops(approved: a.metered, phase: a.phase) else { return }
+        task?.cancel()
+        Ndt7.abort()
+        var stopped = a
+        stopped.phase = .failed
+        stopped.error = Ndt7.meteredStoppedText
+        for i in stopped.legs.indices { stopped.legs[i].now = 0 }
+        all = stopped
+    }
+
     /// The test itself: locate, ping, ten seconds down, ten seconds up, save.
     private func measure(_ j: Job) async {
         // Stopped, or (a node test) the engine changed under it: what it would measure isn't the node.
@@ -479,7 +517,7 @@ final class SpeedTest {
                                   originalIP: j.ip, ip: conn.state.servers[j.exit]?.ip)
         }
         do {
-            let server = try await Ndt7.locate(tag: j.tag, country: j.country, strict: j.strict, probe: probe())
+            let server = try await Ndt7.locate(tag: j.user, country: j.country, strict: j.strict, probe: probe())
             if stop() { return }
             // Only a test held to the exit's country can lack a server there; anywhere, none is a failure.
             guard let server else {
@@ -489,21 +527,21 @@ final class SpeedTest {
             }
             Store.shared.testsToday += 1
             update(j.mine) { $0.server = server }
-            let ping = try await Ndt7.optionalPing { try await Ndt7.ping(tag: j.tag, server: server, probe: probe()) }
+            let ping = try await Ndt7.optionalPing { try await Ndt7.ping(tag: j.user, server: server, probe: probe()) }
             if stop() { return }
             update(j.mine) { $0.ping = ping; $0.phase = .download }
             let t0 = Ndt7.uptimeMs()
             // Readings arrive without holding up the transfer, so one may land after its phase ended.
             let (used, down) = try await Ndt7.anyOf(server) { candidate in
                 if stop() { throw CancellationError() }
-                return try await Ndt7.download(tag: j.tag, url: candidate.download, probe: probe()) { bps in
+                return try await Ndt7.download(tag: j.user, url: candidate.download, probe: probe()) { bps in
                     self.reading(j.mine, .download, bps: bps, ms: Ndt7.uptimeMs() - t0)
                 }
             }
             if stop() { return }
             if j.engine == nil && !sameRoute() { routeChanged(j.mine); return }
             update(j.mine) { $0.phase = .upload; $0.down = down; $0.server = used; if used.download != server.download { $0.ping = nil } }
-            let up = try await Ndt7.upload(tag: j.tag, url: used.upload, probe: probe()) { bps in
+            let up = try await Ndt7.upload(tag: j.user, url: used.upload, probe: probe()) { bps in
                 self.reading(j.mine, .upload, bps: bps, ms: Ndt7.uptimeMs() - t0)
             }
             if stop() { return }
@@ -581,7 +619,9 @@ final class SpeedTest {
     }
 
     private func target(_ routed: String?) -> String? {
-        TsTestRecovery.target(routed, Connection.shared.state.tsExitNodes.map { ($0.id, $0.ip, $0.name) })
+        let nodes = Connection.shared.state.tsExitNodes
+        let routed = routed.map { saved in nodes.first { $0.isExit(saved) }?.ip ?? saved }
+        return TsTestRecovery.target(routed, nodes.map { ($0.id, $0.ip, $0.name) }, dns: Dictionary(nodes.map { ($0.id, $0.dns) }) { $1 })
     }
 
     /// Whether a status of Tailscale's received after [after] shows exit node [id] within [limit].
@@ -778,12 +818,13 @@ nonisolated extension Ndt7 {
     @concurrent static func download(tag: String, url: String, probe: Probe.Endpoint?, sample: @escaping @Sendable (Int64, Int64) -> Void = { _, _ in }, rate: @escaping @MainActor @Sendable (Int64) -> Void) async throws -> Int64 {
         let (task, session) = try socket(tag, url, probe)
         defer { close(task, session) }
-        let cap = Task { if (try? await Task.sleep(for: .seconds(downloadCap))) != nil { task.cancel(with: .goingAway, reason: nil) } }
+        let cutOff = Latest()
+        let cap = Task { if (try? await Task.sleep(for: .seconds(downloadCap))) != nil { cutOff.set(1); task.cancel(with: .goingAway, reason: nil) } }
         defer { cap.cancel() }
         // The clock starts with the first message, as when ndt7's own clients see the socket open: the proxy, TLS and
         // WebSocket handshakes are not download time.
         var start = uptimeMs()
-        var bytes: Int64 = 0, told = start, noted = start
+        var bytes: Int64 = 0, told = start, noted = start, data = false
         sample(start, 0)
         do {
             try await withTaskCancellationHandler {
@@ -791,7 +832,9 @@ nonisolated extension Ndt7 {
                     let m = try await task.receive()
                     if bytes == 0 { start = uptimeMs(); told = start }
                     switch m {
-                    case .data(let d): bytes += Int64(d.count)
+                    case .data(let d):
+                        bytes += Int64(d.count)
+                        if !d.isEmpty { data = true }
                     case .string(let s):
                         // The server's own reports; the Mac counts what it receives.
                         guard frameOk(text: true, length: s.utf8.count) else { throw Fail("Bad frame from the test server") }
@@ -809,7 +852,7 @@ nonisolated extension Ndt7 {
             try Task.checkCancellation()
             if task.closeCode == .messageTooBig { throw Fail("Bad frame from the test server") }
             if bytes == 0 { throw Refused() }
-            if transportFailed(elapsedMs: uptimeMs() - start, normalClose: task.closeCode == .normalClosure) { throw error }
+            if downloadFailed(elapsedMs: uptimeMs() - start, code: task.closeCode.rawValue, data: data, cutOff: cutOff.get() != nil) { throw error }
         }
         sample(uptimeMs(), bytes)
         guard let bps = downloadRate(bytes: bytes, ms: uptimeMs() - start) else { throw Refused() }

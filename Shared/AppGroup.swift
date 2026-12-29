@@ -138,7 +138,9 @@ nonisolated enum WidgetAction {
 
     private static let taken = "taken", failed = "failed"
     /// What a request can ask (see `WidgetActions` in the app).
-    static let actions: Set<String> = ["connect", "pause"]
+    static let actions: Set<String> = ["connect", "pause", askPause]
+    /// The desktop widget's Pause: the app asks first (see `PauseQuestion`).
+    static let askPause = "ask-pause"
 
     static func profileAction(name: String, generation: String) -> String {
         "profile:" + generation + ":" + Data(name.utf8).base64EncodedString()

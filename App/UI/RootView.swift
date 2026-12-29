@@ -19,8 +19,10 @@ struct PickerTarget: Identifiable, Hashable {
 struct SiteTarget: Identifiable {
     let id = UUID()
     var route: String?
-    /// What the address field starts with (the test copy's pictures).
+    /// What the address field or the list starts with (the test copy's pictures).
     var address = ""
+    /// Import List instead: a list of websites to block.
+    var list = false
 
     /// From the page on show: a route's page preselects its route.
     static var fromPage: SiteTarget {
@@ -182,7 +184,7 @@ struct TourCard: View {
         "Every app uses the default route unless you give it another. Add a route to send apps another way, such as through a VPN location.",
         "Connect here. Once connected, you can pause or disconnect.",
         "Choose a route for each app in the Route column. Direct skips the VPN.",
-        "Give a website its own route too. It applies whatever app opens it, and comes before the app's route.",
+        "Give a website its own route too. In apps that pass through unbraid, it comes before the app's route.",
         "Test the speed of a route. M-Lab publishes speed test results.",
         "Add connections and change protection here. Show this tour again from Help."
     ]
@@ -211,6 +213,8 @@ struct RootView: View {
     @State private var addAfterPicker = false
     /// The picker's target while "Add a Provider" is open, so the picker comes back for it afterwards.
     @State private var resumePicker: String?
+    /// The profile that choice was for: in another one the picker doesn't come back.
+    @State private var resumeAsked: Asked?
     @State private var attentionClockStart = Date.now
     @State private var dnsConfirmation = DNSConflict.Confirmation()
     @State private var dnsConflict = DNSConflict.none
@@ -320,16 +324,9 @@ struct RootView: View {
                           noticeShowing: notice, asking: holdUpdateAsk, phase: state.phase, error: state.error != nil)
     }
 
-    /// What removing the route being confirmed does. The default is handed on as the removal will (`Setup.nextDefault`).
+    /// What removing the route being confirmed does.
     private func removalText() -> String {
-        let s = model.setup
-        let n = presentation.removing.map(model.apps.count(on:)) ?? 0
-        let profiles = s.saved.filter { p in p.defaultRoute == presentation.removing || p.apps.values.contains(presentation.removing ?? "") }.map(\.name)
-        var left = s
-        if let id = presentation.removing { left.removeRoute(id) }
-        let apps = n == 0 ? "No apps use this route." : "\(n) app\(n == 1 ? " goes" : "s go") back to the default route (\(s.label(left.defaultRoute)))."
-        let sites = SiteEdits.losing(presentation.removing.map { SiteEdits.on($0, in: s).count } ?? 0).map { " " + $0 } ?? ""
-        return apps + sites + (profiles.isEmpty ? "" : " Used by profiles: \(profiles.joined(separator: ", ")).") + " This can't be undone."
+        presentation.removing.map { model.setup.routeRemovalText($0, apps: model.apps.count(on: $0)) } ?? ""
     }
 
     /// After the picker: Add a Provider opens sign-in; a default just given a proxy on this Mac asks for its app.
@@ -403,6 +400,8 @@ struct RootView: View {
         .onChange(of: model.setup.sidebarRoutes, initial: true) { _, ids in
             if case .apps(let id?) = presentation.page, !ids.contains(id) { presentation.page = .apps(nil) }
         }
+        // A question asked for one profile goes when another is in use (a switch by network, say).
+        .onChange(of: model.setup.profile) { presentation.picker = nil; presentation.addSite = nil; presentation.removing = nil; presentation.proxyApp = nil; presentation.proxyAppNext = nil }
         // While the location picker is open it asks itself: a window shows no alert behind its sheet.
         .limitAlert(shown: presentation.picker == nil)
         .alert("Rename Route", isPresented: Binding(get: { presentation.renaming != nil }, set: { if !$0 { presentation.renaming = nil } }),
@@ -419,7 +418,7 @@ struct RootView: View {
             Button("Internet Only") { model.chooseBlockScope(.internet) }
             Button("Decide Later", role: .cancel) {}
         } message: {
-            Text("Blocked apps can't reach the internet. Should they also be kept away from devices on your home network, like your printer?\n\nBlocking turns on the kill switch: nothing goes online while unbraid reconnects. Change this in Settings › Protection.")
+            Text("Blocked apps can't reach the internet while unbraid is connected or paused. Should they also be kept away from devices on your home network, like your printer?\n\nBlocking turns on the kill switch: nothing goes online while unbraid reconnects. Change this in Settings › Protection.")
         }
         .alert("Remove \(presentation.removing.map(model.setup.label) ?? "this route")?",
                isPresented: Binding(get: { presentation.removing != nil }, set: { if !$0 { presentation.removing = nil } })) {
@@ -428,15 +427,19 @@ struct RootView: View {
         } message: {
             Text(removalText())
         }
-        .sheet(item: $presentation.addSite) { target in AddWebsiteSheet(target: target, undo: undo) }
+        .sheet(item: $presentation.addSite) { target in
+            if target.list { ImportListSheet(text: target.address, undo: undo) } else { AddWebsiteSheet(target: target, undo: undo) }
+        }
         .sheet(item: $presentation.proxyApp) { ProxyAppSheet(ask: $0) }
         .sheet(item: $presentation.picker, onDismiss: pickerClosed) { item in
             PickerSheet(target: item.id).environment(model)
-                .environment(\.addProvider) { resumePicker = item.id; addAfterPicker = true; presentation.picker = nil }
+                .environment(\.addProvider) { resumePicker = item.id; resumeAsked = Asked(model.setup); addAfterPicker = true; presentation.picker = nil }
         }
         // The picker comes back for what the user was choosing a place for, with the new provider or server listed.
         .sheet(isPresented: $adding, onDismiss: {
-            if let id = resumePicker { resumePicker = nil; presentation.picker = PickerTarget(id: id) }
+            guard let id = resumePicker else { return }
+            resumePicker = nil
+            if resumeAsked?.holds(model.setup) == true { presentation.picker = PickerTarget(id: id) }
         }) { SignInView(first: false, saveOnly: resumePicker != nil) }
         // Asked once, after the first connection works, when nothing else is on screen; only an answer settles it (closing
         // the window keeps it for next time).
@@ -556,11 +559,13 @@ private struct Sidebar: View {
                 }
             } header: {
                 HStack {
-                    Text("Routes")
+                    Text("Routes").accessibilityAddTraits(.isHeader)
                     Spacer()
                     Button { openPicker("") } label: { Image(systemName: "plus") }
                         .buttonStyle(.quiet).help("Add a route").accessibilityLabel("Add Route")
-                }.tourAnchor(0)
+                }
+                // Read as one element, a press on the heading opened New Route too.
+                .accessibilityElement(children: .contain).tourAnchor(0)
             }
             Section("Insights") {
                 Label { Text("Traffic") } icon: { Image(systemName: "chart.bar.xaxis").foregroundStyle(Ink.accentText) }.tag(Page.traffic)
@@ -622,7 +627,10 @@ struct RouteActions: View {
     var body: some View {
         let s = model.setup
         let r = s.route(id)
-        if r != nil { Button("Change Location…") { openPicker(id) } }
+        if let r {
+            Button("Change Location…") { openPicker(id) }
+                .accessibilityLabel(Setup.netbirdSupported ? "Change location for \(r.name)" : "Change Location…")
+        }
         if let r, id != DIRECT, id != BLOCK { Button("Rename…") { Presentation.shared.beginRename(r) } }
         if id != s.defaultRoute && id != BLOCK {
             Button("Make Default") {
@@ -885,7 +893,7 @@ private struct LimitAlert: ViewModifier {
     private let model = AppModel.shared
 
     func body(content: Content) -> some View {
-        content.alert("Over your plan's limit", isPresented: Binding(get: { shown && model.limitAsk != nil }, set: { if !$0 { model.limitAsk = nil } })) {
+        content.alert(model.limitAsk?.title ?? "", isPresented: Binding(get: { shown && model.limitAsk != nil }, set: { if !$0 { model.limitAsk = nil } })) {
             if let ask = model.limitAsk {
                 if let server = ask.server, let share = ask.share {
                     Button("Use \(server) for Both Routes") { model.limitAsk = nil; share() }

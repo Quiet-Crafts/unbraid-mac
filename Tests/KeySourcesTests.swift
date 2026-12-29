@@ -28,13 +28,27 @@ final class KeySourcesTests: XCTestCase {
         let body = Fixture.data("surfshark_clusters.json")
         var p = F.surfshark()
         p.live = { body }
+        p.catalogue = { try F.addresses(body) }
         let account = try await p.signIn(["key": F.priv])
         let fresh = try await p.countries(account)
+        XCTAssertFalse(fresh.isEmpty)
         XCTAssertEqual(p.snapshot.read(), body)
         p.live = { throw Fail("down") }
-        p.catalogue = { XCTFail("Catalogue must not supply keys"); return [] }
         let cached = try await p.countries(account)
         XCTAssertEqual(cached, fresh)
+    }
+
+    func testSurfsharkListsOnlyPlacesWithServerAddresses() async throws {
+        let body = F.data(#"[{"country":"Germany","location":"East","connectionName":"one.example","pubKey":"\#(F.key)"},{"country":"Germany","location":"West","connectionName":"two.example","pubKey":"\#(F.key)"},{"country":"Cyprus","location":"South","connectionName":"three.example","pubKey":"\#(F.key)"}]"#)
+        var p = F.surfshark()
+        p.live = { body }
+        p.catalogue = { try Array(F.addresses(body).prefix(1)) }
+        let countries = try await p.countries(p.signIn(["key": F.priv]))
+        XCTAssertEqual(countries.map(\.name), ["Germany"])
+        XCTAssertEqual(countries.first?.cities.map(\.name), ["East"])
+        XCTAssertFalse(Surfshark.offers(Location(provider: p.id, country: "Cyprus"), countries))
+        XCTAssertFalse(Surfshark.offers(Location(provider: p.id, country: "Germany", region: "West"), countries))
+        XCTAssertTrue(Surfshark.offers(Location(provider: p.id, country: "Germany", region: "East"), countries))
     }
 
     func testSurfsharkWithoutOwnListFails() async throws {
@@ -48,6 +62,7 @@ final class KeySourcesTests: XCTestCase {
         let body = Fixture.data("surfshark_clusters.json")
         var p = F.surfshark()
         p.snapshot = .memory(body)
+        p.catalogue = { try F.addresses(body) }
         p.live = { F.data("[]") }
         let countries = try await p.countries(p.signIn(["key": F.priv]))
         XCTAssertFalse(countries.isEmpty)
@@ -64,6 +79,7 @@ final class KeySourcesTests: XCTestCase {
         let body = Fixture.data("surfshark_clusters.json")
         var p = F.surfshark()
         p.snapshot = .memory(body)
+        p.catalogue = { try F.addresses(body) }
         p.live = { F.data(#"[{"country":null}]"#) }
         let account = try await p.signIn(["key": F.priv])
         let countries = try await p.countries(account)
@@ -80,6 +96,31 @@ final class KeySourcesTests: XCTestCase {
         XCTAssertEqual(l.peer.publicKey, F.key)
         XCTAssertEqual(l.peer.presharedKey, F.psk)
         XCTAssertTrue(cat.flatMap(\.ips).contains(l.server.ip))
+    }
+
+    func testAirvpnOnlyTheLiveListConfirmsAPinWasRemoved() async throws {
+        @Sendable func row(_ name: String) -> Catalog.Entry {
+            Catalog.Entry(vpn: "wireguard", country: "Netherlands", serverName: name, hostname: "nl.vpn.airdns.org", wgpubkey: F.evil, ips: ["198.51.100.2"])
+        }
+        var p = F.air()
+        p.catalogue = { [row("Older")] }
+        let blob = try await p.signIn(["key": F.airConf])
+        let pin = Server(name: "New", host: "nl.vpn.airdns.org", ip: "198.51.100.1", publicKey: F.key, load: 0)
+        let saved = try await p.connect(Location(provider: p.id, pinned: pin), blob)
+        XCTAssertEqual(saved.server.ip, pin.ip)
+        var restored = pin; restored.ip = ""; restored.publicKey = ""
+        do {
+            _ = try await p.connect(Location(provider: p.id, pinned: restored), blob)
+            XCTFail("connected to a pin the catalogue does not know")
+        } catch { XCTAssertFalse(error is Catalog.Gone, "\(error)") }
+        p.catalogue = { [row("New")] }
+        let found = try await p.connect(Location(provider: p.id, pinned: restored), blob)
+        XCTAssertEqual(found.server.ip, "198.51.100.2")
+        p.status = { F.data(#"{"servers":[{"public_name":"Older","country_name":"Netherlands","country_code":"NL","location":"Amsterdam","ip_v4_in1":"198.51.100.2","health":"ok"}]}"#) }
+        do {
+            _ = try await p.connect(Location(provider: p.id, pinned: pin), blob)
+            XCTFail("kept a pin the live list no longer has")
+        } catch { XCTAssertTrue(error is Catalog.Gone, "\(error)") }
     }
 
     func testSurfsharkBlankKeyBlocksOnlyItsPinUntilTheKeyReturns() async throws {

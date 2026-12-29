@@ -49,6 +49,21 @@ nonisolated struct AppsSort: Equatable {
     }
 }
 
+nonisolated extension Row {
+    /// Where the one row that got another route went, in a list ordered by route first: the list keeps it in sight.
+    /// Nil for anything else that changes a list: another search or order, several rows at once, or a route renamed
+    /// (its old name is gone from the list and from [routes], the names there are now).
+    static func moved(from old: [Row], to new: [Row], sort: AppsSort, was: AppsSort, routes: Set<String>) -> Int? {
+        guard sort == was, sort.terms.first?.key == .route, old.count == new.count else { return nil }
+        let before = Dictionary(old.map { ($0.id, $0.routeName) }, uniquingKeysWith: { a, _ in a })
+        guard new.allSatisfy({ before[$0.id] != nil }) else { return nil }
+        let changed = new.indices.filter { before[new[$0].id] != new[$0].routeName }
+        guard changed.count == 1, let at = changed.first, let left = before[new[at].id], routes.contains(left),
+              old.indices.contains(at), old[at].id != new[at].id else { return nil }
+        return at
+    }
+}
+
 /// What the apps search matches.
 nonisolated enum AppSearch {
     /// A name always matches; the identifier only for a command-line tool, whose path the row shows. An app's

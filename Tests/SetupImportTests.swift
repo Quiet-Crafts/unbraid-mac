@@ -21,6 +21,17 @@ final class SetupImportTests: XCTestCase {
         return try XCTUnwrap((json["route"] as? [String: Any])?["final"] as? String)
     }
 
+    /// NetBird carries traffic already: an import leaves the default alone.
+    func testAnImportBesideNetbirdLeavesTheDefault() {
+        for netbird in [false, true] {
+            var s = reset
+            s.home = Home(nbManagementUrl: "https://management.example.org", nbPrivateKey: Data(repeating: 1, count: 32).base64EncodedString())
+            s.home.netbird = netbird
+            let id = s.addImported("", id: "r1", signedIn: []) { $0.wg = self.wg }
+            XCTAssertEqual(s.defaultRoute, netbird ? DIRECT : id)
+        }
+    }
+
     func testImportAfterSignOutOfEverythingBecomesTheDefault() async throws {
         for source: (inout Route) -> Void in [{ $0.wg = self.wg }, { $0.ss = self.ss }] {
             var s = reset
@@ -394,5 +405,14 @@ final class SetupImportTests: XCTestCase {
         var t = reset
         t.useProxy("", known, id: "r1", signedIn: [])
         XCTAssertEqual(t.defaultRoute, "r1")
+    }
+
+    func testOwnServerPickerKindSaysWhenItNeedsItsConfigAgain() {
+        var server = OwnServer(id: "s", wg: wg, keyless: true)
+        XCTAssertEqual(server.pickerKind, "WireGuard · needs its config again")
+        server.keyless = false
+        XCTAssertEqual(server.pickerKind, "WireGuard")
+        server.wg = nil; server.ss = ss
+        XCTAssertEqual(server.pickerKind, "Shadowsocks")
     }
 }

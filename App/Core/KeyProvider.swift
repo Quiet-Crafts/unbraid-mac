@@ -32,6 +32,8 @@ nonisolated protocol KeyProvider: Provider {
     var defaultPort: Int { get }
     var defaultMtu: Int { get }
     var presharedRequired: Bool { get }
+    /// Several servers share one host name: a pin is never looked for by its address, which can move to another server.
+    var sharedHosts: Bool { get }
 
     var configFacts: [String] { get }
     func entries(_ a: KeyAccount) async throws -> [Catalog.Entry]
@@ -56,6 +58,7 @@ nonisolated extension KeyProvider {
     var configFacts: [String] { [] }
     var defaultMtu: Int { 1420 }
     var presharedRequired: Bool { false }
+    var sharedHosts: Bool { false }
     func trustsKey(_ key: String, _ a: KeyAccount) -> Bool { true }
     func trustsServer(_ sv: Server, _ a: KeyAccount) -> Bool { true }
     func hasUnusableKey(_ sv: Server) -> Bool { false }
@@ -137,7 +140,7 @@ nonisolated extension KeyProvider {
         var found = all.filter { host != nil && Catalog.identity($0.hostname) == host && ($0.serverName ?? String($0.hostname.split(separator: ".").first ?? "")) == p.name }
         // Servers that share a host name (AirVPN: one per country) are told apart by name alone: an address can move
         // to another server, so a pin whose name is gone is gone rather than another server by its address.
-        let sharedHost = host != nil && Set(all.filter { Catalog.identity($0.hostname) == host }.map { $0.serverName ?? "" }).count > 1
+        let sharedHost = sharedHosts || host != nil && Set(all.filter { Catalog.identity($0.hostname) == host }.map { $0.serverName ?? "" }).count > 1
         let matchedHost = !found.isEmpty
         if found.isEmpty, !p.ip.isEmpty, !sharedHost { found = all.filter { $0.ips.contains(p.ip) } }
         guard let first = found.first else {

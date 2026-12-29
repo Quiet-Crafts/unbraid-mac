@@ -44,6 +44,12 @@ nonisolated enum Redact {
     private static let moreNames: [(name: [Character], whole: Bool)] = [
         ("authorization", false), ("account_number", false), ("account_id", false), ("secret_key", false), ("secretkey", false),
         ("client_key", false), ("clientkey", false), ("access_key", false), ("accesskey", false), ("passphrase", false),
+        ("setup_key", true), ("management_url", true), ("nbsetupkey", true), ("nbprivatekey", true), ("nbmanagementurl", true), ("nbaccount", true),
+        ("nbexit", true), ("nbname", true), ("nbhost", true), ("nbsigninhost", true), ("nbsigninapp", true),
+        ("nbfilter", true), ("nbsuffixallowed", true), ("nbdns", true),
+        ("nb_setup_key", true), ("nb_private_key", true), ("nb_management_url", true), ("nb_account", true),
+        ("nb_exit", true), ("nb_name", true), ("nb_host", true), ("nb_sign_in_host", true), ("nb_sign_in_app", true),
+        ("nb_filter", true), ("nb_suffix_allowed", true), ("nb_dns", true),
         ("pt", true), ("key", true), ("pass", true), ("uuid", true),
     ].map { (Array($0.0), $0.1) }
 
@@ -51,7 +57,7 @@ nonisolated enum Redact {
     private static let key = Array("key")
     private static let invalid = Array("invalid"), port = Array("port")
     /// Names whose unquoted value, written after `:` or `=`, may hold blanks: it goes to the end of the line.
-    private static let wholeLine: [[Character]] = ["password", "passwd", "secret", "passphrase"].map { Array($0) }
+    private static let wholeLine: [[Character]] = ["password", "passwd", "secret", "passphrase", "nbname", "nb_name", "nbhost", "nb_host", "nbdns", "nb_dns"].map { Array($0) }
 
     /// One character as the text may quote it: itself, or escaped by a run of backslashes (at any depth of quoting).
     private enum Read: Equatable {
@@ -239,7 +245,7 @@ nonisolated enum Redact {
             case 92 where i == 0 || a[i - 1] != 92: break
             default: return nil
             }
-            guard let (first, _) = read(i), let c = letter(first), c == "p" || c == "a" || c == "c" || c == "s" || c == "t" || c == "k" || c == "u" else { return nil }
+            guard let (first, _) = read(i), let c = letter(first), c == "p" || c == "a" || c == "c" || c == "s" || c == "t" || c == "k" || c == "u" || c == "n" || c == "m" else { return nil }
             for name in Redact.names where name[0] == c {
                 if let j = matches(name, at: i), let v = separator(after: j) {
                     let (end, quoted) = valueEnd(v)

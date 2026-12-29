@@ -6,6 +6,9 @@
 	<array><string>$(NE_PROVIDER)</string></array>
 	<key>com.apple.developer.system-extension.install</key>
 	<true/>
+	<!-- Wi-Fi names, only for the two features that go by them; the hardened runtime needs it to ask. -->
+	<key>com.apple.security.personal-information.location</key>
+	<true/>
 	<key>keychain-access-groups</key>
 	<array>
 		<string>$(AppIdentifierPrefix)$(BUNDLE_PREFIX)</string>

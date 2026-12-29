@@ -12,6 +12,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     let stopAsked = Mutex(false)
     /// This provider's settings wait in progress (`Platform.wait`).
     let settingsWait = Mutex<CompletionWait?>(nil)
+    private var serverStartFailed = false
     private var server: LibboxCommandServer?
     private var platform: Platform?
     nonisolated(unsafe) private static var ready = false
@@ -56,6 +57,47 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let invalidConfig = home.appending(path: "config.invalid")
     /// Where sing-box's own Taildrop receiver kept files from tailnet peers, before the engine patch removed it.
     private static let taildrop = home.appending(path: "Working/Taildrop")
+    /// Where [uid]'s engine keeps the files it took (`ConfigVet.owned`), inside its working folder.
+    static func inbox(_ uid: uid_t) -> URL { home.appending(path: "Working").appending(path: Taildrop.directory(uid)) }
+    /// The users who have an inbox folder.
+    static func inboxes() -> [uid_t] {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: home.appending(path: "Working").path)) ?? []
+        return names.compactMap { name in
+            uid_t(name.dropFirst("taildrop-".count)).flatMap { Taildrop.directory($0) == name ? $0 : nil }
+        }
+    }
+    /// Every start and reload takes only what this user still shares.
+    private static func forOwner(_ checked: String, _ owner: uid_t) throws -> String {
+        let allowed = try ConfigVet.tailscaleAccount(checked).map { prepareSharing(owner, account: $0) } ?? true
+        let files = try ConfigVet.taildrop(checked, allowed: allowed && TaildropHost.choices.isOn(owner))
+        let exit = try ConfigVet.exitNode(files, allowed: allowed && ExitNodeHost.choices.isOn(owner))
+        let networks = try ConfigVet.sharedNetworks(exit, allowed: allowed ? NetworksHost.allowed(owner) : [])
+        return try ConfigVet.inbound(ConfigVet.owned(networks, by: owner), node: allowed ? InboundHost.record(owner)?.address : nil)
+    }
+
+    /// The choice came on: the gate opens if the running engine asks to receive.
+    static func armFiles() { work.async { TaildropHost.arm(owner: owner, engine: runningEngine) } }
+    /// The exit node choice came on: the gate opens if the running engine offers this Mac.
+    static func armExitNode() { work.async { ExitNodeHost.arm(owner: owner, engine: runningEngine) } }
+    static func serveStatus(_ uid: uid_t, account: String) -> String? {
+        work.sync {
+            guard owner == uid, runningEngine != nil, live?.platform?.account == account else { return nil }
+            var error: NSError?
+            let status = live?.server?.tailnetServeStatus(&error)
+            return error == nil ? status : nil
+        }
+    }
+
+    /// Account selection and changes to the list must take effect in the same order.
+    static func editServe(_ uid: uid_t, _ edit: () -> Bool) -> Bool {
+        work.sync {
+            let saved = edit()
+            if saved, owner == uid { ServeHost.arm(owner: uid, engine: runningEngine) }
+            return saved
+        }
+    }
+
+    static func armNetworks() { work.async { NetworksHost.arm(owner: owner, engine: runningEngine) } }
     /// The user whose app started the engine, and the revision of the configuration it runs (nil while a reload is
     /// under way or after one failed: the engine closes the old service first); nil while stopped. With it, under the same
     /// lock so the two are read as one, the count of engine starts, reloads and stops: a Tailscale change asked of one
@@ -86,6 +128,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     private static let seals = Mutex(0)
     static var sealCount: Int { seals.withLock { $0 } }
     static let pings = TunnelPingQueue()
+
+    /// "Pause on trusted Wi-Fi": whether the app vouches for the Wi-Fi, told to the running engine on `work`. A trust
+    /// withdrawn also resets the engine's connections, so none made directly lives on. An engine started since then never
+    /// had that trust: its new connections stay.
+    static let wifiTrust = WifiTrustBox { withdrawn in
+        let engine = running.withLock { $0.count }
+        work.async {
+            guard let server = live?.server else { return }
+            server.updateWIFIState()
+            if withdrawn, running.withLock({ $0.count }) == engine { server.resetNetwork() }
+        }
+    }
+
+    /// Whether [uid]'s running engine has rules that go by the Wi-Fi.
+    static func goesByWifi(for uid: uid_t) -> Bool {
+        work.sync { running.withLock { $0.engine?.owner == uid && $0.engine?.revision != nil } && live?.server?.needWIFIState() == true }
+    }
 
     static func canPing(_ engine: Int, for uid: uid_t) -> Bool {
         running.withLock { $0.count == engine && $0.engine?.owner == uid && $0.engine?.revision != nil }
@@ -148,7 +207,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         Self.sweepSealedTemps()
         Self.dropForgotten()
         let token = Staging.token(in: options)
-        let staged = token.flatMap { Staging.shared.take($0) }
+        let staged = token.flatMap { Staging.shared.take($0) }.flatMap { Self.letOut.allows($0.back, uid: $0.uid) ? $0 : nil }
         guard let source = staged.map({ ($0.config, $0.uid, $0.search, false) }) ?? Self.unattendedConfig() else {
             return completionHandler(Self.error(token == nil ? "Open unbraid to connect." : "The connection request expired. Try again."))
         }
@@ -190,11 +249,16 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             try Self.clearCache()
             let block = try Self.nextFakeBlock()
             let checked = try ConfigVet.fakeBlock(config, block)
-            let run = try ConfigVet.owned(checked, by: owner)
+            InboundHost.close()
+            TaildropHost.close()
+            ExitNodeHost.close()
+            NetworksHost.close()
+            ServeHost.close()
+            let run = try Self.forOwner(checked, owner)
             Self.dropLeftovers()
             let runtime = try output.prepare(run)
-            let platform = Platform(self, owner: owner, output: output)
-            platform.use(search: search ?? profileSearch)
+            let platform = Platform(self, owner: owner, account: try ConfigVet.tailscaleAccount(config) ?? "", output: output)
+            platform.use(search: search ?? profileSearch, for: run)
             let server: LibboxCommandServer = try output.native(.start) {
                 try call { LibboxNewCommandServer(platform, platform, $0) }
             }
@@ -210,12 +274,23 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             fakeBlock = block
             held = block
             current = (config, search)
+            Self.letOut.runs(staged?.back)
+            Self.wifiTrust.runs(PauseOnWifi.homePeer(config))
             Self.blockChanged = .now
             exhausted = false
             watchPool()
             // Before the start completes: the app reads it once the tunnel shows connected.
             let count = Self.running.withLock { $0.engine = (Staging.revision(config, search: search), owner); return $0.count }
+            platform.netbirdRuns(true)
             Self.fallbackRun.withLock { $0 = fallback && ConfigVet.isFallback(config) ? count : nil }
+            TaildropHost.started(count, run: run)
+            TaildropHost.arm(owner: owner, engine: count)
+            ExitNodeHost.started(count, run: run)
+            NetworksHost.started(count, run: run)
+            ServeHost.started(count, checked: config)
+            ExitNodeHost.arm(owner: owner, engine: count)
+            NetworksHost.arm(owner: owner, engine: count)
+            ServeHost.arm(owner: owner, engine: count)
             TailscaleWatch.refresh()
             // A stale copy's stand-in (`unattendedConfig`): told as such, so the app replaces it with the current setup.
             Self.staleRun.withLock { $0 = staged == nil && fallback && Self.staleSource ? count : nil }
@@ -250,13 +325,14 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         do {
             if data.first == 2 {
                 guard let asked = Staging.shared.take(String(decoding: data.dropFirst(), as: UTF8.self), for: .reset) else { throw Fail("The reset expired. Try again.") }
+                let account = asked.config == "*" ? nil : asked.config
                 // Only the asker's staged changes go: another user's start waiting meanwhile is theirs.
                 Staging.shared.clear(uid: asked.uid)
                 // Their sealed copy (it may hold the account being reset) whether or not the engine is theirs to stop.
                 let seal = Ownership.forget(asked.uid, seal: Self.seal()) ?? .keep
                 switch Ownership.reset(asked.uid, running: Self.owner) {
                 case .ownIdentity:
-                    try Self.removeIdentity(asked.uid)
+                    try Self.removeIdentity(asked.uid, account: account)
                     try Self.apply(seal, for: asked.uid)
                 case .everything:
                     // A message that reached an older provider while a newer one runs: that engine isn't this one's to stop.
@@ -268,10 +344,12 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                     // A tunnel started again meanwhile (System Settings, scutil) goes down with its engine: left up, it
                     // would route everything into nothing.
                     if wasRunning { cancelTunnelWithError(nil) }
-                    try Self.removeIdentity(asked.uid)
+                    try Self.removeIdentity(asked.uid, account: account)
                     // "tailscale": the identity an older version kept for whoever connected; nobody's now. "Working/tailscale":
                     // tsnet's folder, which older versions shared between users.
-                    for url in [Self.vault.dir.appending(path: "tailscale"), Self.home.appending(path: "Working/tailscale"), Self.taildrop] { try Self.remove(url) }
+                    if account == nil {
+                        for url in [Self.vault.dir.appending(path: "tailscale"), Self.home.appending(path: "Working/tailscale"), Self.taildrop] { try Self.remove(url) }
+                    }
                 }
                 completionHandler?(EngineAck.done)
             } else if data.first == 3 {
@@ -280,24 +358,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                 guard Self.live === self, let server, let owner = Self.owner else { throw Fail("Not running") }
                 // Checked again here, where engine changes are serialised: the owner may have changed since staging.
                 guard owner == staged.uid else { throw Fail(Ownership.otherUser) }
-                guard let output = platform?.output else { throw Fail("Not running") }
-                output.restrict(for: staged.config)
-                let config = try ConfigVet.check(staged.config)
-                guard let block = fakeBlock else { throw Fail("Not running") }
-                // On the engine's block and cache file (the block a failed move already advanced to), unless they can't
-                // be kept (`FakePool.needsNewTable`).
-                let fresh = FakePool.needsNewTable(ran: block == held, cacheBytes: try Self.cacheBytes(), refused: refused)
-                let target = fresh ? ConfigVet.nextFakeBlock(block) : block
-                let run = try ConfigVet.owned(ConfigVet.fakeBlock(config, target), by: owner)
-                if staged.persist { try Self.invalidateConfig() }
-                // A failed move stays the extension's to retry until this reload asks the engine to run.
-                if fresh { try newTable(target) }
-                // From here this reload is the app's to see through.
-                failedRotation = nil
-                try swap(run, config: config, search: staged.search, owner: owner, server: server)
-                if fresh {
-                    recordBlock(target)
-                    Log.info("fake addresses: reloaded on the next block")
+                guard Self.letOut.allows(staged.back, uid: owner) else { throw Fail("The change expired. Try again.") }
+                let config = try replace(with: staged.config, back: staged.back, search: staged.search, owner: owner, server: server) {
+                    if staged.persist { try Self.invalidateConfig() }
                 }
                 // Running but not sealed is its own answer: Connect on Demand can't start this configuration.
                 let sealed = !staged.persist || Self.persistOrStayInvalid(config, owner: owner, search: staged.search, setup: staged.setup)
@@ -306,25 +369,92 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         } catch { completionHandler?(Data(Redact.clean(error.localizedDescription).utf8)) }
     }
 
+    /// Runs [json] in place of the running engine, once checked, and returns it as checked. [first] runs right before
+    /// anything changes. [back]: see `LetOut.Hold`.
+    @discardableResult
+    private func replace(with json: String, back: String? = nil, search: String?, owner: uid_t, server: LibboxCommandServer, first: () throws -> Void) throws -> String {
+        guard let output = platform?.output else { throw Fail("Not running") }
+        output.restrict(for: json)
+        let config = try ConfigVet.check(json)
+        guard let block = fakeBlock else { throw Fail("Not running") }
+        // On the engine's block and cache file (the block a failed move already advanced to), unless they can't
+        // be kept (`FakePool.needsNewTable`).
+        let fresh = FakePool.needsNewTable(ran: block == held, cacheBytes: try Self.cacheBytes(), refused: refused)
+        let target = fresh ? ConfigVet.nextFakeBlock(block) : block
+        let run = try Self.forOwner(ConfigVet.fakeBlock(config, target), owner)
+        try first()
+        // A failed move stays the extension's to retry until this reload asks the engine to run.
+        if fresh { try newTable(target) }
+        // From here this reload is its caller's to see through.
+        failedRotation = nil
+        try swap(run, config: config, search: search, owner: owner, server: server)
+        Self.letOut.runs(back)
+        if fresh {
+            recordBlock(target)
+            Log.info("fake addresses: reloaded on the next block")
+        }
+        return config
+    }
+
     /// Runs [run] ([config] owned and on its block) in place of the running engine, and returns its count. The engine
     /// closes the old service before building the new one: a failure leaves neither running (`running` then names no
     /// revision, and the tunnel holds traffic until a reload, stop or start).
     @discardableResult
     private func swap(_ run: String, config: String, search: String?, owner: uid_t, server: LibboxCommandServer) throws -> Int {
         guard let output = platform?.output else { throw Fail(EngineOutput.Failure.reload.rawValue) }
+        InboundHost.close()
+        TaildropHost.close()
+        ExitNodeHost.close()
+        NetworksHost.close()
+        ServeHost.close()
+        // The app's word on a Wi-Fi is about one home: it ends before an engine with another one runs.
+        if PauseOnWifi.homePeer(run) != current.flatMap({ PauseOnWifi.homePeer($0.config) }) { Self.wifiTrust.runs(nil) }
+        // Also when the reload is refused and the old engine stays: it opens again for that one, never for a failed one.
+        defer {
+            TaildropHost.arm(owner: Self.owner, engine: Self.runningEngine)
+            ExitNodeHost.arm(owner: Self.owner, engine: Self.runningEngine)
+            NetworksHost.arm(owner: Self.owner, engine: Self.runningEngine)
+            ServeHost.arm(owner: Self.owner, engine: Self.runningEngine)
+            Self.wifiTrust.runs(Self.runningEngine == nil ? nil : current.flatMap { PauseOnWifi.homePeer($0.config) })
+        }
         let count = try output.runConfiguration(run, .reload, cacheRefused: { self.refused = $0 }) { runtime in
+            platform?.netbirdRuns(false)
             let count = Self.running.withLock { $0.engine?.revision = nil; $0.count += 1; return $0.count }
             // The old engine is gone only from here on: a reload refused before this point leaves its stamp.
             self.installedStamp = nil
             Self.pings.stop(engine: count - 1)
             // The new engine opens the tun again, and with it the resolver's search domain: no restart for a new one.
             // Its Tailscale identity is told again once it has read its state.
-            platform?.use(search: search ?? profileSearch)
+            // A configuration without Tailscale reads no state: only another account replaces the callbacks.
+            var server = server
+            let next = try ConfigVet.tailscaleAccount(config)
+            let account = next ?? platform?.account ?? ""
+            if serverStartFailed || TailscaleIdentity.needsNewCallbacks(current: platform?.account, retired: platform?.identityRetired == true, next: next) {
+                // The state callbacks carry no path. Give each account its own callback object,
+                // including on rollback, and retire the old one before starting the replacement.
+                let next = Platform(self, owner: owner, account: account, output: output)
+                let replacement: LibboxCommandServer = try call { LibboxNewCommandServer(next, next, $0) }
+                if !serverStartFailed { try Self.installStamps.stop(on: InstallService(server: server)) }
+                server.close()
+                platform?.close()
+                platform = next
+                self.server = replacement
+                server = replacement
+                serverStartFailed = true
+                try server.start()
+                serverStartFailed = false
+            }
+            platform?.use(search: search ?? profileSearch, for: run)
             platform?.forgetIdentity()
             try Self.installStamps.startOrReload(runtime, on: InstallService(server: server))
             return count
         }
         Self.running.withLock { $0.engine = (Staging.revision(config, search: search), owner) }
+        platform?.netbirdRuns(true)
+        TaildropHost.started(count, run: run)
+        ExitNodeHost.started(count, run: run)
+        NetworksHost.started(count, run: run)
+        ServeHost.started(count, checked: config)
         current = (config, search)
         held = fakeBlock
         refused = false
@@ -388,7 +518,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         Self.blockChanged = .now
         exhausted = false
         do {
-            let run = try ConfigVet.owned(ConfigVet.fakeBlock(current.config, next), by: owner)
+            let run = try Self.forOwner(ConfigVet.fakeBlock(current.config, next), owner)
             try newTable(next)
             do {
                 let count = try swap(run, config: current.config, search: current.search, owner: owner, server: server)
@@ -415,7 +545,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
             target = ConfigVet.nextFakeBlock(block)
             guard (try? newTable(target)) != nil else { return }
         }
-        guard let run = try? ConfigVet.owned(ConfigVet.fakeBlock(current.config, target), by: owner),
+        guard let run = try? Self.forOwner(ConfigVet.fakeBlock(current.config, target), owner),
               let count = try? swap(run, config: current.config, search: current.search, owner: owner, server: server) else { return }
         Self.fallbackRun.withLock { if $0 == replaced { $0 = count } }
         Self.staleRun.withLock { if $0 == replaced { $0 = count } }
@@ -443,16 +573,39 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         nonisolated(unsafe) let completionHandler = completionHandler
-        work.async { self.server?.pause(); completionHandler() }
+        Self.wifiTrust.sleep()
+        NetworksHost.sleep()
+        ServeHost.sleep()
+        work.async { self.platform?.prepareForSleep(); self.server?.pause(); completionHandler() }
     }
-    override func wake() { work.async { self.server?.wake() } }
+    override func wake() {
+        // Before the engine goes on: whatever is vouched for now is vouched for anew.
+        Self.wifiTrust.wake()
+        NetworksHost.changed()
+        work.async {
+            ServeHost.wake(owner: Self.owner, engine: Self.runningEngine)
+            self.server?.wake()
+            self.platform?.networkWoke()
+        }
+    }
 
     private func stop() {
+        platform?.netbirdRuns(false)
+        // A newer provider's engine runs (see `live`): its gates, owner, cache and files stay.
+        let mine = Self.live == nil || Self.live === self
+        if mine {
+            InboundHost.close()
+            TaildropHost.close()
+            ExitNodeHost.close()
+            NetworksHost.close()
+            ServeHost.stopped()
+        }
         installedStamp = nil
         if Self.live === self { Self.pings.stop(engine: Self.engine) }
         if let server { try? Self.installStamps.stop(on: InstallService(server: server)) }
         server?.close()
         server = nil
+        serverStartFailed = false
         platform?.close()
         platform = nil
         fakeBlock = nil
@@ -462,9 +615,11 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         failedRotation = nil
         pool?.cancel()
         pool = nil
-        // A newer provider's engine runs (see `live`): its owner, cache and files stay.
-        guard Self.live == nil || Self.live === self else { return }
+        guard mine else { return }
+        Self.letOut.runs(nil)
         Self.live = nil
+        Self.wifiTrust.wake()
+        Self.wifiTrust.runs(nil)
         Self.running.withLock { $0 = (nil, $0.count + 1, nil) }
         // The engine's cache names every domain looked up: it never outlives a connection.
         do { try Self.clearCache() } catch { Log.error("cache cleanup", error: error) }
@@ -571,6 +726,89 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         }
     }
 
+    /// The engine finds its own endpoint in use, so a slow call never holds the engine's queue: the answer counts only
+    /// if the engine asked for ran before and after it.
+    static func withNetbirdEngine<T>(_ asked: Int, for uid: uid_t, _ read: () -> T?) -> T? {
+        guard canPing(asked, for: uid) else { return nil }
+        let answer = read()
+        return canPing(asked, for: uid) ? answer : nil
+    }
+
+    /// Opens the way in for [uid] (`InboundHost`), if the engine still runs what the app judged and everything saved
+    /// fits what it reports. [arm] was taken when the request arrived, so an Off that came since wins.
+    static func openInbound(_ asked: Inbound.Open, for uid: uid_t) -> Inbound.Held.Hold? {
+        work.sync {
+            // The number first: any close from here on wins. An Off before it is refused by its moment.
+            let arm = LibboxNextTailnetInboundArm()
+            let (engine, count) = running.withLock { ($0.engine, $0.count) }
+            guard engine?.owner == uid, engine?.revision == asked.revision, let server = live?.server, let rules = Inbound.Rules(asked.policy),
+                  let record = InboundHost.record(uid), let node = InboundHost.node(uid, engine: count),
+                  let sealed = Platform.sealedIdentity(for: uid, engine: count, node: node.stableID), record.node == sealed.id,
+                  record.address != nil, record.address == node.ipv4 else { return nil }
+            let instance = server.tailnetInboundInstance()
+            guard instance != 0, InboundHost.opens(uid, at: asked.at) else { return nil }
+            let what = Inbound.Held.What(owner: uid, revision: asked.revision, policy: asked.policy, instance: instance,
+                                         stableID: node.stableID, userID: node.userID, addresses: node.addresses)
+            // The app quit and is back: still open, for the same.
+            if let hold = InboundHost.takeOver(what) { return hold }
+            // Before the engine opens: its first question can come at once.
+            let hold = InboundHost.willOpen(arm, what, rules: rules)
+            let opened = server.openTailnetInbound(arm, instance: instance, stableID: node.stableID, userID: node.userID,
+                                                   addresses: StringList(node.addresses))
+            if !opened { _ = InboundHost.sessionEnded(hold) }
+            return opened ? hold : nil
+        }
+    }
+
+    /// The app's connection with [hold] ended. In turn with `openInbound`, so the end of an older connection never
+    /// spoils a newer opening.
+    static func inboundSessionEnded(_ hold: Inbound.Held.Hold) {
+        work.async {
+            guard InboundHost.sessionEnded(hold) else { return }
+            // By the clock, so a sleeping Mac doesn't stretch it.
+            work.asyncAfter(wallDeadline: .now() + .seconds(Int(Inbound.Held.comeBack.components.seconds))) { InboundHost.lastCall(hold) }
+        }
+    }
+
+    /// What is let out for a Tailscale or NetBird sign-in. On `work`.
+    nonisolated(unsafe) private static var letOut = LetOut.Hold()
+
+    /// [uid]'s app is about to let a browser connect directly while a Tailscale sign-in waits.
+    static func letOut(_ id: UUID, for uid: uid_t) -> Bool {
+        work.sync {
+            guard live != nil, owner == uid, letOut.begin(id, uid: uid) else { return false }
+            // The app ends it itself at the limit; half a minute awake later, it is the extension's.
+            work.asyncAfter(wallDeadline: .now() + .seconds(LetOut.limit)) {
+                work.asyncAfter(deadline: .now() + .seconds(30)) { endLetOut(id) }
+            }
+            return true
+        }
+    }
+
+    /// The app's connection [id] ended: it put the browser back, or it quit or couldn't.
+    static func letOutEnds(_ id: UUID) { work.async { endLetOut(id) } }
+
+    private static func endLetOut(_ id: UUID) { if letOut.end(id) { live?.putBrowserBack() } }
+
+    /// Runs the rules without the exception, if the ones that run have it.
+    private func putBrowserBack() {
+        guard let back = Self.letOut.back, Self.letOut.grant == nil, Self.live === self, let server, let owner = Self.owner, let current else { return }
+        if let engine = Self.runningEngine {
+            do {
+                try replace(with: back, search: current.search, owner: owner, server: server) {}
+                return Log.info("sign-in browser: back on its route")
+            } catch {
+                Log.error("sign-in browser", error: error)
+                // Refused, and the engine still runs with the browser out.
+                if Self.runningEngine != nil { return work.asyncAfter(deadline: .now() + .seconds(30)) { [weak self] in self?.putBrowserBack() } }
+                failedRotation = engine
+            }
+        }
+        // Down, its traffic held by the tunnel: what a check of the pool tries again is without the exception.
+        self.current = (back, current.search)
+        Self.letOut.runs(nil)
+    }
+
     /// Runs a Tailscale logout's check and request (see `logouts`).
     static func loggingOut<T>(_ logout: () -> T) -> T { logouts.withLock(logout) }
 
@@ -655,7 +893,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
     }
 
     /// Check and erase between engine changes. A full reset also withdraws the seal and can stop the tunnel.
-    static func resetUnusedIdentity(_ uid: uid_t, engine: Int, epoch: Int, before deadline: UInt64) -> Bool {
+    static func resetUnusedIdentity(_ uid: uid_t, account: String, engine: Int, epoch: Int, before deadline: UInt64) -> Bool {
         work.sync {
             guard DispatchTime.now().uptimeNanoseconds < deadline,
                   Ownership.mayResetUnusedIdentity(uid, running: owner, engine: (engine, runningEngine),
@@ -663,26 +901,51 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
                                                    sealed: { try vault.open("config") }),
                   DispatchTime.now().uptimeNanoseconds < deadline else { return false }
             Staging.shared.clear(uid: uid)
-            do { try removeIdentity(uid); return true } catch { return false }
+            // A call that still uses the engine before this one keeps it open past the reload, and it may save its state yet.
+            if live?.platform?.account == account { live?.platform?.retireIdentity() }
+            do { try removeIdentity(uid, account: account); return true } catch { return false }
         }
     }
 
     /// A reset by [uid] while another user's engine runs removes only [uid]'s own Tailscale identity, which isn't in use.
     /// False when no other user's engine runs: the reset then goes to the tunnel, which may stop the engine.
-    static func resetIdentity(_ uid: uid_t) throws -> Bool {
+    static func resetIdentity(_ uid: uid_t, account: String?) throws -> Bool {
         try work.sync {
             guard !Ownership.mayStage(uid, running: owner) else { return false }
             Staging.shared.clear(uid: uid)
-            try removeIdentity(uid)
+            try removeIdentity(uid, account: account)
             try apply(Ownership.forget(uid, seal: seal()) ?? .keep, for: uid)
             return true
         }
     }
 
-    /// The user's node identity, and tsnet's own files (tailnet lock state, certificates) kept beside the engine's.
-    private static func removeIdentity(_ uid: uid_t) throws {
-        try remove(vault.dir.appending(path: Platform.tailscaleState(uid)))
-        try remove(home.appending(path: "Working").appending(path: ConfigVet.tailscaleDirectory(uid)))
+    static func selectSharingAccount(_ uid: uid_t, account: String) -> Bool {
+        work.sync { prepareSharing(uid, account: account) }
+    }
+
+    private static func prepareSharing(_ uid: uid_t, account: String) -> Bool {
+        let ready = vault.prepareSharing(uid, account: account) { try stopSharing(uid) }
+        if !ready { Log.error("Sharing could not be reset for the selected account") }
+        return ready
+    }
+
+    private static func stopSharing(_ uid: uid_t) throws {
+        let inbound = InboundHost.turnOff(uid, at: DispatchTime.now().uptimeNanoseconds)
+        let files = TaildropHost.turnOff(uid), exit = ExitNodeHost.turnOff(uid), networks = NetworksHost.turnOff(uid)
+        let serve = ServeHost.turnOff(uid)
+        guard inbound, files, exit, networks, serve else { throw Fail("Could not stop sharing") }
+    }
+
+    private static func removeIdentity(_ uid: uid_t, account: String?) throws {
+        try vault.removeSharing(uid, account: account) { try stopSharing(uid) }
+        do {
+            for dir in [vault.dir, home.appending(path: "Working")] where FileManager.default.fileExists(atPath: dir.path) {
+                for name in try FileManager.default.contentsOfDirectory(atPath: dir.path)
+                    where ConfigVet.matchesState(name, uid: uid, account: account) {
+                    try remove(dir.appending(path: name))
+                }
+            }
+        } catch { throw Fail("Could not delete Tailscale data") }
         sweepSealedTemps()
     }
 
@@ -806,7 +1069,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
 
     private static func remove(_ url: URL) throws {
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
-        guard !FileManager.default.fileExists(atPath: url.path) else { throw Fail("Could not delete \(url.lastPathComponent)") }
+        guard !FileManager.default.fileExists(atPath: url.path) else { throw Fail("Could not delete saved data") }
     }
 
     private static var fakeCounter: URL { home.appending(path: "fake-ip-block") }
@@ -870,6 +1133,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider, @unchecked Sendable {
         dropReports()
         var error: NSError?
         LibboxSetup(o, &error)
+        InboundHost.install()
+        ServeHost.install()
+        TaildropHost.install()
         #if !DEBUG
         dropReports()
         #endif

@@ -987,6 +987,26 @@ final class LinkPickerTests: XCTestCase {
         XCTAssertFalse(LinkPicker.needsInterim(from: changed, to: old))
     }
 
+    func testLocalNetworkHomeSubnetsAndSuffixNeedInterimWithoutSites() {
+        let s = setup(route("v"), route("wait", "DE"))
+        var lanOff = s; lanOff.prefs.lan = false
+        XCTAssertTrue(LinkPicker.needsInterim(from: s, to: lanOff))
+        XCTAssertFalse(LinkPicker.needsInterim(from: lanOff, to: s))
+        let home = Setup(routes: s.routes, defaultRoute: s.defaultRoute, apps: s.apps, home: Home(tailscale: true))
+        var withSubnet = home; withSubnet.home.subnets = ["10.0.0.0/8", "192.168.1.0/24"]
+        XCTAssertTrue(LinkPicker.needsInterim(from: home, to: withSubnet))
+        var reordered = withSubnet; reordered.home.subnets = ["192.168.1.0/24", "10.0.0.0/8"]
+        XCTAssertFalse(LinkPicker.needsInterim(from: withSubnet, to: reordered))
+        var off = withSubnet; off.home.tailscale = false
+        XCTAssertTrue(LinkPicker.needsInterim(from: withSubnet, to: off))
+        XCTAssertTrue(LinkPicker.needsInterim(from: off, to: withSubnet))
+        var accepted = home; accepted.home.tsControlUrl = "https://hs.example"; accepted.home.tsSuffix = "corp.example"; accepted.home.tsSuffixConfirmed = true
+        XCTAssertTrue(LinkPicker.needsInterim(from: home, to: accepted))
+        XCTAssertTrue(LinkPicker.needsInterim(from: accepted, to: home))
+        XCTAssertFalse(LinkPicker.needsInterim(from: accepted, to: accepted))
+        XCTAssertTrue(LinkPicker.needsInterim(from: home, to: home, suffixes: (nil, "tail.example")))
+    }
+
     func testAddingALocalDNSRuleNeedsInterimAndRestricts() {
         let old = Setup()
         var new = old
@@ -1377,6 +1397,83 @@ final class LinkPickerTests: XCTestCase {
 }
 
 extension LinkPickerTests {
+    func testLastRemovedNordPinIsBlockedInRecovery() async throws {
+        let pin = Server(name: "Example", host: "one.example.org", ip: "192.0.2.1", publicKey: "pub", load: 0)
+        let route = Route(id: "pin", loc: Location(provider: "nord", pinned: pin))
+        let s = setup(route)
+        let accounts = ["nord": "acc"]
+        let provider = Fake(best: [], missingPin: true, id: "nord")
+        let picked = try await LinkPicker.pick(s, keep: [:], applied: s, appliedAccounts: accounts, accounts: accounts,
+            last: [LinkPicker.cacheKey(route, account: "acc"): link(pin)]) { _ in provider }
+        XCTAssertTrue(LinkPicker.nothingRuns(picked.blocked, active: 1))
+        XCTAssertEqual(picked.blocked, [route.id: .noLongerOffered(pin.name)])
+        var gone = LinkPicker.RemovedPins()
+        gone.remember(picked.blocked, setup: s, accounts: accounts)
+        var previous = Compiler.Input(setup: s, links: [route.id: link(pin)], apps: [:], selfPattern: "^unbraid$")
+        XCTAssertTrue(gone.appliedRemovedPins(in: previous))
+        XCTAssertEqual(gone.holdRemovedPins(in: &previous), picked.blocked)
+        XCTAssertEqual(previous.blocked, [route.id])
+        XCTAssertTrue(previous.links.isEmpty)
+        XCTAssertFalse(gone.appliedRemovedPins(in: previous))
+        let config = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Compiler.compile(previous).utf8)) as? [String: Any])
+        let routing = try XCTUnwrap(config["route"] as? [String: Any])
+        let rules = try XCTUnwrap(routing["rules"] as? [[String: Any]])
+        XCTAssertTrue(rules.contains { $0 as NSDictionary == ["action": "reject", "no_drop": true] as NSDictionary })
+    }
+
+    func testEmptyNordRecommendationsReuseOnlyTheSameAccountsStandardTunnel() async throws {
+        let blob = JSON.encode(Nord.Account(token: "t", key: ProviderFixtures.priv))
+        let other = JSON.encode(Nord.Account(token: "other", key: ProviderFixtures.priv))
+        let calls = OSAllocatedUnfairLock(initialState: [Int]())
+        var provider = Nord()
+        provider.recommend = { _, limit, _ in calls.withLock { $0.append(limit) }; return [] }
+        let last = link(Server(name: "Example", host: "one.example.org", ip: "192.0.2.1", publicKey: ProviderFixtures.key2, load: 0))
+        for (group, savedAccount, reuses) in [(nil, blob, true), ("legacy_standard", blob, true), (nil, other, false), ("legacy_p2p", blob, false)] as [(String?, String, Bool)] {
+            let route = Route(id: "nord", loc: Location(provider: "nord", group: group))
+            calls.withLock { $0.removeAll() }
+            let picked = try await LinkPicker.pick(setup(route), keep: [:], applied: nil, appliedAccounts: [:], accounts: ["nord": blob],
+                last: [LinkPicker.cacheKey(route, account: savedAccount): last]) { _ in provider }
+            XCTAssertEqual(calls.withLock { $0 }, savedAccount == blob ? [10, 3] : [3])
+            if reuses {
+                XCTAssertEqual(picked.links[route.id]?.server, last.server)
+                XCTAssertNil(picked.blocked[route.id])
+            } else {
+                XCTAssertNil(picked.links[route.id])
+                let suffix = group == nil ? "" : " in this group. Choose another location"
+                XCTAssertEqual(picked.blocked[route.id], .unreachable("No NordVPN server for \(route.loc.label)\(suffix)"))
+            }
+        }
+    }
+
+    func testNordPinCacheRequiresTheRequestedHost() async throws {
+        let a = Server(name: "One", host: "one.example.org", ip: "192.0.2.1", publicKey: "one", load: 0)
+        let b = Server(name: "Two", host: "two.example.org", ip: a.ip, publicKey: "two", load: 0)
+        let first = Route(id: "first", loc: Location(provider: "nord", countryCode: "NL", pinned: a))
+        let second = Route(id: "second", loc: Location(provider: "nord", countryCode: "NL", pinned: b))
+        let firstKey = LinkPicker.cacheKey(first, account: "acc"), secondKey = LinkPicker.cacheKey(second, account: "acc")
+        XCTAssertNotEqual(firstKey, secondKey)
+        for offline in [false, true] {
+            let provider = Fake(best: [], online: false, id: "nord")
+            for key in Set([firstKey, secondKey]) {
+                let picked = try await LinkPicker.pick(setup(second), keep: [:], applied: nil, appliedAccounts: [:], accounts: ["nord": "acc"],
+                    last: [key: link(a)], offline: offline) { _ in provider }
+                XCTAssertNil(picked.links[second.id])
+                XCTAssertNotNil(picked.blocked[second.id])
+            }
+        }
+    }
+
+    func testNordGroupLookupFailureKeepsItsMessage() async throws {
+        let pin = Server(name: "Example", host: "one.example.org", ip: "192.0.2.1", publicKey: "pub", load: 0)
+        let route = Route(id: "pin", loc: Location(provider: "nord", group: Nord.dedicatedIp, pinned: pin))
+        let blob = JSON.encode(Nord.Account(token: "t", key: ProviderFixtures.priv))
+        var provider = Nord()
+        provider.dedicatedApi = { _, _ in throw URLError(.timedOut) }
+        let picked = try await LinkPicker.pick(setup(route), keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["nord": blob], last: [:]) { _ in provider }
+        XCTAssertEqual(picked.blocked[route.id], .unreachable("Can't check Example in this server group. Try again later"))
+    }
+
     func testProviderSettingsAndOldCache() throws {
         let server = Server(name: "x", host: "x", ip: "198.51.100.1", publicKey: "key", load: 0)
         let peer = WgPeer(name: "x", privateKey: "k", address: ["10.0.0.2/32"], publicKey: "key", endpoint: "198.51.100.1:51820", allowedIps: ["0.0.0.0/0"])
@@ -1490,6 +1587,30 @@ extension LinkPickerTests {
         XCTAssertNotEqual(Compiler.linkKey(provider, effective["p"]!), Compiler.linkKey(imported, effective["i"]!))
     }
 
+    func testViaFitsTheExitMtuToItsEntryTunnel() {
+        let server = Server(name: "x", host: "x", ip: "198.51.100.1", publicKey: "key", load: 0)
+        let peer = WgPeer(name: "x", privateKey: "k", address: ["10.0.0.2/32"], publicKey: "key", endpoint: "198.51.100.1:51820", allowedIps: ["0.0.0.0/0"])
+        let entry = Route(id: "in", loc: Location(provider: "mullvad"))
+        let exit = Route(id: "out", loc: Location(provider: "mullvad"), via: "in")
+        var setup = Setup(routes: [entry, exit], defaultRoute: "out")
+        setup.opts["mullvad"] = ["mtu": "1400"]
+        let links: [String: Link] = ["in": .wg(server, peer), "out": .wg(server, peer)]
+        func mtu(_ id: String, _ links: [String: Link] = links) -> Int? {
+            guard case .wg(_, let p, _, _)? = LinkPicker.ported(setup, links, step: [:])[id] else { return nil }
+            return p.mtu
+        }
+        XCTAssertEqual(mtu("in"), 1400)
+        XCTAssertEqual(mtu("out"), 1320)
+        XCTAssertEqual(mtu("out", ["out": links["out"]!]), 1200)
+        // A restored entry's impossible size never becomes the exit's.
+        setup.routes[0] = Route(id: "in", wg: peer)
+        for wrong in [Int.min, 0, 80] {
+            var entryPeer = peer
+            entryPeer.mtu = wrong
+            XCTAssertEqual(mtu("out", ["in": .wg(server, entryPeer), "out": .wg(server, peer)]), 1200)
+        }
+    }
+
     func testBlockingMigrationPreservesOldDefaultsAndOverrides() throws {
         for nord in [true, false] {
             for custom in [false, true] {
@@ -1567,8 +1688,8 @@ final class ViaTests: XCTestCase {
     }
 
     private func pick(_ s: Setup, offline: Bool = false, last: [String: Link] = [:], keep: [String: Link] = [:], applied: Setup? = nil,
-                      providers: @escaping (String) -> (any Provider)? = { _ in nil }) async throws -> LinkPicker.Result {
-        try await LinkPicker.pick(s, keep: keep, applied: applied, appliedAccounts: [:], accounts: ["fake": "acc", "ivpn": "acc", "pia": "acc"], last: last, offline: offline, providers: providers)
+                      appliedAccounts: [String: String] = [:], providers: @escaping (String) -> (any Provider)? = { _ in nil }) async throws -> LinkPicker.Result {
+        try await LinkPicker.pick(s, keep: keep, applied: applied, appliedAccounts: appliedAccounts, accounts: ["fake": "acc", "ivpn": "acc", "pia": "acc"], last: last, offline: offline, providers: providers)
     }
 
     private func text(_ b: LinkPicker.Blocked?) -> String { b?.text ?? "" }
@@ -1633,6 +1754,62 @@ final class ViaTests: XCTestCase {
         XCTAssertNil(s.viaProblem(s.routes[1]))
         s.routes[1].loc.proto = "openvpn_udp"
         XCTAssertTrue(try XCTUnwrap(s.viaProblem(s.routes[1])).contains("WireGuard"))
+    }
+
+    func testAChangeOfAViaThatWouldStopAnotherRouteIsRefused() {
+        let a = own("a", "203.0.113.5:51820"), b = own("b", "203.0.113.9:51820", via: "a"), c = own("c", "203.0.113.7:51820")
+        let s = setup([a, b, c], apps: ["app.b": "b"], defaultRoute: "b")
+        var saved = s
+        saved.profiles = [Profile(name: "Away", defaultRoute: "b", apps: ["com.x": "b"])]
+        for old in [s, saved] {
+            var why: String?
+            XCTAssertEqual(old.withVia("a", "c", native: false) { why = $0 }, old)
+            var broken = old
+            broken.routes[0].via = "c"
+            XCTAssertEqual(why, broken.viaProblem(broken.route("b")!))
+            XCTAssertTrue(why?.contains("straight to its server only") == true)
+            XCTAssertNil(old.withVia("b", nil) { XCTFail($0) }.route("b")?.via)
+        }
+        let field = ViaField(ViaChoice(entry: "c"), setup: s, pending: s.route("a"))
+        XCTAssertEqual(field.problem, "b can go through a route that goes straight to its server only")
+    }
+
+    /// Every route that goes through the edited one counts, not only the first.
+    func testAnEditOfAnEntryIsCheckedForEveryRouteThroughIt() {
+        let entry = Route(id: "in", loc: Location(provider: "ivpn"))
+        let imported = own("own", "203.0.113.9:51820", via: "in")
+        let native = Route(id: "one", loc: Location(provider: "ivpn"), via: "in", viaNative: true)
+        for routes in [[entry, imported, native], [entry, native, imported]] {
+            let s = setup(routes, apps: ["app.b": "own"], defaultRoute: "one")
+            XCTAssertNil(s.viaProblem(native)); XCTAssertNil(s.viaProblem(imported))
+            var why: String?
+            let next = entry.changingLocation(to: Location(provider: "mullvad"))
+            XCTAssertEqual(s.withRoute(next) { why = $0 }, s)
+            XCTAssertNotNil(why)
+        }
+    }
+
+    func testViaRefusesANamedExitButCanAlwaysBeCleared() {
+        let a = own("a", "203.0.113.5:51820"), named = own("b", "vpn.example.org:51820")
+        let s = setup([a, named], defaultRoute: named.id)
+        var why: String?
+        XCTAssertEqual(s.withVia("b", "a", native: false) { why = $0 }, s)
+        var bad = named
+        bad.via = "a"
+        XCTAssertEqual(why, s.viaProblem(bad))
+        var saved = s
+        saved.routes[1].via = "a"
+        XCTAssertNil(saved.withVia("b", nil, native: false) { XCTFail($0) }.route("b")?.via)
+    }
+
+    func testASecondTailscaleExitRouteIsBlockedNotTheWholeVPN() async throws {
+        let a = Route(id: "a", tsExit: "100.64.0.1", tsName: "first")
+        let b = Route(id: "b", tsExit: "100.64.0.2", tsName: "second")
+        let s = Setup(routes: [a, b], defaultRoute: a.id, apps: ["app.b": b.id])
+        let result = try await pick(s, offline: true) { _ in nil }
+        XCTAssertNotNil(result.links["a"])
+        XCTAssertNil(result.links["b"])
+        XCTAssertEqual(result.blocked["b"], .otherExit("Tailscale uses one exit node at a time, now the one of first. Choose the same node for second"))
     }
 
     func testWhyAMultiHopCantBeUsed() throws {
@@ -1893,14 +2070,50 @@ final class ViaTests: XCTestCase {
         XCTAssertNil(plain.hopEntry)
         XCTAssertEqual(plain.endpoint, "93.184.2.2:51820")
         XCTAssertTrue(r.blocked.isEmpty)
-        // A kept multi-hop tunnel is not reused, and the offline pass has nothing for it: it waits.
-        let kept = try await pick(s, offline: true, keep: ["x": r.links["x"]!], applied: s) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
-        XCTAssertNil(kept.links["x"])
-        XCTAssertEqual(kept.blocked["x"], .waiting)
-        // Nor a cached one.
+        // Kept as it runs while nothing about it changed, though its entry has no tunnel of its own; not saved as a fallback.
+        var edited = s; edited.favorites = [Location(provider: "ivpn", countryCode: "FR")]
+        let kept = try await pick(edited, offline: true, keep: ["x": r.links["x"]!], applied: s, appliedAccounts: ["ivpn": "acc"]) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
+        XCTAssertEqual(kept.links["x"], r.links["x"])
+        XCTAssertTrue(kept.remember.isEmpty)
+        // Another entry place, or two tunnels instead: never the old path.
+        var moved = s; moved.routes[0].loc.pinned = nil
+        var two = s; two.routes[1].viaNative = false
+        for changed in [moved, two] {
+            let next = try await pick(changed, offline: true, keep: ["x": r.links["x"]!], applied: s, appliedAccounts: ["ivpn": "acc"]) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
+            XCTAssertNil(next.links["x"])
+            XCTAssertNotNil(next.blocked["x"])
+        }
+        // Never cached.
         let cached = try await pick(s, offline: true, last: r.remember) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
         XCTAssertNil(cached.links["x"], "the plain exit is cached, and the entry's server is only asked for online")
         XCTAssertEqual(cached.blocked["x"], .waiting)
+    }
+
+    func testAKeptMultiHopFollowsItsEntrysOwnTunnel() async throws {
+        var s = hop()
+        s.apps["app"] = "e"
+        let fake = Fake(best: [entryServer], hop: 2049, id: "ivpn")
+        let first = try await pick(s) { _ in fake }
+        let other = Server(name: "ch2", host: "ch2.example", ip: "93.184.1.7", publicKey: viaOtherKey, load: 0)
+        var keep = first.links
+        keep["e"] = link(other)
+        let next = try await pick(s, offline: true, keep: keep, applied: s, appliedAccounts: ["ivpn": "acc"]) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
+        guard case .wg(_, let moved, _, _)? = next.links["x"] else { return XCTFail("\(next.blocked)") }
+        XCTAssertEqual(moved.hopEntry, "93.184.1.7")
+        XCTAssertEqual(moved.endpoint, "93.184.1.7:2049")
+        // The entry's own tunnel can't be made right now: the running multi-hop doesn't need it.
+        keep["e"] = nil
+        let alone = try await pick(s, offline: true, keep: keep, applied: s, appliedAccounts: ["ivpn": "acc"]) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
+        XCTAssertNil(alone.links["e"])
+        XCTAssertNotNil(alone.blocked["e"])
+        XCTAssertEqual(alone.links["x"], first.links["x"])
+        // The same when the provider was asked and didn't answer.
+        let down = try await pick(s, keep: keep, applied: s, appliedAccounts: ["ivpn": "acc"]) { _ in Fake(best: [], online: false, hop: 2049, id: "ivpn") }
+        XCTAssertNotNil(down.blocked["e"])
+        XCTAssertEqual(down.links["x"], first.links["x"], "\(down.blocked)")
+        // Another account or client key never keeps it.
+        let changed = try await pick(s, offline: true, keep: keep, applied: s, appliedAccounts: ["ivpn": "another"]) { _ in Fake(best: [], failIfCalled: true, id: "ivpn") }
+        XCTAssertNil(changed.links["x"])
     }
 
     func testAMultiHopNeedsTwoCountriesAndAPortAndTwoServers() async throws {
@@ -2031,5 +2244,332 @@ final class ViaChoiceTests: XCTestCase {
         var t = Setup(routes: [two, Route(id: "entry")], defaultRoute: "entry")
         t.addImported("exit", id: "unused", signedIn: ["nord"]) { _ in }
         XCTAssertEqual(t.route("exit")?.via, "entry")
+    }
+}
+
+extension LinkPickerTests {
+    func testNetbirdExitNeedsNoProviderAndAReportedRemovalBlocksIt() async throws {
+        let a = Route(id: "first", nbExit: "peer-1")
+        let b = Route(id: "second", nbExit: "peer-2")
+        var s = Setup(routes: [a, b], defaultRoute: b.id, apps: ["first": a.id])
+        s.home.nbManagementUrl = "https://management.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        let picked = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: [:], last: [:]) { id in
+            XCTFail("Unexpected provider lookup: \(id)")
+            return nil
+        }
+        XCTAssertTrue(picked.links.isEmpty)
+        XCTAssertEqual(Set(picked.blocked.keys), [a.id])
+        XCTAssertEqual(picked.blocked[a.id], .otherExit("NetBird uses one exit node at a time, now the one of \(b.name). Choose the same node for \(a.name)"))
+        var retry = RouteRetry<Int>()
+        retry.update(picked.blocked, setup: s, removedPins: .init(), revision: 1, attempted: [], now: Date())
+        XCTAssertTrue(retry.dates.isEmpty)
+        let gone = try await LinkPicker.pick(s, keep: [:], applied: nil, appliedAccounts: [:], accounts: [:], last: [:],
+                                             offeredNetbirdExits: ["peer-1"]) { _ in nil }
+        XCTAssertEqual(Set(gone.blocked.keys), [a.id, b.id])
+        XCTAssertEqual(gone.blocked[b.id], .noLongerOffered(b.name))
+        var via = b
+        via.via = a.id
+        XCTAssertNotNil(s.viaProblem(via))
+        XCTAssertFalse(RouteHealth.offersInternetCheck(b))
+    }
+
+    func testChangingWhoAnswersDeviceNamesNeverWaitsForAProvider() {
+        let s = Setup(routes: [.init(id: "v", loc: .init(provider: "nord"))], defaultRoute: "v")
+        var allowed = s
+        allowed.home.nbSuffixAllowed = "mesh.example.org"
+        XCTAssertTrue(LinkPicker.needsInterim(from: s, to: allowed))
+        XCTAssertTrue(LinkPicker.needsInterim(from: allowed, to: s))
+        XCTAssertFalse(LinkPicker.needsInterim(from: allowed, to: allowed))
+    }
+
+    func testTemporaryNetbirdRoutesCannotUseADifferentExit() {
+        let a = Route(id: "first", nbExit: "peer-1")
+        let b = Route(id: "second", nbExit: "peer-2")
+        let c = Route(id: "same", nbExit: "peer-1")
+        for defaultRoute in [DIRECT, a.id] {
+            let s = Setup(routes: [a, b, c], defaultRoute: defaultRoute)
+            let picked = TestingRoutes.choose([a.id, b.id, c.id], setup: s) { _ in nil }
+            XCTAssertEqual(picked.routes, defaultRoute == DIRECT ? [a.id, c.id] : [c.id])
+            XCTAssertEqual(picked.errors[b.id], "NetBird uses one exit node at a time, and another route uses it.")
+        }
+    }
+
+    /// Tailscale has one exit node at a time too: a route moved to a second one is refused, not accepted and then blocked.
+    func testAnAcceptedRouteEditCannotIntroduceATailscaleExitClash() {
+        let a = Route(id: "first", tsExit: "100.64.0.1")
+        let b = Route(id: "second", tsExit: "100.64.0.1")
+        let s = Setup(routes: [a, b], defaultRoute: a.id, apps: ["app": b.id])
+        var other = b
+        other.tsExit = "100.64.0.2"
+        var refusal: String?
+        XCTAssertEqual(s.withRoute(other) { refusal = $0 }, s)
+        XCTAssertEqual(refusal, "Tailscale uses one exit node at a time. Choose the same node for every Tailscale route in a profile.")
+        // A clash the setup already holds stays editable.
+        var held = s
+        held.routes[1] = other
+        var renamed = other
+        renamed.tsName = "second node"
+        XCTAssertEqual(held.withRoute(renamed) { XCTFail($0) }.route(b.id)?.tsName, "second node")
+    }
+
+    /// Giving an app, a website or the default a saved route on another exit node clashes; leaving one, or a change
+    /// beside a clash already held, doesn't.
+    func testAssigningASecondExitNodeClashesAndLeavingItDoesNot() {
+        let nodes: [(String, WritableKeyPath<Route, String?>)] = [("Tailscale", \.tsExit), ("NetBird", \.nbExit)]
+        for (name, node) in nodes {
+            var a = Route(id: "first"), b = Route(id: "second")
+            a[keyPath: node] = "100.64.0.1"; b[keyPath: node] = "100.64.0.2"
+            let s = Setup(routes: [a, b], defaultRoute: DIRECT, apps: ["one": a.id])
+            var app = s; app.apps["two"] = b.id
+            var site = s; site.sites["example.org"] = b.id
+            var byDefault = s; byDefault.defaultRoute = b.id
+            for next in [app, site, byDefault] { XCTAssertEqual(next.newExitClash(s), name) }
+            var same = s; same.apps["two"] = a.id
+            var moved = s; moved.apps["one"] = b.id
+            var beside = app; beside.apps["three"] = DIRECT
+            XCTAssertNil(same.newExitClash(s))
+            XCTAssertNil(moved.newExitClash(s))
+            XCTAssertNil(beside.newExitClash(app))
+            XCTAssertNil(s.newExitClash(app))
+        }
+    }
+
+    /// "Block from your home network too" turned on: the running rules still let blocked apps reach the home network, so
+    /// the new ones go in before a provider that is slow to answer.
+    func testBlockingTheHomeNetworkTooDoesNotWaitForAProvider() {
+        var internet = Setup(routes: [Route(id: "nl")], defaultRoute: "nl", apps: ["app": BLOCK])
+        internet.prefs.lan = true
+        internet.prefs.killLevel = .internet
+        var home = internet
+        home.prefs.killLevel = .home
+        XCTAssertTrue(LinkPicker.needsInterim(from: internet, to: home))
+    }
+
+    /// Loosening it, or a level that changes nothing for blocked apps, needs no early install.
+    func testOtherKillLevelChangesNeedNoEarlyInstall() {
+        var home = Setup(routes: [Route(id: "nl")], defaultRoute: "nl", apps: ["app": BLOCK])
+        home.prefs.lan = true
+        home.prefs.killLevel = .home
+        var internet = home; internet.prefs.killLevel = .internet
+        var off = home; off.prefs.killLevel = .off
+        XCTAssertFalse(LinkPicker.needsInterim(from: home, to: internet))
+        XCTAssertFalse(LinkPicker.needsInterim(from: off, to: home))
+        XCTAssertFalse(LinkPicker.needsInterim(from: internet, to: internet))
+        // Nothing blocked: the level changes no app's rules.
+        home.apps = [:]; internet.apps = [:]
+        XCTAssertFalse(LinkPicker.needsInterim(from: internet, to: home))
+    }
+
+    func testAnAcceptedRouteEditCannotIntroduceANetbirdExitClash() {
+        let a = Route(id: "first", nbExit: "peer-1")
+        let b = Route(id: "second", nbExit: "peer-1")
+        let s = Setup(routes: [a, b], defaultRoute: a.id, apps: ["app": b.id])
+        var other = b
+        other.nbExit = "peer-2"
+        var refusal: String?
+        XCTAssertEqual(s.withRoute(other) { refusal = $0 }, s)
+        XCTAssertEqual(refusal, "NetBird uses one exit node at a time. Choose the same node for every NetBird route in a profile.")
+        XCTAssertEqual(s.withVia(b.id, a.id) { refusal = $0 }, s)
+        XCTAssertEqual(refusal, "A NetBird exit node can't use Via. To use this node, choose “Straight to the server” under Via first.")
+    }
+
+    func testNetbirdDNSRecoveryRequiresTheSameAccountRulesAndSuffix() {
+        var s = Setup(routes: [], defaultRoute: DIRECT)
+        s.home.netbird = true
+        s.home.nbManagementUrl = "https://management.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        s.home.nbSuffixAllowed = "mesh.example.org"
+        s.prefs.netbirdDns = true
+        let rule = DnsRule(names: "corp.example.org", server: "100.101.0.53", via: .netbird)
+        s.prefs.dnsRules = [rule]
+        XCTAssertTrue(LinkPicker.canReplayLocalDNS([rule], replaying: s, saved: s))
+        var saved = s
+        saved.home = saved.home.withoutNetbird()
+        XCTAssertFalse(LinkPicker.canReplayLocalDNS([rule], replaying: s, saved: saved))
+        saved = s
+        saved.home.nbDns = [.init(names: "host.mesh.example.org", servers: [], applies: true)]
+        XCTAssertFalse(LinkPicker.canReplayLocalDNS([rule], replaying: s, saved: saved))
+        saved = s
+        saved.home.nbSuffixAllowed = nil
+        XCTAssertFalse(LinkPicker.canReplayLocalDNS([rule], replaying: s, saved: saved))
+        XCTAssertEqual(LinkPicker.recoverySteps([.denyAll, .previous], from: s, to: saved), [.denyAll])
+        XCTAssertEqual(LinkPicker.recoverySteps([.previous], from: s, to: s), [.previous])
+    }
+
+    func testSharedHostProvidersKeepPinsOnOneHostApart() {
+        let a = Server(name: "a", host: "shared.example", ip: "", publicKey: "", load: 0)
+        let b = Server(name: "b", host: "shared.example", ip: "", publicKey: "", load: 0)
+        for provider in ["airvpn", "proton", "proton-free"] {
+            XCTAssertTrue(LinkPicker.sharedHost(provider))
+            XCTAssertNotEqual(LinkPicker.pinKey(Location(provider: provider, pinned: a)),
+                              LinkPicker.pinKey(Location(provider: provider, pinned: b)), provider)
+        }
+        for provider in ["nord", "mullvad", "pia", "ivpn"] { XCTAssertFalse(LinkPicker.sharedHost(provider)) }
+    }
+
+    /// On a Nord recommendation timeout the cached tunnel is used, not the same endpoint asked again.
+    func testNordUsesAnEligibleCachedTunnelAfterOneRecommendationTimeout() async throws {
+        final class Calls: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [String] = []
+            func add(_ s: String) { lock.lock(); list.append(s); lock.unlock() }
+            var all: [String] { lock.lock(); defer { lock.unlock() }; return list }
+        }
+        struct NordTimeout: Provider {
+            let id = "nord", name = "NordVPN"
+            let fields: [Field] = [], help = ""
+            let offered: [Server], cached: Server, fresh: Server
+            let timeout: Error?, trustedFlag: Bool
+            let calls: Calls
+            let oneKey = true
+            func signIn(_ input: [String: String]) async throws -> String { "" }
+            func countries(_ account: String) async throws -> [Country] { [] }
+            func connect(_ loc: Location, _ account: String) async throws -> Link {
+                if loc.pinned != nil { calls.add("pin"); throw URLError(.timedOut) }
+                calls.add("fresh")
+                return link(fresh)
+            }
+            func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] {
+                calls.add("list \(limit)")
+                if let timeout { throw timeout }
+                return offered
+            }
+            func trusts(_ link: Link, _ account: String) -> Bool { trustedFlag }
+            func suits(_ server: Server, opts: [String: String]) -> Bool { true }
+        }
+        let standard = Location(provider: "nord", countryCode: "NL")
+        let a = Server(name: "a", host: "a.example", ip: "192.0.2.1", publicKey: "pub", load: 0)
+        let b = Server(name: "b", host: "b.example", ip: "192.0.2.2", publicKey: "pub", load: 0)
+        func pick(_ error: Error?, loc: Location = standard, cached: Server? = b, trusted: Bool = true,
+                  offered: [Server] = [a]) async throws -> (Server?, [String]) {
+            let calls = Calls()
+            let r = Route(id: "1", loc: loc)
+            let p = NordTimeout(offered: offered, cached: cached ?? b, fresh: a, timeout: error, trustedFlag: trusted, calls: calls)
+            let last = cached.map { [LinkPicker.cacheKey(r, account: "acc"): link($0)] } ?? [:]
+            let picked = try await LinkPicker.pick(setup(r), keep: [:], applied: nil, appliedAccounts: [:],
+                accounts: ["nord": "acc"], last: last) { _ in p }
+            return (picked.links["1"]?.server, calls.all)
+        }
+        var (server, calls) = try await pick(URLError(.timedOut))
+        XCTAssertEqual(server, b); XCTAssertEqual(calls, ["list 10"])
+        var legacy = standard; legacy.group = "legacy_standard"; legacy.proto = "wireguard_udp"
+        (server, calls) = try await pick(URLError(.cannotFindHost), loc: legacy)
+        XCTAssertEqual(server, b); XCTAssertEqual(calls, ["list 10"])
+        (server, calls) = try await pick(URLError(.timedOut), cached: nil)
+        XCTAssertEqual(server, a); XCTAssertEqual(calls, ["fresh"])
+        var privateServer = b; privateServer.ip = "127.0.0.1"
+        (server, _) = try await pick(URLError(.timedOut), cached: privateServer)
+        XCTAssertEqual(server, a)
+        (server, _) = try await pick(URLError(.timedOut), trusted: false)
+        XCTAssertEqual(server, a)
+        var dedicated = standard; dedicated.group = Nord.dedicatedIp
+        (server, _) = try await pick(URLError(.timedOut), loc: dedicated)
+        XCTAssertEqual(server, a)
+        (server, _) = try await pick(Fail("offline"))
+        XCTAssertEqual(server, a)
+        (server, _) = try await pick(nil)
+        XCTAssertEqual(server, a)
+        (server, calls) = try await pick(nil, offered: [b])
+        XCTAssertEqual(server, a); XCTAssertEqual(calls, ["list 10", "pin", "fresh"])
+        let refusalCalls = Calls()
+        let route = Route(id: "1", loc: standard)
+        let refusing = NordTimeout(offered: [a], cached: b, fresh: a, timeout: AuthError("Refused"), trustedFlag: true, calls: refusalCalls)
+        let picked = try await LinkPicker.pick(setup(route), keep: [:], applied: nil, appliedAccounts: [:],
+            accounts: ["nord": "acc"], last: [LinkPicker.cacheKey(route, account: "acc"): link(b)]) { _ in refusing }
+        XCTAssertNil(picked.links["1"])
+        XCTAssertEqual(picked.blocked["1"], LinkPicker.Blocked.refused("NordVPN", "Refused"))
+    }
+
+    func testOnlyDeadStandardNordLynxPinsCheckThePublicList() {
+        let pin = Server(name: "a", host: "one.example", ip: "192.0.2.1", publicKey: "pub", load: 0)
+        let loc = Location(provider: "nord", pinned: pin)
+        let s = setup(Route(id: "pin", loc: loc), Route(id: "legacy", loc: Location(provider: "nord", group: "legacy_standard", pinned: pin)),
+                      Route(id: "dedicated", loc: Location(provider: "nord", group: Nord.dedicatedIp, pinned: pin)),
+                      Route(id: "p2p", loc: Location(provider: "nord", group: "legacy_p2p", pinned: pin)),
+                      Route(id: "tcp", loc: Location(provider: "nord", proto: "openvpn_tcp", pinned: pin)),
+                      Route(id: "healthy", loc: loc), Route(id: "auto", loc: Location(provider: "nord")),
+                      Route(id: "other", loc: Location(provider: "mullvad", pinned: pin)))
+        var links = Dictionary(uniqueKeysWithValues: s.routes.map { ($0.id, link(pin)) })
+        links["tcp"] = .ovpn(pin, OvpnProfile(name: "a", config: ""))
+        let dead = Set(links.keys).subtracting(["healthy"])
+        XCTAssertEqual(LinkPicker.nordPinsToRefresh(s, links, dead), ["pin", "legacy"])
+    }
+
+    func testADeadNordLynxPinRefreshesItsAddressAndKey() async throws {
+        let old = Server(name: "Test", host: "one.example", ip: "192.0.2.1", publicKey: "pub", load: 0)
+        let fresh = Server(name: "Test", host: "one.example", ip: "192.0.2.9", publicKey: ProviderFixtures.key2, load: 5)
+        let route = Route(id: "pin", loc: Location(provider: "nord", countryId: 153, pinned: old))
+        let blocked = Route(id: "blocked", loc: Location(provider: "nord", group: Nord.dedicatedIp))
+        let s = Setup(routes: [route, blocked], defaultRoute: route.id, apps: ["app.blocked": blocked.id])
+        let running = [route.id: link(old)]
+        let refresh = LinkPicker.nordPinsToRefresh(s, running, [route.id])
+        XCTAssertEqual(refresh, [route.id])
+        let blob = JSON.encode(Nord.Account(token: "t", key: ProviderFixtures.priv))
+        var p = Nord()
+        p.inPlace = { loc, server, tech, group in
+            XCTAssertEqual(loc.countryId, 153); XCTAssertEqual(server, old)
+            XCTAssertEqual(tech, "wireguard_udp"); XCTAssertEqual(group, "legacy_standard")
+            return NordApi.Place(servers: [fresh], named: [fresh.host])
+        }
+        let prior: [String: LinkPicker.Blocked] = ["blocked": .unreachable("timeout")]
+        let cache = [LinkPicker.cacheKey(route, account: blob): link(old)]
+        let picked = try await LinkPicker.pick(s, keep: running.filter { !refresh.contains($0.key) }, applied: s, appliedAccounts: ["nord": blob],
+            accounts: ["nord": blob], last: cache, deferred: prior) { $0 == "nord" ? p : nil }
+        let chosen = try XCTUnwrap(picked.links[route.id])
+        XCTAssertEqual(chosen.server.load, 5)
+        guard case .wg(_, let peer, _, _) = chosen else { return XCTFail("expected WireGuard") }
+        XCTAssertEqual(peer.endpoint, "192.0.2.9:51820")
+        XCTAssertEqual(peer.publicKey, fresh.publicKey)
+        XCTAssertEqual(picked.blocked, prior)
+        XCTAssertFalse(LinkPicker.renewBlockedRetry(true, prior, picked.blocked))
+        XCTAssertTrue(LinkPicker.renewBlockedRetry(false, prior, picked.blocked))
+        XCTAssertTrue(LinkPicker.samePeer(link(old), link(old)))
+        XCTAssertFalse(LinkPicker.samePeer(link(old), link(fresh)))
+    }
+
+    /// A cached Dedicated IP tunnel is trusted only for the selected city.
+    func testDedicatedPinTrustedRequiresTheSelectedCity() {
+        let pin = Server(name: "Dedicated #1", host: "d1.nordvpn.com", ip: "192.0.2.5", publicKey: "pub", load: 0, city: "Dallas", country: "US")
+        var loc = Location(provider: "nord", countryId: 228, countryCode: "US", country: "United States", cityId: 2, city: "Miami",
+                           group: Nord.dedicatedIp, pinned: pin)
+        let accounts = ["nord": JSON.encode(Nord.Account(token: "t", key: "dW5icmFpZC10ZXN0LXByaXZhdGUta2V5LTAwMDAwMDE="))]
+        let l = Link.wg(pin, WgPeer(name: pin.name, privateKey: "k", address: ["10.5.0.2/32"], publicKey: pin.publicKey,
+                                    endpoint: "\(pin.ip):51820", allowedIps: ["0.0.0.0/0"]))
+        func trusted() -> Bool {
+            LinkPicker.trusted(l, Route(id: "r", loc: loc), accounts) { $0 == "nord" ? Nord() : nil }
+        }
+        XCTAssertFalse(trusted())
+        loc.city = "Dallas"; loc.cityId = 1
+        XCTAssertTrue(trusted())
+        loc.city = nil; loc.cityId = nil
+        XCTAssertTrue(trusted())
+    }
+}
+
+extension LinkPickerTests {
+    func testFragmentMtuBlocksOnlyItsRoute() async throws {
+        let ex = Fixture.text("ovpn/expressvpn.ovpn")
+        let good = try Manual.parseOvpn(ex, name: "Main", username: "u", password: "p")
+        let old = OvpnProfile(name: "Other", config: ex.replacingOccurrences(of: "fragment 1300", with: "fragment 1300 mtu"), username: "u", password: "p")
+        let s = Setup(routes: [Route(id: "main", ovpn: good), Route(id: "other", ovpn: old, own: "s")], defaultRoute: "main",
+                      apps: ["app.other": "other"], servers: [OwnServer(id: "s", ovpn: old)])
+        let restored = try Backup.read(Backup.export(s, app: "3.9", created: .now, keys: true)).setup
+        let picked = try await LinkPicker.pick(restored, keep: [:], applied: nil, appliedAccounts: [:], accounts: [:], last: [:], offline: true) { _ in nil }
+        XCTAssertEqual(Set(picked.links.keys), ["main"])
+        XCTAssertEqual(picked.blocked["other"], .unreachable("The mtu option on a fragment line isn't supported."))
+    }
+
+    func testUnsupportedPluginModeBlocksOnlyItsRoute() async throws {
+        let ss = SsProfile(name: "App", server: "h.example", port: 443, method: "aes-256-gcm", password: "pw",
+                           plugin: "v2ray-plugin", pluginOpts: "mode=quic")
+        var ws = ss; ws.pluginOpts = "mode=websocket"
+        let s = Setup(routes: [Route(id: "main", ss: ws), Route(id: "other", ss: ss, own: "s")], defaultRoute: "main",
+                      apps: ["app.other": "other"], servers: [OwnServer(id: "s", ss: ss)])
+        let restored = try Backup.read(Backup.export(s, app: "3.9", created: .now, keys: true)).setup
+        let picked = try await LinkPicker.pick(restored, keep: [:], applied: nil, appliedAccounts: [:], accounts: [:], last: [:], offline: true) { _ in nil }
+        XCTAssertEqual(Set(picked.links.keys), ["main"])
+        XCTAssertEqual(picked.blocked["other"], .unreachable("Use WebSocket mode for v2ray-plugin"))
+        XCTAssertEqual(picked.links["main"]?.server.name, "App")
     }
 }

@@ -36,12 +36,18 @@ nonisolated struct RunState: Equatable, Sendable {
     private(set) var refused: Revision?
     private(set) var standIn = StandIn.none
 
+    private(set) var netbird: NbStatus?
+    mutating func netbirdStatus(_ status: NbStatus?) { netbird = status }
+
     /// Nil when the running configuration is not confirmed as ours.
-    func protection(blocked: Set<String>) -> Bool? {
+    func protection(blocked: Set<String>, tailscale: TailscaleStatus? = nil) -> Bool? {
         guard standIn == .none, let setup = appliedSetup else { return nil }
         // A route only a website uses carries traffic too.
         let used = Set(setup.apps.values).union(Sites.applied(setup).values).union([setup.defaultRoute])
-        return setup.activeRoutes.contains { used.contains($0.id) && !blocked.contains($0.id) }
+        return setup.activeRoutes.contains {
+            used.contains($0.id) && !blocked.contains($0.id) && ($0.tsExit == nil || tailscale == .connected)
+                && ($0.nbExit.map { RouteHealth.netbirdExitWorks($0, status: netbird) == true } ?? true)
+        }
     }
 
     static func revision(_ setup: Setup) -> Revision {

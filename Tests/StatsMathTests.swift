@@ -217,6 +217,43 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(StatsMath.exitOf(tag: "r-gone", app: "x", setup: s, tags: tags), "gone") // a route removed since
     }
 
+    func testHomeAddressTrafficStaysHomeDuringATailscaleNodeTest() throws {
+        var s = Setup()
+        s.routes = [Route(id: "ts", tsExit: "100.64.0.1")]
+        s.defaultRoute = "ts"
+        let tags = ["ts": Compiler.tsTag]
+        let node = StatsMath.tsNode + "100.64.0.9"
+        XCTAssertEqual(StatsMath.exitOf(tag: Compiler.tsTag, app: "com.a", setup: s, tags: tags, byAddress: true, tested: node), StatsMath.home)
+        // Older connections without the field behave as before.
+        let old = Data(#"{"up":1,"down":2,"path":"/x","chain":["home-ts"],"inbound":"tun","createdAt":3,"closedAt":0}"#.utf8)
+        let decoded = try JSONDecoder().decode(EngineWire.Connection.self, from: old)
+        XCTAssertNil(decoded.byAddress)
+        var addressed = decoded
+        addressed.byAddress = true
+        XCTAssertEqual(try JSONDecoder().decode(EngineWire.Connection.self, from: JSONEncoder().encode(addressed)).byAddress, true)
+    }
+
+    func testOrdinaryTrafficCountsToATestedTailscaleNode() {
+        let tag = Compiler.tsTag
+        let node = StatsMath.tsNode + "100.64.0.9"
+        XCTAssertEqual(StatsMath.nodeExitOn(tag, testExit: node), node)
+        XCTAssertNil(StatsMath.nodeExitOn("home-wg", testExit: node))
+        XCTAssertNil(StatsMath.nodeExitOn("r-shared", testExit: node))
+        XCTAssertNil(StatsMath.nodeExitOn(tag, testExit: "it")) // a route test doesn't move Tailscale's tunnel
+        XCTAssertNil(StatsMath.nodeExitOn(tag, testExit: nil))
+        var s = Setup()
+        s.routes = [Route(id: "ts", tsExit: "100.64.0.1")]
+        s.defaultRoute = "ts"
+        let tags = ["ts": tag]
+        // Home addresses and a rule's names stay home; ordinary traffic on the moved tunnel counts to the tested node.
+        XCTAssertEqual(StatsMath.exitOf(tag: tag, app: "com.a", setup: s, tags: tags, byAddress: true,
+                                        tested: StatsMath.nodeExitOn(tag, testExit: node)), StatsMath.home)
+        XCTAssertEqual(StatsMath.exitOf(tag: tag, app: "com.a", setup: s, tags: tags, ruled: true,
+                                        tested: StatsMath.nodeExitOn(tag, testExit: node)), StatsMath.home)
+        XCTAssertEqual(StatsMath.exitOf(tag: tag, app: "com.a", setup: s, tags: tags,
+                                        tested: StatsMath.nodeExitOn(tag, testExit: node)), node)
+    }
+
     func testProxyTrafficIsCountedOnceUnderItsRouteAndTwoProxiesStayApart() throws {
         func proxy(_ id: String) -> Route { Route(id: id, socks5: Socks5Profile(name: id, host: "203.0.113.20", port: 1080, username: "me", item: UUID().uuidString)) }
         var s = Setup(); s.routes = [proxy("p1"), proxy("p2")]; s.defaultRoute = "p1"; s.apps = ["com.two": "p2"]
@@ -454,6 +491,71 @@ final class StatsMathTests: XCTestCase {
         XCTAssertTrue(r.counted.isEmpty)
         XCTAssertTrue(r.batch)
         XCTAssertTrue(l.apply([ev(.new, "n"), ev(.closed, "c")], reset: false, open: open).counted.isEmpty) // no totals, nothing to count
+    }
+
+    func testACloseWithoutTotalsRetiresAKnownConnection() {
+        var l = Ledger()
+        _ = l.apply([ev(.new, "peer", total: (100, 200))], reset: false, open: open)
+        XCTAssertNotNil(l.seen["peer"])
+        let r = l.apply([ev(.closed, "peer", closed: true)], reset: false, open: open)
+        XCTAssertNil(l.seen["peer"])
+        XCTAssertTrue(l.done.contains("peer"))
+        XCTAssertTrue(r.counted.isEmpty)
+        // The counted 200 stays the baseline: a later full close adds only the last 30, once.
+        var later = l.apply([ev(.closed, "peer", total: (110, 230), closed: true)], reset: false, open: open)
+        XCTAssertEqual(sums(later.counted), [10, 30])
+        XCTAssertTrue(l.apply([ev(.closed, "peer", total: (110, 230), closed: true)], reset: false, open: open).counted.isEmpty)
+        // A replay listing it closed is the same full close.
+        var m = Ledger()
+        _ = m.apply([ev(.new, "peer", total: (100, 200))], reset: false, open: open)
+        _ = m.apply([ev(.closed, "peer", closed: true)], reset: false, open: open)
+        later = m.apply([ev(.new, "peer", total: (110, 230), closed: true)], reset: true, open: open)
+        XCTAssertEqual(sums(later.counted), [10, 30])
+        XCTAssertTrue(m.apply([ev(.new, "peer", total: (110, 230), closed: true)], reset: true, open: open).counted.isEmpty)
+    }
+
+    func testReplayFromNeverStartsBeforeRecording() {
+        let first = StatsMath.replayFrom(recordingStart: 10_000, lastHeard: 10_400, pending: .max)
+        XCTAssertEqual(first, 10_000)
+        XCTAssertEqual(StatsMath.replayFrom(recordingStart: 10_000, lastHeard: 15_000, pending: first), 10_000)
+        XCTAssertEqual(StatsMath.replayFrom(recordingStart: 20_000, lastHeard: 20_100, pending: .max), 20_000)
+        let gap = StatsMath.replayFrom(recordingStart: 10_000, lastHeard: 25_000, pending: .max)
+        XCTAssertEqual(gap, 23_000)
+        XCTAssertEqual(StatsMath.replayFrom(recordingStart: 10_000, lastHeard: 32_000, pending: gap), 23_000)
+    }
+
+    func testAFreshRecordingCountsDownloadsBeforeTheFirstSnapshot() {
+        XCTAssertEqual(StatsMath.startCountFrom(recordingStart: 10_000, lastHeard: 10_500, pending: .max, resubscribe: false), 10_000)
+        XCTAssertEqual(StatsMath.startCountFrom(recordingStart: 10_000, lastHeard: 10_500, pending: .max, resubscribe: true), 10_000)
+        XCTAssertEqual(StatsMath.startCountFrom(recordingStart: 10_000, lastHeard: 25_000, pending: .max, resubscribe: true), 23_000)
+        var l = Ledger()
+        l.countFrom = StatsMath.startCountFrom(recordingStart: 10_000, lastHeard: 10_500, pending: .max, resubscribe: false)
+        let r = l.apply([ev(.new, "dl", total: (100, 500), created: 10_400)], reset: true, open: open)
+        XCTAssertEqual(sums(r.counted), [100, 500])
+        // One already open before recording was turned on only counts what follows.
+        var old = Ledger()
+        old.countFrom = l.countFrom
+        XCTAssertTrue(old.apply([ev(.new, "old", total: (100, 500), created: 9_000)], reset: true, open: open).counted.isEmpty)
+        XCTAssertEqual(old.seen["old"]?.down, 500)
+    }
+
+    func testLiveTakesFreshOpeningBytesOnceAndSkipsBacklog() {
+        func live(_ created: Int64, reset: Bool = false, exit: String = "route") -> Bool {
+            Ledger.liveEvent(kind: .new, created: created, startedAt: 10_000, now: 10_500, reset: reset, exit: exit)
+        }
+        XCTAssertTrue(live(10_400))
+        XCTAssertFalse(live(10_400, reset: true))
+        XCTAssertTrue(live(10_400, exit: DIRECT))
+        XCTAssertFalse(live(9_999))
+        XCTAssertFalse(Ledger.liveEvent(kind: .new, created: 10_400, startedAt: 10_000, now: 11_401, reset: false, exit: "route"))
+        XCTAssertTrue(Ledger.liveEvent(kind: .update, created: 0, startedAt: 10_000, now: 11_401, reset: false, exit: "route"))
+        XCTAssertTrue(Ledger.liveEvent(kind: .closed, created: 10_400, startedAt: 10_000, now: 11_401, reset: false, exit: "route"))
+    }
+
+    func testLiveCountsDirectTraffic() {
+        XCTAssertTrue(Ledger.liveEvent(kind: .new, created: 10_400, startedAt: 10_000, now: 10_500, reset: false, exit: DIRECT))
+        XCTAssertTrue(Ledger.liveEvent(kind: .update, created: 0, startedAt: 10_000, now: 10_500, reset: false, exit: DIRECT))
+        XCTAssertTrue(Ledger.liveEvent(kind: .closed, created: 10_400, startedAt: 10_000, now: 11_401, reset: false, exit: DIRECT))
     }
 
     func testTheClosedMemoryIsBounded() {
@@ -714,7 +816,8 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(v.exits[StatsMath.idOf(setup.routes[0])], ExitInfo(id: StatsMath.idOf(setup.routes[0]), code: "NL", name: "Netherlands", via: "Nord", tone: .route(5)))
         XCTAssertEqual(v.exits[StatsMath.idOf(setup.routes[1])]?.code, "WG")
         XCTAssertEqual(v.exits[StatsMath.idOf(setup.routes[1])]?.via, "WireGuard")
-        XCTAssertEqual(v.exits["old"], ExitInfo(id: "old", code: "SE", name: "Sweden (older data)", via: "Unknown (older data)", tone: .route(2)))
+        XCTAssertEqual(v.exits["old"], ExitInfo(id: "old", code: "SE", title: "Sweden", via: "Unknown (older data)", tone: .route(2), older: true, storedOnly: true))
+        XCTAssertEqual(v.exits["old"]?.name, "Sweden (older data)")
         XCTAssertEqual(v.exits["ts:1.2.3.4"]?.tone, .neutral)
         XCTAssertEqual(v.exits[DIRECT]?.name, "Direct")
         XCTAssertEqual(v.exits[DIRECT]?.tone, .direct)
@@ -780,11 +883,23 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(StatsMath.view(.week, now: now, tz: utc, setup: s, source: source).exits[StatsMath.home]?.via, "WireGuard")
         var exitOnly = Setup()
         exitOnly.routes.append(exitNode); exitOnly.defaultRoute = "ts"
-        XCTAssertEqual(StatsMath.view(.week, now: now, tz: utc, setup: exitOnly, source: source).exits[StatsMath.home]?.via, "Tailscale")
+        XCTAssertEqual(StatsMath.view(.week, now: now, tz: utc, setup: exitOnly, source: source).exits[StatsMath.home]?.via, "")
         let wgStored = [StatsMath.home: StoredExit(id: StatsMath.home, code: "HM", name: "Home network", hue: 3, via: "WireGuard")]
         let wgSource = StatsSource(exits: { wgStored }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] }, peaks: { _, _ in [] },
                                    tests: { [] }, spans: { _, _ in [] })
         XCTAssertEqual(StatsMath.view(.week, now: now, tz: utc, setup: exitOnly, source: wgSource).exits[StatsMath.home]?.via, "WireGuard")
+    }
+
+    func testARemovedHomeKeepsItsSavedLabelWhileATailscaleExitRouteStays() {
+        let now = Date(timeIntervalSince1970: Double(ms(2026, 10, 20, 9, 30)) / 1000)
+        var exitOnly = Setup()
+        exitOnly.routes = [Route(id: "ts", tsExit: "homeserver", hue: 4)]
+        exitOnly.defaultRoute = "ts"
+        let stored = [StatsMath.home: StoredExit(id: StatsMath.home, code: "HM", name: "Home network", hue: 3, via: "Tailscale & WireGuard")]
+        let source = StatsSource(exits: { stored }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] }, peaks: { _, _ in [] },
+                                 tests: { [] }, spans: { _, _ in [] })
+        XCTAssertEqual(StatsMath.view(.week, now: now, tz: utc, setup: exitOnly, source: source).exits[StatsMath.home]?.via,
+                       "Tailscale & WireGuard")
     }
 
     func testAMonthLabelsEverySeventhDay() {
@@ -797,10 +912,22 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(v.selected, 19)
         XCTAssertTrue(v.total == Traffic())
     }
+    func testNetbirdCarrierIdentity() {
+        let exit = Route(id: "r1", nbExit: "example-exit", nbName: "Example exit")
+        XCTAssertEqual(StatsMath.idOf(exit), "r1@6e29f07bdd")
+        var changed = exit
+        changed.nbName = "Renamed"
+        XCTAssertEqual(StatsMath.idOf(changed), "r1@6e29f07bdd")
+        changed.nbExit = "other-exit"
+        XCTAssertEqual(StatsMath.idOf(changed), "r1@c6411eb445")
+        XCTAssertEqual(StatsMath.idOf(Route(id: "r1", tsExit: "192.0.2.9")), "r1@3a2325c6d0")
+        XCTAssertEqual(StatsMath.idOf(Route(id: "r1", loc: .init(countryId: 153, countryCode: "NL"))), "r1@9070c9d2bc")
+    }
+
     func testCarrierIdentityAndLegacyHistory() throws {
         var r = Route(id: "r1", loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands"))
         let original = StatsMath.idOf(r)
-        XCTAssertTrue(original.hasPrefix("r1@"))
+        XCTAssertEqual(original, "r1@9070c9d2bc")
         r.hue = 5; r.filter = true; r.loc.country = "Holland"
         XCTAssertEqual(StatsMath.idOf(r), original)
         r.loc.provider = "mullvad"; XCTAssertNotEqual(StatsMath.idOf(r), original)
@@ -809,11 +936,14 @@ final class StatsMathTests: XCTestCase {
         XCTAssertNotEqual(StatsMath.idOf(r), original)
         var wg = Route(id: "wg", wg: WgPeer(name: "home", privateKey: "private", address: [], publicKey: "public", endpoint: "a:51820", allowedIps: []))
         let wgID = StatsMath.idOf(wg)
+        XCTAssertEqual(wgID, "wg@5d5790e0e4")
         wg.wg?.privateKey = "other"; wg.wg?.name = "renamed"; XCTAssertEqual(StatsMath.idOf(wg), wgID)
         wg.wg?.endpoint = "b:51820"; XCTAssertNotEqual(StatsMath.idOf(wg), wgID)
         wg.wg?.endpoint = "a:51820"; wg.wg?.publicKey = "other"; XCTAssertNotEqual(StatsMath.idOf(wg), wgID)
         var ss = Route(id: "ss", ss: SsProfile(name: "s", server: "a", port: 8388, method: "aes", password: "secret"))
-        let ssID = StatsMath.idOf(ss); ss.ss?.password = "changed"; XCTAssertEqual(StatsMath.idOf(ss), ssID)
+        let ssID = StatsMath.idOf(ss)
+        XCTAssertEqual(ssID, "ss@ba8a59a595")
+        ss.ss?.password = "changed"; XCTAssertEqual(StatsMath.idOf(ss), ssID)
         ss.ss?.port = 8389; XCTAssertNotEqual(StatsMath.idOf(ss), ssID)
         XCTAssertFalse(wgID.contains("private")); XCTAssertFalse(wgID.contains("public")); XCTAssertFalse(ssID.contains("secret"))
         XCTAssertTrue(StatsMath.legacy("r1")); XCTAssertFalse(StatsMath.legacy(original))
@@ -821,6 +951,7 @@ final class StatsMathTests: XCTestCase {
         XCTAssertNotEqual(StatsMath.idOf(Route(id: "r1", tsExit: "100.64.0.1")), original)
         var ov = Route(id: "ov", ovpn: OvpnProfile(name: "x", config: "client\nremote a.example 1194\n<auth-user-pass>\nremote secret\n</auth-user-pass>", username: "u", password: "p"))
         let ovID = StatsMath.idOf(ov)
+        XCTAssertEqual(ovID, "ov@a12a520eb9")
         ov.ovpn?.name = "renamed"; ov.ovpn?.password = "other"
         ov.ovpn?.config = "client\nremote a.example 1194\n<auth-user-pass>\nremote changed\n</auth-user-pass>"
         XCTAssertEqual(StatsMath.idOf(ov), ovID)
@@ -865,6 +996,64 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(count("exit"), 1)
     }
 
+    func testACombinedRunIsNoSingleRouteTest() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000), at = Int64(now.timeIntervalSince1970 * 1000)
+        let rows = [TestResult(at: at, exit: "all", via: "", server: "", ip: "", down: 3, up: 3, idle: 0, grp: at, n: 2),
+                    TestResult(at: at + 1, exit: "nl", via: "", server: "", ip: "", down: 1, up: 1, idle: 0, grp: at, n: 2)]
+        let source = StatsSource(exits: { [:] }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] },
+                                 peaks: { _, _ in [] }, tests: { rows }, spans: { _, _ in [] })
+        let v = StatsMath.view(.day, now: now, tz: utc, setup: Setup(), source: source)
+        XCTAssertTrue(v.tests.isEmpty)
+        XCTAssertEqual(v.testedExits, ["nl"])
+    }
+
+    func testCountsOfOneReadInTheSingular() {
+        XCTAssertEqual(StatsMath.pausesLabel(1, ms: 60_000), "pause · 1 m")
+        XCTAssertEqual(StatsMath.pausesLabel(2, ms: 60_000), "pauses · 1 m")
+        XCTAssertEqual(StatsMath.pausesLabel(0, ms: 0), "pauses")
+        XCTAssertEqual(StatsMath.withOthers(2), "with 1 other")
+        XCTAssertEqual(StatsMath.withOthers(3), "with 2 others")
+        XCTAssertEqual(StatsMath.otherApps(1), "1 other app")
+        XCTAssertEqual(StatsMath.otherApps(2), "2 other apps")
+    }
+
+    func testEmptySpeedsPointToHistory() {
+        XCTAssertEqual(StatsMath.speedsNote([0, 0]), "No single-route tests this period. Tests of all routes together are in History.")
+        XCTAssertNil(StatsMath.speedsNote([0, 1]))
+    }
+
+    func testLiveNamesAnEarlierBurstAfterTheRouteGoesQuiet() {
+        var samples = [Float](repeating: 0, count: 60)
+        XCTAssertEqual(StatsMath.liveSummary(samples), "Now 0 kbps · peak 0 kbps")
+        samples[39] = 4_000_000
+        XCTAssertEqual(StatsMath.liveSummary(samples), "Now 0 kbps · peak 4.0 Mbps 20 s ago")
+        samples[59] = 5_000_000
+        XCTAssertEqual(StatsMath.liveSummary(samples), "Now 5.0 Mbps · peak 5.0 Mbps")
+        XCTAssertEqual(StatsMath.liveSummary([]), "Now 0 kbps · peak 0 kbps")
+    }
+
+    func testTimelineTicksFollowLocalClockChanges() {
+        let ny = TimeZone(identifier: "America/New_York")!
+        func hours(_ m: Int, _ d: Int) -> [Int64] {
+            let ticks = StatsMath.journalTicks(StatsMath.epochDay(2025, m, d), tz: ny)
+            return ticks.map { ($0 - ticks[0]) / 3_600_000 }
+        }
+        XCTAssertEqual(hours(3, 8), [0, 6, 12, 18, 24])
+        XCTAssertEqual(hours(3, 9), [0, 5, 11, 17, 23])
+        XCTAssertEqual(hours(11, 2), [0, 7, 13, 19, 25])
+    }
+
+    func testMeteredEstimateNamesThePeriodAndCountsOnlyMissingSoloTests() {
+        let first = StatsMath.epochDay(2026, 12, 1), locale = Locale(identifier: "en_GB")
+        let a = TestResult(at: 1, exit: "a", via: "", server: "", ip: "", down: 20_000_000, up: 20_000_000, idle: 0)
+        func estimate(_ tests: [TestResult?], to: Int64 = first + 30) -> String {
+            StatsMath.meteredEstimate(tests, from: first, to: to, tz: utc, locale: locale)
+        }
+        XCTAssertEqual(estimate([nil, nil]), "About 2.5 GB in 20 seconds on this metered connection. No solo tests (1 Dec–31 Dec). Assuming 500 Mbps each way for 2 routes.")
+        XCTAssertEqual(estimate([a, nil]), "About 1.3 GB in 20 seconds on this metered connection. Based on the fastest solo tests (1 Dec–31 Dec). Assuming 500 Mbps each way for 1 route without one.")
+        XCTAssertEqual(estimate([a, a], to: first), "About 0.1 GB in 20 seconds on this metered connection. Based on each route's fastest solo test (1 Dec).")
+    }
+
     func testHistoryShowsAGroupOnceWithItsLegs() {
         let single = TestResult(at: 1, exit: "nl", via: "", server: "", ip: "", down: 1, up: 1, idle: 0)
         let total = TestResult(at: 10, exit: "all", via: "", server: "", ip: "", down: 3, up: 3, idle: 0, grp: 10, n: 2)
@@ -906,6 +1095,40 @@ final class StatsMathTests: XCTestCase {
         XCTAssertEqual(sqlite3_step(stmt), SQLITE_ROW)
         XCTAssertEqual(sqlite3_column_int(stmt, 0), 200); XCTAssertEqual(sqlite3_column_int(stmt, 1), 100); XCTAssertEqual(sqlite3_column_int(stmt, 2), 20)
         sqlite3_finalize(stmt)
+    }
+
+    /// AirVPN and Proton give several servers one host name: a Via route pinned to another of them, on either hop, keeps
+    /// its own history.
+    func testAViaRouteTellsServersSharingAHostApart() {
+        func pinned(_ id: String, _ provider: String, _ name: String, via: String? = nil) -> Route {
+            Route(id: id, loc: Location(provider: provider, countryCode: "NL", pinned: Server(name: name, host: "nl.example.org", ip: "", publicKey: "", load: 0)), via: via)
+        }
+        for provider in ["airvpn", "proton", "proton-free"] {
+            func id(entry: String, exit: String) -> String {
+                var s = Setup()
+                s.routes = [pinned("exit", provider, exit, via: "entry"), pinned("entry", provider, entry)]
+                return StatsMath.idOf("exit", setup: s)
+            }
+            let first = id(entry: "Alpha", exit: "Beta")
+            XCTAssertEqual(first, id(entry: "Alpha", exit: "Beta"))
+            XCTAssertNotEqual(first, id(entry: "Alpha", exit: "Gamma"), provider)
+            XCTAssertNotEqual(first, id(entry: "Gamma", exit: "Beta"), provider)
+            XCTAssertNotEqual(first, id(entry: "Beta", exit: "Alpha"), provider)
+        }
+    }
+
+    /// Everything else keeps the id its history was saved under: a single hop, and a Via route whose servers have host
+    /// names of their own.
+    func testOtherHistoriesKeepTheirIds() {
+        func ids(_ provider: String, _ name: String) -> [String] {
+            let server = Server(name: name, host: "nl1.example.org", ip: "", publicKey: "", load: 0)
+            var s = Setup()
+            s.routes = [Route(id: "exit", loc: Location(provider: provider, countryCode: "NL", pinned: server), via: "entry"),
+                        Route(id: "entry", loc: Location(provider: provider, countryCode: "NL", pinned: server))]
+            return [StatsMath.idOf("exit", setup: s), StatsMath.idOf("entry", setup: s)]
+        }
+        XCTAssertEqual(ids("mullvad", "Alpha"), ids("mullvad", "Beta"))
+        XCTAssertEqual(ids("airvpn", "Alpha")[1], ids("airvpn", "Beta")[1])
     }
 
     func testViaStartsItsOwnSpeedHistory() {
@@ -989,5 +1212,152 @@ final class StatsMathTests: XCTestCase {
         moved.routes[0].loc.countryCode = "FR"
         XCTAssertNil(StatsMath.speedTestExit(it, running: moved))
         XCTAssertNil(StatsMath.speedTestExit("gone@00", running: s))
+    }
+
+    func testSharedHostPinDoesNotInheritAnotherServersTest() {
+        func pin(_ name: String) -> Route {
+            Route(id: "entry", loc: Location(provider: "airvpn", countryCode: "US", country: "United States",
+                                             pinned: Server(name: name, host: "us.vpn.airdns.org", ip: "", publicKey: "", load: 0)))
+        }
+        let oldSetup = Setup(routes: [pin("Aladfar")], defaultRoute: "entry")
+        let id = StatsMath.idOf(oldSetup.routes[0], setup: oldSetup)
+        let old = TestResult(at: ms(2026, 10, 20, 9), exit: id, via: "AirVPN", server: "Aladfar", ip: "", down: 100_000_000, up: 1, idle: 0)
+        let now = Date(timeIntervalSince1970: Double(ms(2026, 10, 20, 10)) / 1000)
+        let next = Setup(routes: [pin("Aquila")], defaultRoute: "entry")
+        let source = StatsSource(exits: { [:] }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] },
+                                 peaks: { _, _ in [] }, tests: { [old] }, spans: { _, _ in [] })
+        let v = StatsMath.view(.day, now: now, tz: utc, setup: next, source: source)
+        XCTAssertNil(v.tests[id])
+    }
+
+    func testEarlierCarrierHistoryUnderTheSameRouteNameShowsOlderData() {
+        let entry = WgPeer(name: "Entry", privateKey: "private", address: ["10.0.0.2/32"], publicKey: "A",
+                           endpoint: "192.0.2.1:51820", allowedIps: ["0.0.0.0/0"])
+        let exit = Route(id: "exit", wg: WgPeer(name: "Exit", privateKey: "private", address: ["10.0.0.3/32"], publicKey: "X",
+                                                endpoint: "192.0.2.3:51820", allowedIps: ["0.0.0.0/0"]), via: "entry")
+        func through(_ peer: WgPeer) -> Setup { Setup(routes: [Route(id: "entry", wg: peer), exit], defaultRoute: "exit") }
+        let running = through(entry)
+        var moved = entry; moved.endpoint = "192.0.2.2:51820"; moved.publicKey = "B"
+        let saved = through(moved)
+        let before = StatsMath.idOf("exit", setup: running)
+        let after = StatsMath.idOf("exit", setup: saved)
+        XCTAssertNotEqual(before, after)
+        let previous = "exit@54247ea22a"
+        let stored = [previous: StoredExit(id: previous, code: "WG", name: "Exit", hue: 0, via: "WireGuard"),
+                      before: StoredExit(id: before, code: "WG", name: "Exit", hue: 0, via: "WireGuard")]
+        let now = Date(timeIntervalSince1970: Double(ms(2026, 10, 20, 10)) / 1000)
+        let source = StatsSource(exits: { stored }, perDay: { _, _ in [:] }, perHour: { _ in [:] }, apps: { _, _ in [] },
+                                 peaks: { _, _ in [] }, tests: { [] }, spans: { _, _ in [] })
+        let settled = StatsMath.view(.day, now: now, tz: utc, setup: saved, source: source)
+        XCTAssertEqual(settled.exits[after]?.name, "Exit")
+        XCTAssertEqual(settled.exits[previous]?.name, "Exit (older data)")
+        XCTAssertEqual(settled.exits[before]?.name, "Exit (older data)")
+    }
+
+    func testSharedHostPinKeepsEachTestsServer() {
+        func pin(_ name: String) -> Route {
+            Route(id: "entry", loc: Location(provider: "airvpn", countryCode: "US", country: "United States",
+                                             pinned: Server(name: name, host: "us.vpn.airdns.org", ip: "", publicKey: "", load: 0)))
+        }
+        let oldSetup = Setup(routes: [pin("Aladfar")], defaultRoute: "entry")
+        let id = StatsMath.idOf(oldSetup.routes[0], setup: oldSetup)
+        let old = TestResult(at: 1, exit: id, via: "AirVPN", server: "Aladfar", ip: "", down: 100_000_000, up: 1, idle: 0)
+        let current = Setup(routes: [pin("Aquila")], defaultRoute: "entry")
+        let ex = StatsMath.statsExits(setup: current, stored: [:])[id]
+        XCTAssertEqual(ex?.title, "Aquila")
+        XCTAssertTrue(ex?.otherPin(old) == true)
+        XCTAssertEqual(ex?.forTest(old).name, "Aladfar")
+        var slower = old; slower.server = "Aquila"; slower.down = 50_000_000
+        XCTAssertEqual([old, slower].filter { ex?.otherPin($0) != true }.max { $0.down < $1.down }, slower)
+        let stored = [id: StoredExit(id: id, code: "US", name: "Aquila", hue: 0, via: "AirVPN")]
+        let removed = StatsMath.statsExits(setup: Setup(), stored: stored)[id]
+        XCTAssertEqual(removed?.forTest(old).name, "Aladfar")
+        XCTAssertEqual(removed?.forTest(slower).name, "Aquila")
+        XCTAssertEqual(removed?.forTest(old).name, "Aladfar")
+        XCTAssertFalse(removed?.otherPin(old) == true)
+        let moved = StatsMath.statsExits(setup: Setup(routes: [Route(id: "entry", loc: Location(provider: "nord", countryId: 153, countryCode: "NL", country: "Netherlands"))]), stored: stored)[id]
+        XCTAssertEqual(moved?.forTest(old).name, "Aladfar")
+        let nord = [id: StoredExit(id: id, code: "NL", name: "Netherlands", hue: 0, via: "Nord")]
+        var nordTest = old; nordTest.via = "Nord"; nordTest.server = "NL1"
+        XCTAssertEqual(StatsMath.statsExits(setup: Setup(), stored: nord)[id]?.forTest(nordTest).name, "Netherlands")
+        let unpinned = Route(id: "entry", loc: Location(provider: "airvpn", countryCode: "US", country: "United States"))
+        let unpinnedID = StatsMath.idOf(unpinned, setup: Setup(routes: [unpinned], defaultRoute: "entry"))
+        let free = StatsMath.statsExits(setup: Setup(routes: [unpinned], defaultRoute: "entry"), stored: [:])[unpinnedID]
+        XCTAssertFalse(free?.otherPin(old) == true)
+    }
+
+    func testEarlierViaHistoryUsesOlderLabels() {
+        let entry = WgPeer(name: "Entry", privateKey: "private", address: ["10.0.0.2/32"], publicKey: "A",
+                           endpoint: "192.0.2.1:51820", allowedIps: ["0.0.0.0/0"])
+        let exit = Route(id: "exit", wg: WgPeer(name: "Exit", privateKey: "private", address: ["10.0.0.3/32"], publicKey: "X",
+                                                endpoint: "192.0.2.3:51820", allowedIps: ["0.0.0.0/0"]), via: "entry")
+        func through(_ peer: WgPeer) -> Setup { Setup(routes: [Route(id: "entry", wg: peer), exit], defaultRoute: "exit") }
+        let running = through(entry)
+        var moved = entry; moved.endpoint = "192.0.2.2:51820"; moved.publicKey = "B"
+        let saved = through(moved)
+        let before = StatsMath.idOf("exit", setup: running)
+        let after = StatsMath.idOf("exit", setup: saved)
+        let previous = "exit@54247ea22a"
+        let stored = [previous: StoredExit(id: previous, code: "WG", name: "Exit", hue: 0, via: "WireGuard"),
+                      before: StoredExit(id: before, code: "WG", name: "Exit", hue: 0, via: "WireGuard")]
+        let during = StatsMath.statsExits(setup: saved, running: running, stored: stored)
+        XCTAssertEqual(during[before]?.name, "Exit")
+        XCTAssertEqual(during[after]?.name, "Exit")
+        let settled = StatsMath.statsExits(setup: saved, running: saved, stored: stored)
+        XCTAssertEqual(settled[after]?.name, "Exit")
+        for old in [previous, before] {
+            XCTAssertEqual(settled[old]?.name, "Exit (older data)")
+            XCTAssertEqual(settled[old]?.label("Server"), "Server (older data)")
+        }
+        var direct = saved; direct.routes[1].via = nil
+        let reopened = StatsMath.statsExits(setup: direct, running: nil, stored: stored)
+        XCTAssertEqual(reopened[StatsMath.idOf("exit", setup: direct)]?.name, "Exit")
+        XCTAssertEqual(reopened[previous]?.name, "Exit (older data)")
+        XCTAssertEqual(reopened[before]?.name, "Exit (older data)")
+        XCTAssertEqual(reopened[before]?.label("Server"), "Server (older data)")
+        XCTAssertEqual(reopened[before]?.via, "WireGuard")
+        var renamed = direct; renamed.routes[1].wg?.name = "Other"
+        XCTAssertEqual(StatsMath.statsExits(setup: renamed, running: nil, stored: stored)[before]?.name, "Exit")
+    }
+
+    func testLegsSharingATunnelResolveByProbeUser() {
+        let tags = ["a": "r-shared", "b": "r-shared"]
+        let userA = StatsMath.combinedProbeUser("r-shared", "a", tags)
+        let userB = StatsMath.combinedProbeUser("r-shared", "b", tags)
+        XCTAssertEqual(userA, "r-shared/a")
+        XCTAssertEqual(userB, "r-shared/b")
+        XCTAssertEqual(StatsMath.testExitOn("r-shared", user: userA, testExit: nil, testTag: nil, testTags: [:]), "a")
+        XCTAssertEqual(StatsMath.testExitOn("r-shared", user: userB, testExit: nil, testTag: nil, testTags: [:]), "b")
+        XCTAssertNil(StatsMath.testExitOn("r-shared", user: "r-shared", testExit: nil, testTag: nil, testTags: [:]))
+        XCTAssertEqual(StatsMath.combinedProbeUser("r-one", "a", ["a": "r-one", "b": "r-two"]), "r-one")
+        XCTAssertEqual(StatsMath.testExitOn("r-one", user: "r-one", testExit: "a", testTag: "r-one", testTags: [:]), "a")
+        XCTAssertEqual(StatsMath.testExitOn("r-one", testExit: "a", testTag: "r-one", testTags: [:]), "a")
+    }
+
+    func testTwoResultsInTheSameMillisecondArePlacedApart() {
+        func test(_ at: Int64, _ exit: String, grp: Int64? = nil) -> TestResult {
+            TestResult(at: at, exit: exit, via: "", server: "", ip: "", down: 1, up: 1, idle: 0, grp: grp, n: grp == nil ? 0 : 2)
+        }
+        let first = test(100, "nl"), second = test(100, "it")
+        XCTAssertEqual(StatsMath.placeTests([first, second], taken: []).map(\.at), [100, 101])
+        let placed = StatsMath.placeTests([first, second], taken: [100])
+        XCTAssertEqual(placed.map(\.at), [101, 102])
+        XCTAssertNil(placed[0].grp)
+        let run = [test(200, "all", grp: 200), test(200, "nl", grp: 200), test(200, "it", grp: 200)]
+        let moved = StatsMath.placeTests(run, taken: [200, 202])
+        XCTAssertEqual(moved.map(\.at), [203, 204, 205])
+        XCTAssertEqual(Set(moved.compactMap(\.grp)), [203])
+        XCTAssertEqual(StatsMath.placeTests([first], taken: []).map(\.at), [100])
+        XCTAssertTrue(StatsMath.placeTests([], taken: [1]).isEmpty)
+    }
+
+    /// Two labels that name a test differently are not the same label, or a row could keep the old one.
+    func testExitsThatNameTestsDifferentlyAreNotEqual() {
+        func exit(shared: Bool = false, stored: Bool = false) -> ExitInfo {
+            ExitInfo(id: "r", code: "NL", title: "NL #1", via: "x", tone: .neutral, sharedPin: shared, storedOnly: stored)
+        }
+        XCTAssertEqual(exit(), exit())
+        XCTAssertNotEqual(exit(), exit(shared: true))
+        XCTAssertNotEqual(exit(), exit(stored: true))
     }
 }

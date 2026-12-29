@@ -1,0 +1,108 @@
+Changes to sing-box v1.14.7 (GNU GPL v3.0 or later), made by the unbraid authors on 2026-12-23:
+the empty socket override of a macOS packet tunnel provider stays for the whole process, instead of
+until the last engine closes. It belongs to no engine, and an older engine that a call still holds
+needs it after its replacement failed to start and closed.
+Follows sing-box-tailscale-hook-owner.patch. Test: TestSocketOverrideOutlivesTheLastEngine.
+
+diff --git a/protocol/tailscale/endpoint.go b/protocol/tailscale/endpoint.go
+index 3804db1..f382fc8 100644
+--- a/protocol/tailscale/endpoint.go
++++ b/protocol/tailscale/endpoint.go
+@@ -329,6 +329,10 @@ var hooks struct {
+ 	sync.Mutex
+ 	owner      *hookRegistration
+ 	interfaces atomic.Pointer[func() ([]netmon.Interface, error)]
++	// The empty override of a packet tunnel provider holds for the whole
++	// process and belongs to no engine: one still held by a call needs it
++	// after the engine that installed it last has closed.
++	keepControl bool
+ }
+ 
+ // netmon reads its getter without synchronization. Register once, then swap
+@@ -350,7 +354,9 @@ func clearHooks() {
+ 	}
+ 	hooks.interfaces.Store(nil)
+ 	netmon.SetDefaultRouteFunc(nil)
+-	netns.SetControlFunc(nil)
++	if !hooks.keepControl {
++		netns.SetControlFunc(nil)
++	}
+ 	netns.SetListenPacketFunc(nil)
+ }
+ 
+@@ -440,6 +446,7 @@ func (t *Endpoint) startSystemInterface(scope *adapter.Scope) error {
+ }
+ 
+ func (t *Endpoint) installSocketHooks() {
++	hooks.keepControl = false
+ 	if t.network.AutoRedirectOutputMark() != 0 {
+ 		netns.SetControlFunc(t.network.AutoRedirectOutputMarkFunc())
+ 	} else if t.platformInterface != nil && t.platformInterface.UsePlatformNetworkInterfaces() {
+@@ -453,6 +460,7 @@ func (t *Endpoint) installSocketHooks() {
+ 			// NEPacketTunnelProvider sockets are excluded from tunnel routes by
+ 			// NECP; the empty override only suppresses tailscale's own
+ 			// default-interface bind, which would select the sing-box utun.
++			hooks.keepControl = true
+ 			netns.SetControlFunc(func(string, string, syscall.RawConn) error {
+ 				return nil
+ 			})
+diff --git a/protocol/tailscale/hook_override_test.go b/protocol/tailscale/hook_override_test.go
+new file mode 100644
+index 0000000..552f270
+--- /dev/null
++++ b/protocol/tailscale/hook_override_test.go
+@@ -0,0 +1,54 @@
++//go:build with_gvisor && darwin
++
++package tailscale
++
++import (
++	"context"
++	"syscall"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing/common/control"
++	"github.com/sagernet/tailscale/net/netmon"
++	"github.com/sagernet/tailscale/net/netns"
++)
++
++// Counts the times something wants to change the socket.
++type touchedConn struct {
++	syscall.RawConn
++	touched int
++}
++
++func (c *touchedConn) Control(func(uintptr)) error { c.touched++; return nil }
++
++// An engine that a call still holds can open sockets after its replacement failed to start and closed.
++func TestSocketOverrideOutlivesTheLastEngine(t *testing.T) {
++	touches := func() int {
++		conn := new(touchedConn)
++		if err := netns.Listener(t.Logf, netmon.NewStatic()).Control("udp4", "192.0.2.1:53", conn); err != nil {
++			t.Fatal(err)
++		}
++		return conn.touched
++	}
++	hooks.Lock()
++	netns.SetControlFunc(nil)
++	hooks.Unlock()
++	if touches() == 0 {
++		t.Skip("no default route: Tailscale would not bind a socket here")
++	}
++	network := new(hookNetwork)
++	network.finder.UpdateInterfaces([]control.Interface{{Name: "override-test", Index: 1}})
++	scope := adapter.NewScope(context.Background(), nil)
++	if err := (&Endpoint{network: network, platformInterface: emptyOverride{}}).start(scope); err != nil {
++		t.Fatal(err)
++	}
++	if touches() != 0 {
++		t.Fatal("the running engine binds its sockets")
++	}
++	if err := scope.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if touches() != 0 {
++		t.Error("a socket opened after the last engine closed is bound to the default interface")
++	}
++}

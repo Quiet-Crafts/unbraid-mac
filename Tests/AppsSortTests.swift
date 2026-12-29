@@ -32,6 +32,26 @@ final class AppsSortTests: XCTestCase {
         XCTAssertEqual(names(rows, sort), ["c", "b", "a"])
     }
 
+    func testOnlyOneRowsNewRouteIsFollowed() {
+        let byRoute = AppsSort(terms: [.init(key: .route, ascending: true)]), byName = AppsSort(terms: [.init(key: .name, ascending: true)])
+        let routes: Set = ["Germany", "Italy", "Spain"]
+        func moved(_ old: [Row], _ new: [Row], sort: AppsSort? = nil, was: AppsSort? = nil, routes r: Set<String>? = nil) -> Int? {
+            let sort = sort ?? byRoute
+            return Row.moved(from: old.sorted(by: (was ?? sort).inOrder), to: new.sorted(by: sort.inOrder), sort: sort, was: was ?? sort, routes: r ?? routes)
+        }
+        let old = [row("a", route: "Germany"), row("b", route: "Germany"), row("c", route: "Italy")]
+        XCTAssertEqual(moved(old, [row("a", route: "Spain"), old[1], old[2]]), 2)
+        // Another order, sorted by name, or a new route that leaves the row where it was.
+        XCTAssertNil(moved(old, [row("a", route: "Spain"), old[1], old[2]], was: byName))
+        XCTAssertNil(moved(old, [row("a", route: "Spain"), old[1], old[2]], sort: byName))
+        XCTAssertNil(moved(old, [old[0], old[1], row("c", route: "Spain")]))
+        // Several at once, a search, a removal, and a route renamed.
+        XCTAssertNil(moved(old, [row("a", route: "Spain"), row("b", route: "Spain"), old[2]]))
+        XCTAssertNil(moved(old, [row("a", route: "Spain"), old[1]]))
+        XCTAssertNil(moved(old, [row("a", route: "Spain"), old[1], row("d", route: "Italy")]))
+        XCTAssertNil(moved(old, [old[0], old[1], row("c", route: "Austria")], routes: ["Germany", "Austria"]))
+    }
+
     func testIsAStrictOrderOnEqualRows() {
         XCTAssertFalse(AppsSort().inOrder(row("Same"), row("Same")))
     }

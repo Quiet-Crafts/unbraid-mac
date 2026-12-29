@@ -1,0 +1,175 @@
+Changes to sing-box v1.14.7 (GNU GPL v3.0 or later), made by the unbraid authors on 2026-12-23 and 2026-12-24:
+A socket that serves IPv4 and IPv6 is recognised in both. macOS lists an IPv6 socket that takes IPv4 too with both flags;
+it was read as an IPv4 socket only, so a UDP packet that it sent over IPv6 belonged to no program and missed that
+program's rule. Only a socket on every address and connected to nobody is read as both, and it is asked last, so no answer
+that was found before changes. Where two programs hold such a port, neither is named.
+Applied after sing-box-darwin-udp-owner.patch by tools/build-libbox.sh.
+Tests: TestDarwinSocketForBothFamilies, TestDarwinPortHeldByTwoPrograms, TestDarwinOwnerOfARealSocketForBothFamilies.
+
+diff --git a/common/process/searcher_darwin_both_families_test.go b/common/process/searcher_darwin_both_families_test.go
+new file mode 100644
+index 0000000..833890a
+--- /dev/null
++++ b/common/process/searcher_darwin_both_families_test.go
+@@ -0,0 +1,106 @@
++//go:build darwin
++
++package process
++
++import (
++	"errors"
++	"net"
++	"net/netip"
++	"os"
++	"testing"
++
++	N "github.com/sagernet/sing/common/network"
++)
++
++// An IPv6 socket on every address that takes IPv4 too, as the system lists it, sends in both families.
++func TestDarwinSocketForBothFamilies(t *testing.T) {
++	both := darwinConnectionEntry{localAddr: netip.IPv4Unspecified(), remoteAddr: netip.IPv4Unspecified(), localPort: 50000, pid: 1, bothFamilies: true}
++	only4, loopback, connected := both, both, both
++	only4.bothFamilies = false
++	loopback.localAddr = netip.MustParseAddr("127.0.0.1")
++	connected.remoteAddr, connected.remotePort = netip.MustParseAddr("203.0.113.9"), 443
++	only6 := darwinConnectionEntry{localAddr: netip.IPv6Unspecified(), remoteAddr: netip.IPv6Unspecified(), localPort: 50000, pid: 2}
++	const from4, to4, from6, to6 = "10.0.0.2:50000", "203.0.113.1:443", "[2001:db8::1]:50000", "[2001:db8::2]:443"
++	for name, c := range map[string]struct {
++		network, source, destination string
++		entries                      []darwinConnectionEntry
++		pid                          uint32 // 0: nobody
++	}{
++		"both, IPv4":               {N.NetworkUDP, from4, to4, []darwinConnectionEntry{both}, 1},
++		"both, IPv6":               {N.NetworkUDP, from6, to6, []darwinConnectionEntry{both}, 1},
++		"IPv4 only, IPv6":          {N.NetworkUDP, from6, to6, []darwinConnectionEntry{only4}, 0},
++		"IPv6 only, IPv4":          {N.NetworkUDP, from4, to4, []darwinConnectionEntry{only6}, 0},
++		"this Mac only, IPv6":      {N.NetworkUDP, from6, to6, []darwinConnectionEntry{loopback}, 0},
++		"connected in IPv4, IPv6":  {N.NetworkUDP, from6, to6, []darwinConnectionEntry{connected}, 0},
++		"an IPv6 socket first":     {N.NetworkUDP, from6, to6, []darwinConnectionEntry{both, only6}, 2},
++		"TCP needs the exact pair": {N.NetworkTCP, from6, to6, []darwinConnectionEntry{both}, 0},
++	} {
++		got, _, err := matchDarwinConnectionEntry(c.entries, c.network, netip.MustParseAddrPort(c.source), netip.MustParseAddrPort(c.destination))
++		if got.pid != c.pid || (err == nil) != (c.pid != 0) || err != nil && !errors.Is(err, ErrNotFound) {
++			t.Errorf("%s: pid %d, %v", name, got.pid, err)
++		}
++	}
++}
++
++// Two sockets for both families can hold one port. Where two programs do, neither is named for an IPv6 packet from it;
++// a program that holds it twice still is, and a socket for IPv6 alone answers before either, as it did.
++func TestDarwinPortHeldByTwoPrograms(t *testing.T) {
++	first := darwinConnectionEntry{localAddr: netip.IPv4Unspecified(), remoteAddr: netip.IPv4Unspecified(), localPort: 50000, pid: 1, lastPID: 1, bothFamilies: true}
++	second, usedByAnother := first, first
++	second.pid, second.lastPID = 2, 2
++	usedByAnother.lastPID = 4
++	only6 := darwinConnectionEntry{localAddr: netip.IPv6Unspecified(), remoteAddr: netip.IPv6Unspecified(), localPort: 50000, pid: 3, lastPID: 3}
++	source, destination := netip.MustParseAddrPort("[2001:db8::1]:50000"), netip.MustParseAddrPort("[2001:db8::2]:443")
++	for name, c := range map[string]struct {
++		entries []darwinConnectionEntry
++		pid     uint32 // 0: nobody
++	}{
++		"two programs":                       {[]darwinConnectionEntry{first, second}, 0},
++		"two programs, the other order":      {[]darwinConnectionEntry{second, first}, 0},
++		"two programs, then the first again": {[]darwinConnectionEntry{first, second, first}, 0},
++		"one program twice":                  {[]darwinConnectionEntry{first, first}, 1},
++		"one socket last used by another":    {[]darwinConnectionEntry{first, usedByAnother}, 0},
++		"an IPv6 socket after them":          {[]darwinConnectionEntry{first, second, only6}, 3},
++		"an IPv6 socket before them":         {[]darwinConnectionEntry{only6, second, first}, 3},
++	} {
++		got, _, err := matchDarwinConnectionEntry(c.entries, N.NetworkUDP, source, destination)
++		if got.pid != c.pid || (err == nil) != (c.pid != 0) || err != nil && !errors.Is(err, ErrNotFound) {
++			t.Errorf("%s: pid %d, %v", name, got.pid, err)
++		}
++	}
++}
++
++// The system's own list, with sockets of this test: on every address, then bound to one address, then connected.
++func TestDarwinOwnerOfARealSocketForBothFamilies(t *testing.T) {
++	want, err := getExecPathFromPID(uint32(os.Getpid()))
++	if err != nil {
++		t.Fatal(err)
++	}
++	owned := func(name string, source, destination netip.AddrPort) {
++		t.Helper()
++		if owner, err := newDarwinConnectionFinder(0).find(N.NetworkUDP, source, destination); err != nil || owner.ProcessPath != want {
++			t.Errorf("%s from %v: %v, %v", name, source, owner, err)
++		}
++	}
++	every, err := net.ListenPacket("udp", "[::]:0")
++	if err != nil {
++		t.Skip("no IPv6 here: ", err)
++	}
++	defer every.Close()
++	port := uint16(every.LocalAddr().(*net.UDPAddr).Port)
++	owned("every address", netip.AddrPortFrom(netip.MustParseAddr("10.0.0.2"), port), netip.MustParseAddrPort("203.0.113.1:443"))
++	owned("every address", netip.AddrPortFrom(netip.MustParseAddr("2001:db8::1"), port), netip.MustParseAddrPort("[2001:db8::2]:443"))
++	one, err := net.ListenPacket("udp", "[::1]:0")
++	if err != nil {
++		t.Skip("no IPv6 here: ", err)
++	}
++	defer one.Close()
++	here := one.LocalAddr().(*net.UDPAddr).AddrPort()
++	owned("one address", here, netip.MustParseAddrPort("[2001:db8::2]:443"))
++	connected, err := net.Dial("udp", here.String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer connected.Close()
++	owned("connected", connected.LocalAddr().(*net.UDPAddr).AddrPort(), here)
++}
+diff --git a/common/process/searcher_darwin_shared.go b/common/process/searcher_darwin_shared.go
+index 6704cce..5b3a191 100644
+--- a/common/process/searcher_darwin_shared.go
++++ b/common/process/searcher_darwin_shared.go
+@@ -42,6 +42,14 @@ type darwinConnectionEntry struct {
+ 	pid        uint32
+ 	lastPID    uint32
+ 	uid        int32
++
++	bothFamilies bool // Unbraid: an IPv6 socket that serves IPv4 too; its addresses are read as IPv4
++}
++
++// takesIPv6Too reports whether an entry that is read as IPv4 is as much an IPv6 one: a socket for both families, on every
++// address and connected to nobody. Once it is bound to an address or connected, the system lists its one family.
++func (e darwinConnectionEntry) takesIPv6Too() bool {
++	return e.bothFamilies && e.localAddr == netip.IPv4Unspecified() && e.remotePort == 0 && e.remoteAddr.IsUnspecified()
+ }
+ 
+ type darwinConnectionMatchKind uint8
+@@ -214,6 +222,7 @@ func parseDarwinConnectionEntry(inp []byte, so []byte) (darwinConnectionEntry, b
+ 		entry.pid = pid
+ 	}
+ 	flag := inp[darwinXinpcbVFlag]
++	entry.bothFamilies = flag&0x3 == 0x3
+ 	switch {
+ 	case flag&0x1 != 0:
+ 		entry.remoteAddr = netip.AddrFrom4([4]byte(inp[darwinXinpcbForeignAddr+darwinXinpcbIPv4Addr : darwinXinpcbForeignAddr+darwinXinpcbIPv4Addr+4]))
+@@ -237,7 +246,17 @@ func matchDarwinConnectionEntry(entries []darwinConnectionEntry, network string,
+ 	var hasLocalFallback bool
+ 	var wildcardFallback darwinConnectionEntry
+ 	var hasWildcardFallback bool
++	// Unbraid: asked last, so it only answers where nothing did.
++	var bothFallback darwinConnectionEntry
++	var hasBothFallback, bothShared bool
+ 	for _, entry := range entries {
++		if network == N.NetworkUDP && sourceAddr.Is6() && entry.localPort == source.Port() && entry.takesIPv6Too() {
++			if !hasBothFallback {
++				hasBothFallback, bothFallback = true, entry
++			} else if entry.pid != bothFallback.pid || entry.lastPID != bothFallback.lastPID {
++				bothShared = true // two programs hold the port: none is named
++			}
++		}
+ 		if entry.localPort != source.Port() || sourceAddr.BitLen() != entry.localAddr.BitLen() {
+ 			continue
+ 		}
+@@ -266,6 +285,9 @@ func matchDarwinConnectionEntry(entries []darwinConnectionEntry, network string,
+ 	if hasWildcardFallback {
+ 		return wildcardFallback, darwinConnectionMatchWildcardFallback, nil
+ 	}
++	if hasBothFallback && !bothShared {
++		return bothFallback, darwinConnectionMatchWildcardFallback, nil
++	}
+ 	return darwinConnectionEntry{}, darwinConnectionMatchExact, ErrNotFound
+ }
+ 

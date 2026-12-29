@@ -38,7 +38,8 @@ nonisolated enum Manual {
             + "data-ciphers-fallback ncp-disable auth remote-cert-tls remote-cert-eku remote-cert-ku ns-cert-type "
             + "verify-x509-name tls-version-min tls-version-max tls-cert-profile comp-lzo compress allow-compression "
             + "mssfix fragment tun-mtu reneg-sec reneg-bytes reneg-pkts ping ping-restart keepalive tls-timeout "
-            + "hand-window explicit-exit-notify replay-window peer-fingerprint key-method tls-cipher pull-filter compat-mode block-ipv6")
+            + "hand-window explicit-exit-notify replay-window peer-fingerprint key-method tls-cipher pull-filter compat-mode block-ipv6 "
+            + "dhcp-option dns route-nopull")
 
     /// Directives that only affect the host OS, routing, logging or scripts; sing-box decides routing itself, scripts never run.
     private static let ignored = words(
@@ -46,12 +47,12 @@ nonisolated enum Manual {
             + "connect-retry connect-retry-max connect-timeout server-poll-timeout auth-nocache fast-io float sndbuf rcvbuf "
             + "socket-flags tcp-nodelay tcp-queue-limit txqueuelen user group daemon log log-append syslog status "
             + "suppress-timestamps script-security up down up-restart down-pre route-up route-pre-down ipchange setenv "
-            + "setenv-safe route route-ipv6 route-gateway route-metric route-delay route-method route-noexec route-nopull "
-            + "redirect-gateway redirect-private block-outside-dns dhcp-option dhcp-renew dhcp-release register-dns "
+            + "setenv-safe route route-ipv6 route-gateway route-metric route-delay route-method route-noexec "
+            + "redirect-gateway redirect-private block-outside-dns dhcp-renew dhcp-release register-dns "
             + "ifconfig-noexec ifconfig-nowarn push-peer-info disable-occ ignore-unknown-option remote-random-hostname "
             + "tls-exit ping-exit ping-timer-rem inactive lport local bind topology "
             + "tun-ipv6 mlock mtu-disc mtu-test link-mtu tun-mtu-extra dev-node ip-win32 win-sys keysize "
-            + "x509-username-field opt-verify dns allow-pull-fqdn tran-window auth-token show-ciphers")
+            + "x509-username-field opt-verify allow-pull-fqdn tran-window auth-token show-ciphers")
 
     private static let rejected = [
         "pkcs12": "PKCS#12 bundles aren't supported; use a .ovpn with inline <ca>, <cert> and <key> blocks",
@@ -88,6 +89,9 @@ nonisolated enum Manual {
         var seq: [(String, [String])] = []
 
         func has(_ k: String) -> Bool { d[k] != nil }
+        /// Where an option or <block> first stands: an error says the line, never the file's own text.
+        var lines: [String: Int] = [:]
+        func at(_ k: String) -> String { lines[k].map { " at line \($0)" } ?? "" }
         func arg(_ k: String, _ i: Int = 0) -> String? { d[k]?.last.flatMap { $0.indices.contains(i) ? $0[i] : nil } }
         func last(_ k: String...) -> (String, [String])? { seq.last { k.contains($0.0) } }
     }
@@ -104,7 +108,11 @@ nonisolated enum Manual {
             if next.utf16.count > maxSsName { break }
             out = next
         }
-        return out
+        return out.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    /// A name as typed or taken from a file, cut to 40 characters, with no space left where it was cut.
+    static func cleanName(_ raw: String) -> String {
+        String(raw.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40)).trimmingCharacters(in: .whitespacesAndNewlines)
     }
     /// Kotlin's `lines()`: keeps empty lines, splits on \n, \r\n and \r.
     private static func lines(_ s: String) -> [String] { s.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) }
@@ -139,9 +147,9 @@ nonisolated enum Manual {
 
     private static func read(_ text: String) throws -> Cfg {
         var c = Cfg()
-        var open: String?
+        var open: String?, openedAt = 0
         var buf = ""
-        for raw in lines(text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text) {
+        for (i, raw) in lines(text.hasPrefix("\u{FEFF}") ? String(text.dropFirst()) : text).enumerated() {
             let line = trim(raw)
             if let o = open {
                 if line == "</\(o)>" {
@@ -152,14 +160,14 @@ nonisolated enum Manual {
             }
             let t = tokens(line)
             guard let first = t.first else { continue }
-            if t.count == 1 && first.hasPrefix("<") && first.hasSuffix(">") && !first.hasPrefix("</") { open = String(first.dropFirst().dropLast()); continue }
+            if t.count == 1 && first.hasPrefix("<") && first.hasSuffix(">") && !first.hasPrefix("</") { open = String(first.dropFirst().dropLast()); openedAt = i + 1; c.lines[first] = c.lines[first] ?? i + 1; continue }
             let name = first.hasPrefix("--") ? String(first.dropFirst(2)) : first
-            if c.d[name] == nil { c.keys.append(name) }
+            if c.d[name] == nil { c.keys.append(name); c.lines[name] = i + 1 }
             let args = Array(t.dropFirst())
             c.d[name, default: []].append(args)
             c.seq.append((name, args))
         }
-        if let open { throw Fail("Unterminated <\(open)> block") }
+        if open != nil { throw Fail("Unterminated block at line \(openedAt)") }
         return c
     }
 
@@ -173,7 +181,7 @@ nonisolated enum Manual {
     private static func network(_ s: String) throws -> String {
         var n = s.lowercased()
         if n.hasSuffix("-client") { n.removeLast(7) }
-        try req(words("udp udp4 udp6 tcp tcp4 tcp6").contains(n), "Unsupported protocol: \(s)")
+        try req(words("udp udp4 udp6 tcp tcp4 tcp6").contains(n), "Unsupported protocol (use udp or tcp)")
         return n
     }
 
@@ -184,15 +192,20 @@ nonisolated enum Manual {
 
     private static func ciphers(_ k: String, _ v: String) throws -> [String] {
         try v.uppercased().split(separator: ":").map(String.init).map {
-            try req($0.wholeMatch(of: cipher) != nil, "Unsupported cipher in \(k): \($0) (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)")
+            try req($0.wholeMatch(of: cipher) != nil, "Unsupported cipher in \(k) (use AES-GCM, ChaCha20 or an AES/Camellia/ARIA CBC cipher)")
             return $0
         }
     }
 
+    // Older versions saved these profiles. Keep them readable in backups and check them when picking a route.
+    private static func problem(_ c: Cfg) -> String? { c.arg("fragment", 1) == "mtu" ? "The mtu option on a fragment line isn't supported." : nil }
+
+    static func ovpnProblem(_ p: OvpnProfile) -> String? { (try? read(p.config)).flatMap { problem($0) } }
+
     /// Validates a .ovpn and keeps it with its login. Throws Fail with a readable reason.
     static func parseOvpn(_ text: String, name: String, username: String, password: String) throws -> OvpnProfile {
         let p = OvpnProfile(name: name, config: text, username: username, password: password)
-        _ = try build("check", p)
+        _ = try build("check", p, importing: true)
         return p
     }
 
@@ -227,12 +240,84 @@ nonisolated enum Manual {
         return issues.isEmpty ? nil : "This config \(issues.joined(separator: ", "))." + risk
     }
 
+    /// What an import must confirm before saving: server details that changed from the saved copy and weak security.
+    static func importNotice(saved: OwnServer?, next: OwnServer) -> String? {
+        func address(_ p: SsProfile) -> String { p.server.contains(":") ? "[\(p.server)]:\(p.port)" : "\(p.server):\(p.port)" }
+        var change: String?
+        if let saved, let old = saved.wg, let new = next.wg {
+            let key = old.publicKey != new.publicKey
+            if key || old.endpoint != new.endpoint {
+                let what = !key ? "address" : old.endpoint == new.endpoint ? "public key" : "address and public key"
+                change = "The WireGuard \(what) changed for “\(Backup.label(saved.name, or: "this server"))”.\n"
+                    + "Saved: \(Backup.label(old.endpoint, or: "unknown", 300))\nNew: \(new.endpoint)"
+                    + (key ? "\nSaved public key: \(Backup.label(old.publicKey, or: "unknown", 64))\nNew public key: \(new.publicKey)" : "")
+            }
+        } else if let saved, let old = saved.ss, let new = next.ss, address(old) != address(new) {
+            change = "The Shadowsocks address changed for “\(Backup.label(saved.name, or: "this server"))”.\n"
+                + "Saved: \(Backup.safe(address(old), 261))\nNew: \(address(new))"
+        } else if let saved, saved.ovpn != nil, let new = next.ovpn {
+            var seen = Set<String>()
+            let hosts = ovpnHosts(new).filter { seen.insert($0).inserted }
+                .map { Backup.label($0, or: "unknown", 253) }.joined(separator: ", ")
+            change = "The backup kept only the OpenVPN name “\(Backup.label(saved.name, or: "this server"))”. Check the address before importing.\nNew: \(hosts)"
+        }
+        var weak: String?
+        if let o = next.ovpn { weak = (try? weakness(o)) ?? nil } else if let s = next.ss { weak = weakness(s) }
+        let parts = [change, weak.map { "Weak security: \($0)" }].compactMap { $0 }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
+    }
+
     static func weakness(_ p: SsProfile) -> String? {
         p.method.contains("gcm") || p.method.contains("poly1305") ? nil : "\(p.method) has no integrity check." + risk
     }
 
     /// A sing-box `openvpn-client` endpoint for `p`.
-    static func ovpnEndpoint(_ tag: String, _ p: OvpnProfile) throws -> J { try build(tag, p) }
+    static func ovpnEndpoint(_ tag: String, _ p: OvpnProfile) throws -> J { try build(tag, p, importing: false) }
+
+    /// The host of every `remote` line of `p`, as the engine is given them; empty when it won't read.
+    static func ovpnHosts(_ p: OvpnProfile) -> [String] {
+        guard let c = try? read(p.config) else { return [] }
+        return (c.d["remote"] ?? []).map { $0.first ?? "" }
+    }
+
+    struct OvpnDns: Equatable {
+        let fallback: String?
+        let noPull: Bool
+    }
+
+    /// The tunnel has room for one plain IPv4 fallback. Numbered servers take precedence in priority order.
+    static func ovpnDns(_ p: OvpnProfile) -> OvpnDns {
+        guard let c = try? read(p.config) else { return OvpnDns(fallback: nil, noPull: false) }
+        func ipv4(_ s: String) -> Bool { !s.contains("/") && s == s.trimmingCharacters(in: .whitespacesAndNewlines) && FilterServer.ipv4(s) }
+        var groups: [Int: [[String]]] = [:]
+        for a in c.d["dns"] ?? [] where a.count >= 4 && a[0] == "server" && Int(a[1]) != nil {
+            groups[Int(a[1])!, default: []].append(a)
+        }
+        var fallback: String?
+        for key in groups.keys.sorted() {
+            let group = groups[key]!
+            // Only general, plain UDP groups that don't require validation can serve as the fallback.
+            let plain = group.allSatisfy { a in
+                switch a[2] {
+                case "address": return true
+                case "transport": return a.count == 4 && a[3] == "plain"
+                case "dnssec": return a.count == 4 && ["no", "optional"].contains(a[3].lowercased())
+                default: return false
+                }
+            }
+            guard plain else { continue }
+            let found = group.filter { $0[2] == "address" }.flatMap { $0.dropFirst(3) }
+                .map { $0.hasSuffix(":53") ? String($0.dropLast(3)) : $0 }
+                .first(where: ipv4)
+            if let found { fallback = found; break }
+        }
+        if fallback == nil {
+            fallback = (c.d["dhcp-option"] ?? []).lazy.compactMap { a in
+                a.first == "DNS" && a.count > 1 && ipv4(a[1]) ? a[1] : nil
+            }.first
+        }
+        return OvpnDns(fallback: fallback, noPull: c.has("route-nopull"))
+    }
 
     /// The login to use: what was typed wins; otherwise the profile's inline `<auth-user-pass>` block (username line, password line).
     private static func login(_ p: OvpnProfile, _ inline: String?) -> (String, String) {
@@ -241,16 +326,16 @@ nonisolated enum Manual {
         return l.count >= 2 ? (trim(l[0]), l[1]) : ("", "")
     }
 
-    private static func build(_ tag: String, _ p: OvpnProfile) throws -> J {
+    private static func build(_ tag: String, _ p: OvpnProfile, importing: Bool) throws -> J {
         try req(p.config.utf16.count <= maxOvpn, "That file is too large for an OpenVPN config")
         let c = try read(p.config)
         for k in c.keys {
             if let why = rejected[k] { throw Fail(why) }
-            try req(used.contains(k) || ignored.contains(k), "Unsupported OpenVPN option: \(k)")
+            try req(used.contains(k) || ignored.contains(k), "Unsupported OpenVPN option\(c.at(k))")
         }
         for k in c.blockKeys {
             if let why = rejected[k] { throw Fail(why) }
-            try req(blockNames.contains(k), "Unsupported OpenVPN block: <\(k)>")
+            try req(blockNames.contains(k), "Unsupported OpenVPN block\(c.at("<\(k)>"))")
         }
         try req(c.has("client") || (c.has("tls-client") && c.has("pull")), "Not a client profile (no 'client' line)")
         let dev = c.arg("dev"), devType = c.arg("dev-type")
@@ -259,7 +344,7 @@ nonisolated enum Manual {
 
         var defaultPort = 1194
         if let v = c.last("port", "rport")?.1.first {
-            guard let n = Int(v) else { throw Fail("Invalid port: \(v)") }
+            guard let n = Int(v) else { throw Fail("Invalid port") }
             defaultPort = n
         }
         let defaultNet = try network(c.arg("proto") ?? "udp")
@@ -267,12 +352,14 @@ nonisolated enum Manual {
         for a in c.d["remote"] ?? [] {
             let host = a.first ?? ""
             try req(!trim(host).isEmpty, "Empty remote host")
+            // An older saved profile must still build alongside the other routes.
+            if importing { try req(host.caseInsensitiveCompare("YOUR_SERVER_IP") != .orderedSame, "Replace YOUR_SERVER_IP in the file with your NAS address or DDNS name") }
             var port = defaultPort
             if a.count > 1 {
-                guard let n = Int(a[1]) else { throw Fail("Invalid remote port: \(a[1])") }
+                guard let n = Int(a[1]) else { throw Fail("Invalid remote port") }
                 port = n
             }
-            try req((1...65535).contains(port), "Remote port out of range: \(port)")
+            try req((1...65535).contains(port), "Remote port out of range")
             let net = try a.count > 2 ? network(a[2]) : defaultNet
             remotes.append((host, port, net))
         }
@@ -296,7 +383,7 @@ nonisolated enum Manual {
 
         var compat = 0
         if let v = c.arg("compat-mode") {
-            guard let m = v.wholeMatch(of: /([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/) else { throw Fail("Invalid compat-mode: \(v)") }
+            guard let m = v.wholeMatch(of: /([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})/) else { throw Fail("Invalid compat-mode") }
             compat = Int(m.1)! * 10000 + Int(m.2)! * 100 + Int(m.3)!
         }
         let before24 = compat > 0 && compat < 20400
@@ -310,6 +397,7 @@ nonisolated enum Manual {
         var named: String?
         for (k, a) in c.seq where k == "cipher" || k == "data-ciphers-fallback" { named = try single(k, a) }
         let explicit = try (c.arg("data-ciphers") ?? c.arg("ncp-ciphers")).map { try ciphers("data-ciphers", $0) }
+        if importing, let why = problem(c) { throw Fail(why) }
         var pinned: [String]?
         if c.has("ncp-disable") {
             guard let cip = c.arg("cipher") else { throw Fail("ncp-disable needs a cipher line") }
@@ -331,22 +419,22 @@ nonisolated enum Manual {
                 s.hasPrefix("TLS-") && s.contains("-WITH-") ? s.replacingOccurrences(of: "-", with: "_") : String(s)
             }.joined(separator: ":")
         }
-        if let v = tlsCipher, let bad = v.split(separator: ":", omittingEmptySubsequences: false).first(where: { !tlsCiphers.contains(String($0)) }) {
-            throw Fail("Unsupported tls-cipher: \(bad) (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)")
+        if let v = tlsCipher, v.split(separator: ":", omittingEmptySubsequences: false).contains(where: { !tlsCiphers.contains(String($0)) }) {
+            throw Fail("Unsupported tls-cipher (only the TLS 1.2 suites sing-box implements, by OpenSSL or IANA name)")
         }
         let auth = c.arg("auth")?.uppercased()
-        if let auth { try req(digests.contains(auth), "Unsupported auth digest: \(auth)") }
+        if let auth { try req(digests.contains(auth), "Unsupported auth digest") }
 
         var lzo: String?
         if c.has("comp-lzo") {
             let v = (c.arg("comp-lzo") ?? "adaptive").lowercased()
-            try req(words("yes no adaptive asym").contains(v), "Unsupported comp-lzo value: \(v)")
+            try req(words("yes no adaptive asym").contains(v), "Unsupported comp-lzo value")
             lzo = v
         }
         var compress: String?
         if c.has("compress") {
             let v = (c.arg("compress") ?? "stub").lowercased()
-            try req(words("stub stub-v2 lz4 lz4-v2").contains(v), "Unsupported compression: compress \(v)")
+            try req(words("stub stub-v2 lz4 lz4-v2").contains(v), "Unsupported compression")
             compress = v
         }
         let compressing = (lzo != nil && lzo != "no") || compress?.hasPrefix("lz4") == true
@@ -377,17 +465,18 @@ nonisolated enum Manual {
         if needsLogin { o["username"] = .s(user); o["password"] = .s(pass) }
         if let r = c.arg("auth-retry") {
             try req(words("none nointeract interact").contains(r), "Invalid auth-retry")
-            o["auth_retry"] = .s(r)
+            // There is no prompt for a replacement login during a connection.
+            o["auth_retry"] = .s(r == "interact" ? "none" : r)
         }
 
         var tls: [String: J] = [:]
         if let a = c.d["verify-x509-name"]?.last {
             guard let name = a.first else { throw Fail("Invalid verify-x509-name") }
             let type = a.count > 1 ? a[1] : "subject"
-            try req(words("subject name name-prefix").contains(type), "Invalid verify-x509-name type: \(type)")
+            try req(words("subject name name-prefix").contains(type), "Invalid verify-x509-name type")
             if let fields = c.d["x509-username-field"]?.last {
                 try req(type == "subject" || (fields.count == 1 && fields[0].lowercased() == "cn"),
-                        "verify-x509-name with x509-username-field \(fields.joined(separator: " ")) isn't supported: only the certificate's CN can be checked")
+                        "verify-x509-name with this x509-username-field isn't supported: only the certificate's CN can be checked")
             }
             tls["server_name"] = .s(name); tls["server_name_type"] = .s(type)
         }
@@ -426,7 +515,7 @@ nonisolated enum Manual {
                 try req(shorthand == "server" || shorthand == "client", "Invalid remote-cert-tls")
                 tls["remote_certificate_tls"] = .s(shorthand)
             } else if needsKu && kuEmpty {
-                throw Fail("remote-cert-eku \(v) can't be combined with remote-cert-tls or a bare remote-cert-ku (which require a key-usage extension); list the key usages (remote-cert-ku a0 88) or drop one")
+                throw Fail("This remote-cert-eku can't be combined with remote-cert-tls or a bare remote-cert-ku (which require a key-usage extension); list the key usages (remote-cert-ku a0 88) or drop one")
             } else { tls["remote_certificate_eku"] = .s(v) }
         }
         // Alone, a bare remote-cert-ku only demands that a key-usage extension exist: no engine field says that.
@@ -440,14 +529,14 @@ nonisolated enum Manual {
         if let v = c.arg("tls-version-min") { try req(tlsVersions.contains(v), "Invalid tls-version-min"); tls["version_min"] = .s(v) }
         if let v = c.arg("tls-version-max") { try req(tlsVersions.contains(v), "Invalid tls-version-max"); tls["version_max"] = .s(v) }
         if let v = tlsCipher { tls["cipher"] = .s(v) }
-        if let v = c.arg("tls-cert-profile") { try req(profiles.contains(v), "Unsupported tls-cert-profile: \(v)"); tls["certificate_profile"] = .s(v) }
+        if let v = c.arg("tls-cert-profile") { try req(profiles.contains(v), "Unsupported tls-cert-profile"); tls["certificate_profile"] = .s(v) }
         if let w = wraps.first {
             var wrap: [String: J] = ["type": .s(w.replacingOccurrences(of: "-", with: "_")), "key": .s(try pems(w, c.blocks[w]!))]
             if w == "tls-auth", let dir = c.arg("tls-auth", 1).flatMap({ $0 != "[inline]" ? $0 : nil }) ?? c.arg("key-direction") {
                 switch dir {
                 case "0": wrap["direction"] = "server"
                 case "1": wrap["direction"] = "client"
-                default: throw Fail("Invalid key-direction: \(dir)")
+                default: throw Fail("Invalid key-direction")
                 }
             }
             tls["control_wrap"] = .o(wrap)
@@ -536,6 +625,25 @@ nonisolated enum Manual {
 
     /// Parses a SIP002 (`ss://base64(method:password)@host:port/?plugin=…#name`, or with plain userinfo) or legacy `ss://base64(method:password@host:port)#name` link.
     static func parseSs(_ link: String, name: String = "") throws -> SsProfile {
+        let p = try readSs(link, name: name)
+        if let why = ssModeProblem(p) { throw Fail(why) }
+        return p
+    }
+
+    /// Distinguish a server link in `s` from a web address.
+    static func hasLink(_ s: String) -> Bool {
+        let lower = s.lowercased()
+        var search = lower.startIndex..<lower.endIndex
+        while let r = lower.range(of: "://", range: search) {
+            let before = lower[..<r.lowerBound]
+            if !(before.hasSuffix("http") || before.hasSuffix("https")) { return true }
+            search = r.upperBound..<lower.endIndex
+        }
+        return false
+    }
+
+    // Older backups may contain modes the picker has to block. Keep those servers readable.
+    static func readSs(_ link: String, name: String = "") throws -> SsProfile {
         try req(link.utf16.count <= maxSsLink, "That link is too long to be a Shadowsocks key")
         let s = trim(link)
         try req(!s.lowercased().hasPrefix("ssconf://"), "Dynamic ssconf:// keys aren't supported; use the ss:// key")
@@ -544,7 +652,9 @@ nonisolated enum Manual {
         // A fragment longer than a name may be is the provider's label, not a name someone chose: it is cut to what a
         // name may be (`fitName`, as `Importer` and `AppModel` cut one) instead of refusing the link, and the name the
         // import is given replaces it after this.
-        let tag = fitName(trim(try unpercent(rest.after("#"))))
+        let decodedTag = trim(try unpercent(rest.after("#")))
+        try req(!hasLink(rest) && !hasLink(decodedTag), "Paste one Shadowsocks link at a time")
+        let tag = fitName(decodedTag)
         let noFrag = rest.before("#")
         let query = noFrag.after("?")
         var body = noFrag.before("?")
@@ -565,22 +675,40 @@ nonisolated enum Manual {
         try req(userinfo.contains(":"), "The link has no method or password")
         let method = userinfo.before(":").lowercased()
         let password = userinfo.after(":")
-        try req(ssMethods.contains(method), "Unsupported Shadowsocks cipher: \(method)")
+        try req(ssMethods.contains(method), "Unsupported Shadowsocks cipher")
         try req(!password.isEmpty, "The link has an empty password")
 
-        let host = hostPort.hasPrefix("[") ? hostPort.after("[").before("]") : hostPort.beforeLast(":")
-        let port = Int(hostPort.afterLast(":", missing: ""))
+        let host: String, portText: String
+        if hostPort.hasPrefix("[") {
+            let tail = hostPort.after("]")
+            try req(tail.hasPrefix(":"), "The link has an invalid port")
+            host = hostPort.after("[").before("]")
+            portText = String(tail.dropFirst())
+        } else {
+            host = hostPort.beforeLast(":")
+            portText = hostPort.afterLast(":", missing: "")
+        }
         try req(!trim(host).isEmpty && !host.contains { $0.isWhitespace || $0 == "/" }, "The link has no server host")
         try req(host.utf16.count <= maxHost, "The link's server host is too long")
-        guard let port, (1...65535).contains(port) else { throw Fail("The link has an invalid port") }
+        guard let port = Int(portText), (1...65535).contains(port) else { throw Fail("The link has an invalid port") }
 
         var params: [String: String] = [:]
-        for kv in query.split(separator: "&") { params[kv.before("=")] = try unpercent(kv.after("=")) }
+        for kv in query.split(separator: "&") {
+            let key = try unpercent(String(kv.before("=")))
+            let value = try unpercent(String(kv.after("=")))
+            switch key.lowercased() {
+            case "type": try req(["", "tcp", "raw"].contains(value.lowercased()), "Unsupported Shadowsocks transport type. Use TCP or raw")
+            case "security": try req(["", "none"].contains(value.lowercased()), "This Shadowsocks security setting isn't supported")
+            case "uot": try req(["false", "0", "off", "no"].contains(value.lowercased()), "UDP over TCP (uot) isn't supported for Shadowsocks links")
+            default: break
+            }
+            params[key] = value
+        }
         try req(params["prefix"] == nil, "Outline connection prefixes aren't supported")
         let spec = params["plugin"].flatMap { trim($0).isEmpty ? nil : $0 }
         let pluginName = try spec.map { s in
             let n = s.before(";")
-            guard let p = ssPlugins[n] else { throw Fail("Unsupported Shadowsocks plugin: \(n) (only obfs-local and v2ray-plugin)") }
+            guard let p = ssPlugins[n] else { throw Fail("Unsupported Shadowsocks plugin (only obfs-local and v2ray-plugin)") }
             return p
         }
         let label = [name, tag].first { !trim($0).isEmpty } ?? host
@@ -598,10 +726,29 @@ nonisolated enum Manual {
         opts.replacingOccurrences(of: "\\", with: "").split(separator: ";", omittingEmptySubsequences: false).contains { trim($0.before("=")).lowercased() == "cert" }
     }
 
+    /// SIP003 takes the first mode and treats a backslash as quoting the next character.
+    static func ssModeProblem(_ p: SsProfile) -> String? {
+        guard p.plugin == "v2ray-plugin", let opts = p.pluginOpts else { return nil }
+        var part = ""
+        var key: String?
+        var escaped = false
+        for c in opts + ";" {
+            if escaped { part.append(c); escaped = false }
+            else if c == "\\" { escaped = true }
+            else if c == "=" && key == nil { key = part; part = "" }
+            else if c == ";" {
+                if (key ?? part) == "mode" { return key != nil && part == "websocket" ? nil : "Use WebSocket mode for v2ray-plugin" }
+                key = nil; part = ""
+            } else { part.append(c) }
+        }
+        return nil
+    }
+
     /// Whether `p` is a Shadowsocks server `parseSs` would read back as itself, judged field by field instead of by
     /// writing it out as a link and reading it again: a profile with an inline certificate writes as a link past
     /// `maxSsLink`, and a round trip would refuse a backup that restores as it saved. Every check here is one `parseSs`
-    /// makes, so a file can't hold what an import never makes.
+    /// makes, so a file can't hold what an import never makes. An older backup's v2ray-plugin mode is kept readable and
+    /// blocked when its route is picked (`ssModeProblem`).
     static func ssIsSane(_ p: SsProfile) -> Bool {
         (1...65535).contains(p.port) && ssMethods.contains(p.method) && !p.password.isEmpty
             && ("\(p.method):\(p.password)").utf16.count <= maxSsUserinfo
@@ -714,7 +861,7 @@ nonisolated struct ProxyForm: Equatable {
     var passwordError: String? { tried && login != nil && password.isEmpty ? "Enter the password for this username." : nil }
 
     var displayName: String {
-        let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let n = Manual.cleanName(name)
         return !n.isEmpty ? n : onThisMac ? "Proxy on this Mac" : String(host.prefix(40))
     }
     /// The sheet's status line: "SOCKS5 · proxy.example.net · Port 1080", "SOCKS5 · This Mac · Port 1080".
@@ -809,7 +956,7 @@ nonisolated extension Setup {
 
     /// Renames proxy server [item] on every route using it.
     mutating func renameProxy(_ item: String, _ name: String) {
-        let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+        let n = Manual.cleanName(name)
         guard !n.isEmpty else { return }
         for i in routes.indices where routes[i].socks5?.item == item { routes[i].socks5?.name = n }
     }
@@ -856,8 +1003,10 @@ nonisolated extension Setup {
 nonisolated extension Route {
     /// The place an own server's route shows in its header: its kind alone ("Shadowsocks", "SOCKS5"), never a provider's
     /// city or "Fastest". Nil for a provider route.
-    var ownPlace: String? {
-        wg != nil ? "WireGuard" : ovpn != nil ? "OpenVPN" : ss != nil ? "Shadowsocks" : socks5 != nil ? "SOCKS5" : tsExit != nil ? "Tailscale exit" : nil
+    var ownPlace: String? { ownPlace(netbirdSupported: Setup.netbirdSupported) }
+
+    func ownPlace(netbirdSupported: Bool) -> String? {
+        wg != nil ? "WireGuard" : ovpn != nil ? "OpenVPN" : ss != nil ? "Shadowsocks" : socks5 != nil ? "SOCKS5" : tsExit != nil ? "Tailscale exit" : netbirdSupported && nbExit != nil ? NbPicker.subtitle : nil
     }
 
     /// What tells this route apart from another of the same name in menus: the address an imported route reaches (a
@@ -866,16 +1015,17 @@ nonisolated extension Route {
     /// An imported route's `loc` is the default one, no provider's.
     var nameDetail: String? {
         if let x = socks5 { return x.endpoint }
+        if Setup.netbirdSupported, let nbExit { return NbPicker.label(nbExit) }
         let address = wg.map { w in String(w.endpoint[..<(w.endpoint.lastIndex(of: ":") ?? w.endpoint.endIndex)]) } ?? ss?.server ?? (tsName != nil ? tsExit : nil)
         if imported { return address.map(Self.shown).flatMap { $0.isEmpty ? nil : $0 } ?? ownPlace }
         if customName != nil {
             // Where it comes out: the server or city, else the country, and a server group (Nord's P2P, say) when set.
             let group = nordGroups.first { $0.key != nil && $0.key == loc.group }?.label
-            return [loc.pinned?.name ?? loc.city ?? originalName, group].compactMap { $0 }.joined(separator: " · ")
+            return [loc.pinName ?? loc.city ?? originalName, group].compactMap { $0 }.joined(separator: " · ")
         }
         // A Proton route's group is the server list it came from (an internal tag), never something to show.
         let group = loc.group.flatMap { ProtonSourceIdentity.Source(rawValue: $0) == nil ? $0 : nil }
-        return loc.city ?? group ?? Providers.get(loc.provider)?.name
+        return loc.pinCity ?? loc.city ?? group ?? Providers.get(loc.provider)?.name
     }
 
     /// The server [s] this route runs on, as the route's header and the menu bar name it: its name and, where the
@@ -905,11 +1055,12 @@ nonisolated extension Setup {
         if id == DIRECT { return "Direct" }
         if id == BLOCK { return "Blocked" }
         guard let r = route(id) else { return "Removed route" }
-        let matches = routes.filter { $0.id != id && $0.name == r.name }
+        let name = r.choiceName
+        let matches = routes.filter { $0.id != id && $0.choiceName == name }
         // A route named like Direct or Blocked never reads as them in a menu.
-        let reserved = [label(DIRECT), label(BLOCK)].contains { $0.caseInsensitiveCompare(r.name) == .orderedSame }
-        guard !matches.isEmpty || reserved, let detail = r.nameDetail else { return r.name }
-        let label = "\(r.name) · \(detail)"
+        let reserved = [label(DIRECT), label(BLOCK)].contains { $0.caseInsensitiveCompare(name) == .orderedSame }
+        guard !matches.isEmpty || reserved, let detail = r.nameDetail else { return name }
+        let label = r.loc.pinCity != nil && name == detail ? name : "\(name) · \(detail)"
         // A custom name can also be used for several routes into the same place.
         guard r.customName != nil, !r.imported else { return label }
         let samePlace = matches.filter { $0.nameDetail == detail }

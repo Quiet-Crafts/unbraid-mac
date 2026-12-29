@@ -7,6 +7,7 @@ import Synchronization
 /// entries; gluetun is an address-only fallback. Port/DNS defaults rest on gluetun and generated forum configs
 /// (AirVPN's pages were behind a bot wall). Simultaneous tunnels to the same server need separate devices' keys.
 nonisolated struct AirVpn: KeyProvider {
+    let sharedHosts = true
     let id = "airvpn"
     let name = "AirVPN"
     let fields = [Field(key: "key", label: "API key or WireGuard .conf", hint: "The API key, or the whole generated file", file: true)]
@@ -33,14 +34,23 @@ nonisolated struct AirVpn: KeyProvider {
         return try parseKey(input)
     }
 
-    @concurrent func entries(_ a: KeyAccount) async throws -> [Catalog.Entry] {
+    @concurrent private func live(_ a: KeyAccount) async throws -> [Catalog.Entry] {
+        let all = try Self.parse(try await status(), serverKey: a.publicKey ?? "")
+        guard !all.isEmpty else { throw Fail("Empty AirVPN server list") }
+        return all
+    }
+
+    @concurrent func entries(_ a: KeyAccount) async throws -> [Catalog.Entry] { try await entries(a, pin: nil) }
+
+    @concurrent private func entries(_ a: KeyAccount, pin: Server?) async throws -> [Catalog.Entry] {
         do {
-            let all = try Self.parse(try await status(), serverKey: a.publicKey ?? "")
-            guard !all.isEmpty else { throw Fail("Empty AirVPN server list") }
-            return all
+            return try await live(a)
         } catch {
             guard let key = a.publicKey else { throw error }
-            return try await catalogue().map { var e = $0; e.wgpubkey = key; e.ips = e.ipv4.map { [$0] } ?? []; return e }
+            let rows = try await catalogue()
+            // The catalogue can predate a pin: only the live list can confirm its removal.
+            if let pin, !rows.contains(where: { Catalog.identity($0.hostname) == Catalog.identity(pin.host) && $0.serverName == pin.name }) { throw error }
+            return rows.map { var e = $0; e.wgpubkey = key; e.ips = e.ipv4.map { [$0] } ?? []; return e }
         }
     }
 
@@ -511,7 +521,10 @@ nonisolated struct AirVpn: KeyProvider {
             kind = k
         }
         let all: [Catalog.Entry]?
-        if loc.pinned == nil { all = try await entries(a) } else { all = try? await entries(a) }
+        if let pin = loc.pinned {
+            // A saved address stands in when the live list can't be read; a restored pin has none.
+            if Catalog.Entry.publicIPv4(pin.ip) { all = try? await live(a) } else { all = try? await entries(a, pin: pin) }
+        } else { all = try await entries(a) }
         let link = try await link(loc, a) { if let all { return all }; throw Fail("AirVPN server list unavailable") }
         guard case .wg(let sv, let peer, _, _) = link else { return link }
         let offered: [Int] = (a.port == 47107 ? [47107, 1637] : [1637, 47107]) + [51820]

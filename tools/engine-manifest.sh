@@ -32,13 +32,20 @@ provenance() {
   pin=$(sed -n 's/^PIN=\([0-9a-f]\{40\}\)$/\1/p' "$ROOT/tools/build-libbox.sh") || return 1
   [[ $pin =~ ^[0-9a-f]{40}$ ]] || fail "no PIN in tools/build-libbox.sh" || return 1
   echo "source $pin"
+  # NetBird's commit and its one renamed protocol are in this script, not in a patch.
+  h=$(sha "$ROOT/tools/netbird-source.sh") || return 1
+  echo "source netbird-source.sh $h"
+  # The engine isn't whole without these: a missing one is an error, never a shorter record.
+  for p in netbird-embed netbird-mac netbird-wireguard-go-embed netbird-wireguard-go-wake sing-box-netbird sing-box-zzzzzzzzz-netbird-mac; do
+    [ -f "$dir/$p.patch" ] || fail "tools/$p.patch is missing" || return 1
+  done
   for p in "$dir"/sing-box-*.patch "$dir"/sing-openvpn-*.patch; do
     [ -f "$p" ] || fail "no engine patches in tools/" || return 1
     h=$(sha "$p") || return 1
     echo "patch ${p##*/} $h"
   done
   # Modules patched only when tools/ holds patches for them: none, no lines.
-  for p in "$dir"/sing-tun-*.patch "$dir"/gvisor-*.patch; do
+  for p in "$dir"/{sing-tun,gvisor,wireguard-go,tailscale,netbird}-*.patch; do
     [ -e "$p" ] || [ -L "$p" ] || continue
     h=$(sha "$p") || return 1
     echo "patch ${p##*/} $h"

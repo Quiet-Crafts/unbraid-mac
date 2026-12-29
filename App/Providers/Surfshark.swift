@@ -82,6 +82,21 @@ nonisolated struct Surfshark: KeyProvider {
         throw Fail("Surfshark's server list can't be reached right now")
     }
 
+    /// A place is offered only once one of its clusters has an address. A pin still uses its saved one.
+    @concurrent func freshCountries(_ account: String) async throws -> (countries: [Country], live: Bool, published: Int64?, failed: Bool) {
+        let all = try await entries(try keyAccount(account))
+        return (Catalog.countries(await usable(all, Location(provider: id), limit: .max)),
+                !all.isEmpty && !all.contains(where: \.bundled), all.first?.published, all.contains(where: \.refreshFailed))
+    }
+
+    /// Whether a saved place (not a pinned server) is still among those `countries` offers.
+    static func offers(_ loc: Location, _ countries: [Country]) -> Bool {
+        loc.pinned != nil || countries.contains { c in
+            (loc.country.map { $0 == c.name } ?? loc.countryCode.map { $0 == c.code } ?? true)
+                && (loc.region == nil || c.cities.contains { $0.key == loc.region })
+        }
+    }
+
     @concurrent func usable(_ all: [Catalog.Entry], _ loc: Location) async -> [Catalog.Entry] {
         await usable(all, loc, limit: 1)
     }

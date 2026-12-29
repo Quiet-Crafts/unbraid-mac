@@ -47,7 +47,7 @@ nonisolated enum WgConf {
         guard !address.isEmpty else { throw Fail("Config has no IPv4 address") }
         // An interface address: a valid IPv4 address with a prefix of at least 1.
         for value in address where Compiler.canonical(value) == nil || value.hasSuffix("/0") {
-            throw Fail("Address has an invalid value: \(value)")
+            throw Fail("Invalid Address in the config")
         }
         let allAllowed = list("[peer].allowedips")
         for value in allAllowed {
@@ -60,7 +60,7 @@ nonisolated enum WgConf {
                     && (parts.count == 1 || (!parts[1].isEmpty && parts[1].allSatisfy { $0.isASCII && $0.isNumber }))
                     && prefix.map { (0...128).contains($0) } == true
             } else { valid = Compiler.canonical(value) != nil }
-            guard valid else { throw Fail("AllowedIPs has an invalid range: \(value)") }
+            guard valid else { throw Fail("Invalid AllowedIPs range in the config") }
         }
         let allowed = allAllowed.filter { !$0.contains(":") }
         guard !allowed.isEmpty else { throw Fail("Config has no IPv4 AllowedIPs") }
@@ -106,7 +106,7 @@ nonisolated enum WgConf {
     /// IPs" list. An exit compiles to 0.0.0.0/0 whatever the profile says; the LAN settings decide local traffic.
     static func requireFullTunnel(_ p: WgPeer) throws {
         guard coversPublicIPv4(p.allowedIps) else {
-            throw Fail("This config only reaches \(p.allowedIps.joined(separator: ", ")); import it under Settings → Home instead")
+            throw Fail("This config only reaches \(p.allowedIps.joined(separator: ", ")); import it under Settings → Home access → Home WireGuard tunnel instead")
         }
     }
 

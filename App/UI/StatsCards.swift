@@ -125,7 +125,7 @@ struct StatsOff: View {
 let consentText = """
 Statistics stay on this Mac. They are never uploaded.
 Kept as hourly sums for today and the previous 8 days, daily sums for about 13 months, when the VPN was on or paused for 400 days, and your last 100 speed-test runs (routes tested together count as one) for up to 400 days.
-Only apps (by identifier), tools you added (by full path) and other programs (by their location on this Mac, with your home folder shown as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, speeds and speed-test exit IPs. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as "Other programs". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded.
+Only apps (by identifier), tools you added (by full path) and other programs (by their location on this Mac, with your home folder shown as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, and speeds. Speed tests also save the server or node address when available. M-Lab sees your public IP address. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as "Other programs". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded.
 Turn off or delete everything in Settings at any time.
 """
 
@@ -380,7 +380,7 @@ struct LiveCard: View {
                         ProgressView().controlSize(.small).frame(height: 30)
                     } else if phase != .on {
                         Button { model.connect(observeKey: true) } label: { Text(phase == .paused ? "Resume" : "Connect") }
-                            .contentButton(prominent: true)
+                            .contentButton(prominent: true).disabled(!model.canConnect)
                             .frame(height: 30)
                     }
                 }
@@ -400,26 +400,29 @@ struct LiveCard: View {
                 }
                 .font(.system(size: 12, design: .monospaced)).frame(height: 200).padding(.vertical, 8)
                 .accessibilityLabel("Download over the last minute: \(Units.rate(Double(live.downNow))) now")
-                Text("Per route · now").overline()
+                Text("Per route · last minute").overline()
                 let markWidth = Slash.columnWidth(for: exits) { running?.route($0)?.viaMark == true }
                 ForEach(exits, id: \.self) { exit in
                     let route = setup.route(exit)
                     let historyID = StatsMath.idOf(exit, setup: setup)
                     let saved = v.exits[historyID]
                     let name = saved?.name ?? route?.name ?? exit
+                    let samples = live.down[exit] ?? []
                     HStack(spacing: 12) {
                         RouteDot(color: saved?.color ?? Ink.dim, via: running?.route(exit)?.viaMark == true, columnWidth: markWidth)
                         VStack(alignment: .leading, spacing: 2) {
                             Text(RouteText.line(name, route: route, routes: setup.routes, compact: true)).lineLimit(1)
                                 .truncationMode(.middle)
                                 .accessibilityLabel(RouteText.line(name, route: route, routes: setup.routes))
+                            Text(StatsMath.liveSummary(samples)).font(.caption.monospacedDigit()).foregroundStyle(Ink.dim)
                             if route?.via != nil, !v.testedExits.contains(historyID) {
                                 Text("No speed tests for this route yet").font(.caption).foregroundStyle(Ink.dim)
                             }
                         }
                         Spacer()
-                        Text(Units.rate(Double(live.down[exit]?.last ?? 0))).font(.system(size: 12, design: .monospaced))
+                        Sparkline(values: samples, color: saved?.color ?? Ink.dim).frame(width: 160, height: 28)
                     }
+                    .accessibilityElement(children: .combine)
                 }
             }
             Button("Test a Route's Speed") { navigate(.speed) }.contentButton().controlSize(.small).padding(.top, 8)

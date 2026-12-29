@@ -9,6 +9,9 @@ nonisolated enum Units {
         return String(format: "%.\(decimals)f", (x * k).rounded(.toNearestOrAwayFromZero) / k)
     }
 
+    /// A number people count by, with its thousands apart: "5,000". The same everywhere, as the app's words are English.
+    static func number(_ n: Int) -> String { n.formatted(.number.locale(Locale(identifier: "en_US"))) }
+
     /// A byte count as a number and its unit, for a big figure with a small unit beside it: ("1.2", "GB").
     static func byteParts(_ b: Int64) -> (String, String) {
         let v = Double(b)

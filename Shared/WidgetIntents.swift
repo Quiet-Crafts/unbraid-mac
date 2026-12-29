@@ -1,6 +1,6 @@
 import AppIntents
 
-/// Tells the app to connect or to pause for 15 minutes (it lives in the menu bar). Widget buttons only: not offered
+/// Tells the app to connect, or to ask whether to pause for 15 minutes (it lives in the menu bar). Widget buttons only: not offered
 /// to Shortcuts or Spotlight.
 ///
 /// Built into the app as well as the widgets, as Apple's widget guide asks: an intent that may continue in the
@@ -18,7 +18,9 @@ nonisolated struct PauseIntent: AppIntent {
     static let title: LocalizedStringResource = "Pause unbraid for 15 minutes"
     static let isDiscoverable = false
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
-    func perform() async throws -> some IntentResult { try await WidgetAction.request("pause"); return .result() }
+    /// A widget can't show a question itself, and one stray click on the desktop is enough to press it: the app asks.
+    static let action = WidgetAction.askPause
+    func perform() async throws -> some IntentResult { try await WidgetAction.request(Self.action); return .result() }
 }
 
 /// Not taken in time: unbraid isn't running, or didn't get to it (busy, or App Nap with no window open).
@@ -94,9 +96,10 @@ nonisolated struct ConnectPauseIntent: AppIntent {
     /// Like the other intents: macOS can run it in the app, launching the app when it isn't running (Control Center
     /// starts unbraid this way); run in the extension instead, it can only reach an app that is already open.
     static let supportedModes: IntentModes = [.background, .foreground(.dynamic)]
+    /// Control Center is opened on purpose, so its Pause doesn't ask.
+    static func action(_ s: Snapshot, at now: Date) -> String { s.phase == .on && s.fresh(at: now) ? "pause" : "connect" }
     func perform() async throws -> some IntentResult {
-        let s = Snapshot.read()
-        try await WidgetAction.request(s.phase == .on && s.fresh(at: .now) ? "pause" : "connect")
+        try await WidgetAction.request(Self.action(Snapshot.read(), at: .now))
         return .result()
     }
 }

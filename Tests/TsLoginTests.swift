@@ -1,6 +1,335 @@
 import XCTest
 
 final class TsLoginTests: XCTestCase {
+    func testAccountChangesKeepThisMacsNetbird() {
+        let live = Home(netbird: true, nbManagementUrl: "https://example.org", nbSetupKey: "fixture-enrolment",
+                        nbNew: true, nbPrivateKey: "fixture-device", nbBrowserSignIn: 123,
+                        nbSignInHost: "login.example.org", nbSignInApp: "org.example.browser", nbHost: "example-device",
+                        nbSuffixAllowed: "lab.example.org", nbDns: [.init(names: "lab.example.org", servers: [], applies: true)],
+                        nbRefused: true, nbFilter: "192.0.2.53")
+        var stale = Home(tailscale: true, tsAuthKey: "fixture-tailscale", nbManagementUrl: "https://old.example.org")
+        stale.nbPrivateKey = "fixture-stale"
+        let first = TsAccount(id: "", login: "fixture-first")
+        let second = TsAccount(id: "abcd1234", home: stale)
+        let mesh = Route(id: "nb", nbExit: "example-exit")
+        var setup = Setup(routes: [mesh], defaultRoute: mesh.id, home: live)
+        setup.home.tailscale = true
+        setup.prefs.netbirdDns = false
+        var list = TsAccounts(entries: [first, second])
+        let change = list.prepare(second, in: setup, current: first)
+        var switched = change.after
+        XCTAssertEqual(switched.home.tsAuthKey, stale.tsAuthKey)
+        var expectedTailscale = second.home.withoutNetbird()
+        expectedTailscale.tsAccount = second.id
+        XCTAssertEqual(switched.home.withoutNetbird(), expectedTailscale)
+        XCTAssertEqual(switched.home.nbPrivateKey, live.nbPrivateKey)
+        XCTAssertEqual(list.entries.first?.home, list.entries.first?.home.withoutNetbird())
+        XCTAssertEqual(list.entries.last?.home, list.entries.last?.home.withoutNetbird())
+        switched.home.tsAccount = nil; switched.dropTailscale()
+        XCTAssertEqual(switched.home, live)
+        XCTAssertEqual(switched.routes, [mesh])
+        XCTAssertFalse(switched.prefs.netbirdDns)
+
+        let addition = list.prepare(TsAccount(id: "bbbb1234"), in: setup, current: first)
+        var adding = addition.after
+        XCTAssertEqual(adding.home.nbDns, live.nbDns)
+        adding.home.nbHost = "renamed-device"
+        addition.rollback(&adding)
+        var expected = setup.home
+        expected.nbHost = "renamed-device"
+        XCTAssertEqual(adding.home, expected)
+        list.entries.removeAll { $0.id == second.id }
+        list.clearLabel(first.id, home: adding.home)
+        XCTAssertEqual(list.entries.first?.home, list.entries.first?.home.withoutNetbird())
+    }
+    /// The browser let out for a sign-in goes back at whatever comes first.
+    func testTheSignInBrowserGoesBackAtTheFirstEnd() {
+        let yes = Date(timeIntervalSince1970: 1_800_000_000)
+        var s = Setup(routes: [Route(id: "ts", tsExit: "100.64.0.9"), Route(id: "nl")], defaultRoute: DIRECT)
+        s.apps["com.browser"] = "ts"
+        s.home.tsAccount = "abcd1234"
+        let out = TsLogin.SignInBrowser(name: "Browser", rule: .init(app: "com.browser", patterns: ["^/x"]), account: "abcd1234", since: yes)
+        func stands(_ s: Setup, _ phase: Snapshot.Phase = .on, _ status: TailscaleStatus? = .signInNeeded, after: TimeInterval = 5) -> Bool {
+            out.stands(s, phase: phase, status: status, now: yes.addingTimeInterval(after))
+        }
+        XCTAssertTrue(stands(s))
+        // While the engine starts again it says nothing, or that it starts.
+        for status in [nil, .starting, .unknown, .stopped] as [TailscaleStatus?] { XCTAssertTrue(stands(s, .on, status)) }
+        XCTAssertTrue(stands(s, .connecting, nil))
+        XCTAssertTrue(stands(s, after: 599))
+        XCTAssertFalse(stands(s, after: 600), "Ten minutes")
+        XCTAssertFalse(stands(s, after: 90_000), "The Mac slept")
+        XCTAssertFalse(stands(s, after: -1), "The clock was set back")
+        XCTAssertFalse(stands(s, .on, .connected))
+        XCTAssertFalse(stands(s, .on, .awaitingApproval))
+        XCTAssertFalse(stands(s, .off, nil))
+        XCTAssertFalse(stands(s, .paused, nil))
+        var other = s; other.home.tsAccount = nil
+        XCTAssertFalse(stands(other), "Another account")
+        for route in ["nl", BLOCK, DIRECT] { other = s; other.apps["com.browser"] = route; XCTAssertFalse(stands(other), route) }
+        other = s; other.apps["com.browser"] = nil
+        XCTAssertFalse(stands(other), "On the default route now")
+        other.defaultRoute = "ts"
+        XCTAssertTrue(stands(other))
+    }
+
+    func testAnAccountThatWaitsForApprovalIsKept() {
+        var waiting = TsAccount(id: "abcd1234"), list = TsAccounts()
+        list.adding = ""
+        list.put(waiting)
+        XCTAssertEqual(list.recovery(current: waiting, on: true, status: "NeedsMachineAuth"), .finish)
+        // Refused, with the engine still on the account before.
+        XCTAssertEqual(list.recovery(current: waiting, on: true, status: ""), .undo(waiting.id))
+        waiting.pending = true
+        XCTAssertEqual(list.recovery(current: waiting, on: false, status: nil), .finish)
+        // Cancelled, and only its erase was still to come.
+        XCTAssertEqual(list.recovery(current: waiting, on: true, status: "Running", erasing: true), .undo(waiting.id))
+        // Another account may be used meanwhile.
+        var setup = Setup()
+        setup.home.tailscale = true
+        setup.home.tsAccount = waiting.id
+        _ = list.prepare(TsAccount(id: ""), in: setup, current: waiting)
+        XCTAssertTrue(list.entries.contains { $0.id == waiting.id })
+    }
+
+    func testTheSignInThatEndsIsSaidInTime() {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(identifier: "Europe/Amsterdam")!
+        func at(_ day: Int, _ hour: Int) -> Date { calendar.date(from: DateComponents(year: 2030, month: 1, day: day, hour: hour))! }
+        let end = Int64(at(20, 9).timeIntervalSince1970)
+        XCTAssertNil(SignInEnd.line(end, now: at(5, 23), calendar: calendar))
+        XCTAssertNotNil(SignInEnd.line(end, now: at(6, 0), calendar: calendar))
+        XCTAssertNil(SignInEnd.line(end, now: at(20, 10), calendar: calendar), "It has ended")
+        XCTAssertNil(SignInEnd.line(nil, now: at(6, 0), calendar: calendar))
+        XCTAssertNil(SignInEnd.notice(end, told: nil, now: at(18, 23), calendar: calendar))
+        XCTAssertEqual(SignInEnd.notice(end, told: nil, now: at(19, 0), calendar: calendar)?.title, "Your Tailscale sign-in ends tomorrow")
+        XCTAssertEqual(SignInEnd.notice(end, told: 1, now: at(20, 1), calendar: calendar)?.title, "Your Tailscale sign-in ends today")
+        XCTAssertNil(SignInEnd.notice(end, told: end, now: at(20, 1), calendar: calendar), "Said once")
+        XCTAssertNil(SignInEnd.notice(nil, told: nil, now: at(20, 1), calendar: calendar))
+    }
+
+    func testUnfinishedAdditionAcrossBothSetupWrites() throws {
+        let old = TsAccount(id: "", login: "first@example.com")
+        var next = TsAccount(id: "abcd1234")
+        let saved = TsAccounts(entries: [old, next], adding: old.id)
+        let list = try Setup.trustedDecoder().decode(TsAccounts.self, from: Setup.trustedEncoder().encode(saved))
+        XCTAssertEqual(list.recovery(current: old, on: false, status: nil), .undo(next.id))
+        XCTAssertEqual(list.recovery(current: next, on: true, status: nil), .wait)
+        XCTAssertEqual(list.recovery(current: next, on: true, status: "NeedsLogin"), .undo(next.id))
+        XCTAssertEqual(list.recovery(current: next, on: false, status: nil), .undo(next.id))
+        XCTAssertEqual(list.recovery(current: next, on: true, status: "Running"), .finish)
+        next.home.tsEnrolled = "fixture"
+        XCTAssertEqual(list.recovery(current: next, on: false, status: nil), .finish)
+    }
+
+    func testUnusedOrHeldAccountKeepsSetupWithoutProvidingAnExit() {
+        let list = TsAccounts()
+        var setup = Setup()
+        XCTAssertFalse(list.keepsSetup(held: false, home: setup.home))
+        XCTAssertTrue(list.keepsSetup(held: true, home: setup.home))
+        setup.home.tsEnrolled = "fixture"
+        XCTAssertTrue(list.keepsSetup(held: false, home: setup.home))
+        XCTAssertFalse(setup.hasExit(signedIn: false))
+    }
+
+    /// Reach your tailnet off: a saved key or this Mac's chosen name still belongs to this Mac.
+    func testASavedKeyOrDeviceNameKeepsSetup() {
+        let list = TsAccounts()
+        var home = Home()
+        XCTAssertFalse(list.keepsSetup(held: false, home: home, name: nil))
+        XCTAssertTrue(list.keepsSetup(held: false, home: home, name: "desk"))
+        home.tsAuthKey = "fixture"
+        XCTAssertTrue(list.keepsSetup(held: false, home: home, name: nil))
+    }
+
+    /// Signed in to NetBird with its reach off and no exit: signing out elsewhere must not reset the app.
+    func testAnUnusedNetbirdSignInKeepsSetup() {
+        let list = TsAccounts()
+        var setup = Setup()
+        setup.home.nbManagementUrl = "https://nb.example.com"
+        XCTAssertFalse(list.keepsSetup(held: false, home: setup.home), "a server alone is no sign-in")
+        setup.home.nbPrivateKey = "fixture"
+        XCTAssertTrue(list.keepsSetup(held: false, home: setup.home))
+        XCTAssertFalse(setup.hasExit(signedIn: false))
+    }
+
+    /// With only a NetBird sign-in left the VPN still stops cleanly; its copy in the extension isn't owed an erase.
+    func testTheLastSignOutStopsAndErasesOnlyWhatIsLeft() {
+        let list = TsAccounts()
+        var home = Home()
+        func left(held: Bool = false) -> [Bool] { let l = list.lastSignOut(held: held, home: home); return [l.stops, l.erases] }
+        XCTAssertEqual(left(), [true, true])
+        home.nbManagementUrl = "https://nb.example.com"; home.nbPrivateKey = "fixture"
+        XCTAssertEqual(left(), [true, false])
+        XCTAssertEqual(left(held: true), [false, false])
+        home.tsEnrolled = "fixture"
+        XCTAssertEqual(left(), [false, false], "a Tailscale account stays as before")
+    }
+
+    func testASlowKeySignInNamesTheKey() {
+        XCTAssertEqual(TsLogin.KeyWait.slow, "Sign-in hasn't finished. The key may have expired or been used already. If it is new, check your connection and the server address.")
+    }
+
+    func testAdditionWithoutASelectionKeepsTheFirstSavedAccount() {
+        let old = TsAccount(id: "", login: "first@example.com")
+        var list = TsAccounts(entries: [old], adding: "*")
+        let change = list.prepare(TsAccount(id: "abcd1234"), in: Setup(), current: nil)
+        XCTAssertEqual(list.entries.first?.login, old.login)
+        XCTAssertEqual(list.recovery(current: change.next, on: false, status: nil), .undo(change.next.id))
+    }
+
+    func testNewCredentialsForgetOnlyTheirOwnLabel() {
+        let old = TsAccount(id: "", login: "first@example.com", network: "first.example", expired: true)
+        var list = TsAccounts(entries: [old, TsAccount(id: "abcd1234", login: "other@example.com")])
+        list.clearLabel("", home: Home(tailscale: true))
+        XCTAssertFalse(list.entries[0].known)
+        XCTAssertTrue(list.entries[0].network.isEmpty)
+        XCTAssertFalse(list.entries[0].expired)
+        XCTAssertTrue(list.entries[1].known)
+    }
+
+    func testMissingFallbackRestoresExitButKeepsBlock() {
+        var s = Setup()
+        s.routes.append(Route(id: "exit", tsExit: "fixture"))
+        s.defaultRoute = "exit"
+        s.profiles = [Profile(name: "Work", defaultRoute: "exit")]
+        var first = TsAccount(id: ""), other = TsAccount(id: "abcd1234")
+        s.useAccount(other, settingAside: &first)
+        s.routes.removeAll()
+        s.defaultRoute = DIRECT
+        s.profiles[0].defaultRoute = BLOCK
+        s.useAccount(first, settingAside: &other)
+        XCTAssertEqual(s.defaultRoute, "exit")
+        XCTAssertEqual(s.profiles[0].defaultRoute, BLOCK)
+    }
+
+    func testSwitchBackOnlyRestoresUnclaimedDestinations() {
+        var s = Setup()
+        s.routes.append(Route(id: "exit", tsExit: "100.64.0.9"))
+        s.defaultRoute = "exit"
+        s.apps = ["one": "exit", "two": "exit"]
+        s.sites = ["one.example": "exit", "two.example": "exit"]
+        s.profiles = [Profile(name: "Work", defaultRoute: "exit", apps: s.apps, sites: s.sites)]
+        s.home = Home(tailscale: true, tsSuffix: "tailnet.example", subnets: ["192.168.0.0/24"])
+        s.localTailscaleName = "laptop"
+        let original = s
+        var first = TsAccount(id: ""), second = TsAccount(id: "abcd1234")
+        s.useAccount(second, settingAside: &first)
+        XCTAssertEqual(s.defaultRoute, "nl")
+        XCTAssertTrue(s.apps.isEmpty && s.sites.isEmpty && s.profiles[0].apps.isEmpty && s.home.subnets.isEmpty)
+        var changed = s
+        s.useAccount(first, settingAside: &second)
+        XCTAssertEqual(original, s)
+        changed.apps["two"] = DIRECT
+        changed.sites["one.example"] = DIRECT
+        changed.profiles[0].defaultRoute = DIRECT
+        changed.defaultRoute = DIRECT
+        changed.useAccount(first, settingAside: &second)
+        XCTAssertEqual(changed.apps, ["one": "exit", "two": DIRECT])
+        XCTAssertEqual(changed.sites, ["one.example": DIRECT, "two.example": "exit"])
+        XCTAssertEqual(changed.profiles[0].defaultRoute, DIRECT)
+        XCTAssertEqual(changed.defaultRoute, DIRECT)
+    }
+
+    func testAnAccountComesBackToTheProfileItWasUsedIn() {
+        var s = Setup()
+        s.routes.append(Route(id: "exit", tsExit: "100.64.0.9"))
+        s.profiles = [Profile(name: "Work", defaultRoute: "nl"), Profile(name: "Home", defaultRoute: "nl")]
+        s.profile = "Work"
+        s.defaultRoute = "exit"
+        s.apps = ["one": "exit"]
+        var first = TsAccount(id: ""), second = TsAccount(id: "abcd1234")
+        s.useAccount(second, settingAside: &first)
+        var renamed = s
+        s.use("Home")
+        s.useAccount(first, settingAside: &second)
+        // Home was in use then: what went through the exit in Work comes back to Work alone.
+        XCTAssertEqual(s.defaultRoute, "nl")
+        XCTAssertTrue(s.apps.isEmpty)
+        s.use("Work")
+        XCTAssertEqual(s.defaultRoute, "exit")
+        XCTAssertEqual(s.apps, ["one": "exit"])
+        renamed.rename("Work", "Job")
+        renamed.useAccount(first, settingAside: &second)
+        XCTAssertEqual(renamed.apps, ["one": "exit"])
+    }
+
+    func testParkedAccountFollowsProfileRenameAndForget() throws {
+        let first = TsAccount(id: "abcd1234", login: "fixture-first")
+        let second = TsAccount(id: "bbbb1234", login: "fixture-second")
+        for wasActive in [false, true] {
+            var setup = Setup(routes: [Route(id: "exit", tsExit: "100.64.0.9")], defaultRoute: DIRECT)
+            setup.profiles = [Profile(name: "Work", defaultRoute: DIRECT, apps: ["one": "exit"]),
+                              Profile(name: "Home", defaultRoute: DIRECT, apps: ["two": "exit"])]
+            setup.use(wasActive ? "Work" : "Home")
+            setup.home.tsAccount = first.id
+            var list = TsAccounts(entries: [first, second])
+            let switched = list.prepare(second, in: setup, current: first).after
+            for name in ["Office", nil] as [String?] {
+                var edited = switched, accounts = list
+                if let name { edited.rename("Work", name) }
+                else { edited.forget("Work"); edited.saveAs("Work") }
+                XCTAssertTrue(accounts.editProfile("Work", to: name))
+                let parked = try XCTUnwrap(accounts.entries.first { $0.id == first.id })
+                XCTAssertNil(parked.profiles["Work"])
+                XCTAssertEqual(parked.used, wasActive ? name : "Home")
+                if wasActive && name == nil { XCTAssertNil(parked.use) }
+                if name == nil { edited.use("Home") }
+                var restored = accounts.prepare(parked, in: edited, current: second).after
+                if restored.profile == "Home" { XCTAssertEqual(restored.apps["two"], "exit") }
+                restored.use(name ?? "Work")
+                XCTAssertEqual(restored.apps["one"], name == nil ? nil : "exit")
+            }
+        }
+    }
+
+    func testASignInThatWasNeverFinishedIsNoAccount() {
+        var s = Setup()
+        s.home.tsAccount = "abcd1234"
+        s.home.tailscale = true
+        var list = TsAccounts(entries: [TsAccount(id: "", login: "ada@example.com", network: "tailnet.example"), TsAccount(id: "abcd1234")])
+        _ = list.prepare(list.entries[0], in: s, current: list.entries[1])
+        XCTAssertEqual(list.entries.map(\.id), [""])
+    }
+
+    func testRefusedSwitchRestoresOldSetupAndKeepsBothAccounts() {
+        var s = Setup()
+        s.home.tailscale = true
+        s.home.tsEnrolled = "first"
+        let original = s
+        var list = TsAccounts()
+        let change = list.prepare(TsAccount(id: "abcd1234"), in: s, current: TsAccount(id: ""))
+        s = change.after
+        change.rollback(&s)
+        XCTAssertEqual(s, original)
+        XCTAssertEqual(list.entries.map(\.id), ["", "abcd1234"])
+    }
+
+    func testSwitchStopsEveryKindOfSharingBeforeSetupChanges() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/AppModel.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        let clear = try XCTUnwrap(source.range(of: "private func clearSharing()"))
+        let end = try XCTUnwrap(source.range(of: "func addAccount()", range: clear.upperBound..<source.endIndex))
+        for control in ["InboundControl", "FilesControl", "ExitNodeControl", "LocalNetworksControl"] {
+            XCTAssertTrue(source[clear.upperBound..<end.lowerBound].contains(control + ".shared.clear()"))
+        }
+        let start = try XCTUnwrap(source.range(of: "func switchAccount(_ next:"))
+        let update = try XCTUnwrap(source.range(of: "store.update", range: start.upperBound..<source.endIndex))
+        XCTAssertTrue(source[start.upperBound..<update.lowerBound].contains("clearSharing()"))
+    }
+
+    func testDuplicateNeedsTheSameServerLoginAndNetwork() {
+        let saved = TsAccount(id: "", login: "ada@example.com", network: "tailnet.example")
+        let list = TsAccounts(entries: [saved])
+        var new = saved
+        new.id = "abcd1234"
+        XCTAssertEqual(list.duplicate(of: new)?.id, "")
+        new.home.tsControlUrl = "https://control.example"
+        XCTAssertNil(list.duplicate(of: new))
+        XCTAssertNil(list.duplicate(of: TsAccount(id: "abcd1234")))
+    }
+
     func testBrowserSetupShowsTheWarningAndWaitingStates() {
         let feature = TailscaleBrowserSetup(enabled: true)
         XCTAssertEqual(feature.presentation(.turnOn, hasSavedKey: true, waiting: false),

@@ -550,6 +550,60 @@ final class EngineSim {
         deinit { listener.cancel() }
     }
 
+    /// A SOCKS proxy that dials nothing: it notes each address it is asked for and refuses, so a dialer goes on to the
+    /// next one. Standing for an outbound, it shows every address the engine would have dialled on that path.
+    final class Recorder: @unchecked Sendable {
+        private let listener: NWListener
+        private final class Asked: @unchecked Sendable {
+            private let lock = NSLock()
+            private var list: [String] = []
+            var all: [String] { lock.withLock { list } }
+            func add(_ host: String) { lock.withLock { list.append(host) } }
+        }
+        private let seen = Asked()
+        private(set) var port = 0
+        var asked: [String] { seen.all }
+
+        init() throws {
+            let parameters = NWParameters.tcp
+            parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+            listener = try NWListener(using: parameters)
+            listener.newConnectionHandler = { [seen] c in
+                c.start(queue: .global())
+                @Sendable func read(_ n: Int, _ then: @escaping @Sendable ([UInt8]) -> Void) {
+                    c.receive(minimumIncompleteLength: n, maximumLength: n) { data, _, _, _ in
+                        guard let data, data.count == n else { return c.cancel() }
+                        then(Array(data))
+                    }
+                }
+                read(2) { hello in
+                    read(Int(hello[1])) { _ in
+                        c.send(content: Data([5, 0]), completion: .contentProcessed { _ in })
+                        read(4) { head in
+                            @Sendable func took(_ host: String) {
+                                seen.add(host)
+                                c.send(content: Data([5, 5, 0, 1, 0, 0, 0, 0, 0, 0]), completion: .contentProcessed { _ in c.cancel() })
+                            }
+                            switch head[3] {
+                            case 1: read(6) { took($0.prefix(4).map(String.init).joined(separator: ".")) }
+                            case 3: read(1) { n in read(Int(n[0]) + 2) { took(String(decoding: $0.dropLast(2), as: UTF8.self)) } }
+                            default: read(18) { _ in took("ipv6") }
+                            }
+                        }
+                    }
+                }
+            }
+            listener.start(queue: .global())
+            for _ in 0..<200 where port == 0 {
+                port = Int(listener.port?.rawValue ?? 0)
+                if port == 0 { Thread.sleep(forTimeInterval: 0.02) }
+            }
+            guard port != 0 else { throw Fail("the recorder found no port") }
+        }
+
+        deinit { listener.cancel() }
+    }
+
     /// A resolver standing in for one the config names: names answer with this Mac's loopback, TXT with its own tag, so a
     /// test can tell which resolver answered.
     final class Responder: @unchecked Sendable {
@@ -600,15 +654,15 @@ final class EngineSim {
             while labels < query.count, query[labels] != 0 { labels += Int(query[labels]) + 1 }
             guard labels + 5 <= query.count else { return nil }
             let end = labels + 5, type = Int(query[labels + 1]) << 8 | Int(query[labels + 2])
-            let bytes = address.split(separator: ".").compactMap { UInt8($0) }
-            let data: [UInt8]? = switch type {
-            case 1: bytes.count == 4 ? bytes : nil
-            case 16: [UInt8(txt.utf8.count)] + Array(txt.utf8)
-            default: nil
+            // `address` may list several, comma separated: an A query gets one record each, in that order.
+            let records: [[UInt8]] = switch type {
+            case 1: address.split(separator: ",").map { $0.split(separator: ".").compactMap { UInt8($0) } }.filter { $0.count == 4 }
+            case 16: [[UInt8(txt.utf8.count)] + Array(txt.utf8)]
+            default: []
             }
-            var out: [UInt8] = [query[0], query[1], 0x81, 0x80, 0, 1, 0, data == nil ? 0 : 1, 0, 0, 0, 0]
+            var out: [UInt8] = [query[0], query[1], 0x81, 0x80, 0, 1, 0, UInt8(records.count), 0, 0, 0, 0]
             out += query[12..<end]
-            if let data {
+            for data in records {
                 out += [0xC0, 0x0C, 0, UInt8(type), 0, 1, 0, 0, 0, 60, UInt8(data.count >> 8), UInt8(data.count & 0xFF)]
                 out += data
             }

@@ -15,12 +15,44 @@ struct LocalNamesPage: View {
     let onBack: () -> Void
     let onHome: () -> Void
     var gate = LocalNamesGate.production
+    var netbirdStatus: NbStatus? = nil
+    var useNetbirdRules: Binding<Bool>? = nil
+    var netbirdSupported = Setup.netbirdSupported
 
     @State private var editor: Editor?
+    @State private var lastEditor: Editor?
+    @FocusState private var editFocus: Editor?
+
+    private var currentNetbird: NbStatus? {
+        #if UNBRAID_TESTS
+        return netbirdStatus
+        #else
+        return netbirdStatus ?? AppModel.shared.netbirdPresentationStatus
+        #endif
+    }
+
+    private var netbirdPreference: Binding<Bool>? {
+        #if UNBRAID_TESTS
+        return useNetbirdRules
+        #else
+        let model = AppModel.shared
+        return useNetbirdRules ?? Binding(get: { model.setup.prefs.netbirdDns },
+                                          set: { enabled in model.setPrefs { $0.netbirdDns = enabled } })
+        #endif
+    }
+
+    private var netbirdDefaultTunnel: Bool {
+        #if UNBRAID_TESTS
+        return hasDefaultTunnel
+        #else
+        return hasDefaultTunnel || AppModel.shared.vpn.hasDefaultLocalNamesTunnel(for: setup.defaultRoute)
+        #endif
+    }
 
     private var text: LocalNamesText {
         LocalNamesText(rules: rules, setup: setup, phase: phase, tailscaleStatus: tailscaleStatus,
-                       effective: effective, useTailnetRules: useTailnetRules)
+                       effective: effective, useTailnetRules: useTailnetRules, netbirdStatus: currentNetbird,
+                       netbirdSupported: netbirdSupported)
     }
 
     var body: some View {
@@ -45,26 +77,38 @@ struct LocalNamesPage: View {
             ScrollView { content }
         }
         .onExitCommand(perform: onBack)
-        .sheet(item: $editor) { target in
+        .sheet(item: $editor, onDismiss: restoreEditFocus) { target in
             LocalNamesEditSheet(draft: target.draft, before: target.rule, setup: setup, phase: phase,
                                 tailscaleStatus: tailscaleStatus, rules: $rules, onClose: { editor = nil },
-                                report: report, useTailnetRules: useTailnetRules, hasDefaultTunnel: hasDefaultTunnel)
+                                report: report, useTailnetRules: useTailnetRules, hasDefaultTunnel: hasDefaultTunnel,
+                                netbirdStatus: currentNetbird, netbirdSupported: netbirdSupported)
         }
     }
 
     var content: some View {
         VStack(alignment: .leading, spacing: 16) {
             if gate.showsManualRules { manualSection(text) }
+            if netbirdSupported, setup.home.netbirdReady, let preference = netbirdPreference {
+                let network = LocalNamesNetbirdText(setup: setup, phase: phase, status: currentNetbird,
+                                                    tailnetReport: report, tailnet: effective, hasDefaultTunnel: netbirdDefaultTunnel)
+                VStack(alignment: .leading, spacing: 8) {
+                    LocalNamesReportSection(title: LocalNamesNetbirdText.title, toggleTitle: LocalNamesNetbirdText.toggle,
+                                            switchOn: network.switchOn, switchEnabled: network.switchEnabled,
+                                            switchDetail: network.switchDetail, rows: network.rows, summary: network.summary,
+                                            footer: network.footer, preference: preference)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
             if setup.tailscale || setup.home.tsEnrolled != nil || report != nil {
                 VStack(alignment: .leading, spacing: 8) {
                     LocalNamesTailnetSection(report: report, effective: effective, homeThroughTailscale: setup.home.tailscale,
                                              signInWanted: signInWanted, vpnPhase: phase, tailscaleStatus: tailscaleStatus,
-                                             useTailnetRules: $useTailnetRules)
+                                             useTailnetRules: $useTailnetRules, netbirdHome: netbirdSupported ? setup.home : nil)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             if gate.showsManualRules {
-                Text(text.footer).font(.caption).foregroundStyle(.secondary)
+                Text(netbirdSupported ? LocalNamesNetbirdText.pageNote : text.footer).font(.caption).foregroundStyle(.secondary)
             }
         }
         .padding(.horizontal, 20).padding(.bottom, 16)
@@ -79,10 +123,11 @@ struct LocalNamesPage: View {
                     ContentUnavailableView {
                         Label("No Local Names", systemImage: "network")
                     } description: {
-                        Text("Add one so names like printer.lan are answered at home, through Tailscale or your home WireGuard tunnel.")
+                        Text(netbirdSupported ? LocalNamesNetbirdText.emptyManual : "Add one so names like printer.lan are answered at home, through Tailscale or your home WireGuard tunnel.")
                     } actions: {
                         addButton
                     }
+                    .frame(maxWidth: .infinity).padding(.vertical, 20)
                 } else {
                     ForEach(text.rows, id: \.rule.names) { row in
                         ruleRow(row)
@@ -113,17 +158,23 @@ struct LocalNamesPage: View {
             }
             .accessibilityElement(children: .combine)
             Spacer()
-            Button("Edit…") { editor = .edit(row.rule) }
-                .accessibilityLabel("Edit \(row.rule.names)")
+            let target = Editor.edit(row.rule)
+            Button("Edit…") {
+                if netbirdSupported { lastEditor = target }
+                editor = target
+            }
+            .focused($editFocus, equals: target)
+            .accessibilityLabel("Edit \(row.rule.names)")
         }
         .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     private var tunnelSetup: some View {
-        Button(action: onHome) {
+        let title = netbirdSupported ? LocalNamesNetbirdText.setupTitle : "Set up Tailscale or a home WireGuard tunnel first"
+        return Button(action: onHome) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("Set up Tailscale or a home WireGuard tunnel first")
+                    Text(title)
                     Text("Local names are answered through one of them").foregroundStyle(.secondary)
                 }
                 Spacer()
@@ -133,15 +184,28 @@ struct LocalNamesPage: View {
             .contentShape(.rect)
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("Set up Tailscale or a home WireGuard tunnel first")
+        .accessibilityLabel(title)
         .accessibilityHint("Local names are answered through one of them")
     }
 
-    private var addButton: some View {
-        Button("Add Names…") {
-            guard rules.count < DnsRules.max, let via = LocalNamesDraft.tunnels(setup).first else { return }
-            editor = .add(via)
+    private func restoreEditFocus() {
+        guard netbirdSupported else { return }
+        if case .edit(let before) = lastEditor, !rules.contains(before) {
+            if let rule = rules.first(where: { $0.names == before.names }) { editFocus = .edit(rule) }
+            else { editFocus = LocalNamesDraft.tunnels(setup, netbirdSupported: netbirdSupported).first.map(Editor.add) }
+        } else {
+            editFocus = lastEditor
         }
+    }
+
+    private var addButton: some View {
+        let target = LocalNamesDraft.tunnels(setup, netbirdSupported: netbirdSupported).first.map(Editor.add)
+        return Button("Add Names…") {
+            guard rules.count < DnsRules.max, let target else { return }
+            if netbirdSupported { lastEditor = target }
+            editor = target
+        }
+        .focused($editFocus, equals: target ?? .add(.wireGuard))
     }
 
     private enum Editor: Hashable, Identifiable {

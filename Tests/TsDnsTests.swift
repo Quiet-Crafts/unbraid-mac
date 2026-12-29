@@ -360,19 +360,19 @@ final class TsDnsTests: XCTestCase {
             DnsRule(names: "own\($0).example", server: "192.0.2.1", via: .wireGuard)
         }
         let entries = [route("corp.example"), route("child.corp.example"), route("shared.example"),
-                       route("notcorp.example"), route("SHARED.EXAMPLE.")] + (100...169).map { route("z\($0).example") }
+                       route("notcorp.example"), route("SHARED.EXAMPLE.")] + (100...369).map { route("z\($0).example") }
         let copy = try XCTUnwrap(TsDns.parse(report(entries)))
         let effective = DnsRules.effective(manual: manual, tailnet: copy)
         XCTAssertEqual(effective, DnsRules.effective(manual: manual, tailnet: TsDns.parse(try report(entries.reversed()))))
-        XCTAssertEqual(effective.count, 94)
-        XCTAssertEqual(Set(effective.map(\.names)).count, 94)
+        XCTAssertEqual(effective.count, 286)
+        XCTAssertEqual(Set(effective.map(\.names)).count, 286)
         XCTAssertEqual(effective.first { $0.names == parent.names }?.action, .manual(parent))
         XCTAssertEqual(effective.first { $0.names == child.names }?.action, .manual(child))
         XCTAssertEqual(effective.first { $0.names == "shared.example" }?.action, .tailnetResolver)
         XCTAssertEqual(effective.first { $0.names == "notcorp.example" }?.action, .tailnetResolver)
         XCTAssertNil(effective.first { $0.names == "child.corp.example" })
-        XCTAssertNotNil(effective.first { $0.names == "z159.example" })
-        XCTAssertNil(effective.first { $0.names == "z160.example" })
+        XCTAssertNotNil(effective.first { $0.names == "z351.example" })
+        XCTAssertNil(effective.first { $0.names == "z352.example" })
         XCTAssertLessThan(try XCTUnwrap(effective.firstIndex { $0.names == child.names }),
                           try XCTUnwrap(effective.firstIndex { $0.names == "shared.example" }))
         XCTAssertEqual(DnsRules.effective(manual: [parent], tailnet: nil), [.init(names: parent.names, action: .manual(parent))])
@@ -462,16 +462,16 @@ final class TsDnsTests: XCTestCase {
 
     func testEffectiveRefusesExplicitReverseRoutesWithinTheirSeparateCap() throws {
         let automatic = (100...169).map { route("\($0).100.in-addr.arpa") }
-        let explicit = (100...169).map { route("\($0).192.in-addr.arpa", [resolver("100.64.0.2", tailnet: true)]) }
-        let ordinary = (100...169).map { route("n\($0).example") }
+        let explicit = (100...369).map { route("\($0).192.in-addr.arpa", [resolver("100.64.0.2", tailnet: true)]) }
+        let ordinary = (100...369).map { route("n\($0).example") }
         let v6 = route("0.ip6.arpa", [resolver("2001:db8::1", tailnet: true)])
         let copy = try XCTUnwrap(TsDns.parse(report(automatic + explicit + ordinary + [v6])))
         let rules = DnsRules.effective(manual: [], tailnet: copy)
         XCTAssertEqual(Set(rules.filter { $0.action == .refuse }.map(\.names)),
-                       Set(["0.ip6.arpa"] + (100...162).map { "\($0).192.in-addr.arpa" }))
+                       Set(["0.ip6.arpa"] + (100...354).map { "\($0).192.in-addr.arpa" }))
         XCTAssertEqual(Set(rules.filter { $0.action == .tailnetResolver }.map(\.names)),
-                       Set((100...163).map { "n\($0).example" }))
-        XCTAssertEqual(rules.count, 128)
+                       Set((100...355).map { "n\($0).example" }))
+        XCTAssertEqual(rules.count, 512)
     }
 
     func testUnavailableOrDamagedReportIsNoAnswer() throws {
@@ -554,17 +554,33 @@ final class TsDnsTests: XCTestCase {
         XCTAssertEqual(magic.routes.map(\.applies), [false])
     }
 
+    func testSplitDnsKeepsUpTo256DomainsOfEachSort() throws {
+        let some = (100...164).map { route("n\($0).example") }
+        XCTAssertEqual(try XCTUnwrap(TsDns.parse(report(some))).routes.count, 65)
+        let ordinary = (100...359).map { route("n\($0).example") }
+        let explicit = (100...359).map { route("\($0).192.in-addr.arpa", [resolver("192.0.2.53")]) }
+        let copy = try XCTUnwrap(TsDns.parse(report(ordinary + explicit)))
+        XCTAssertEqual(copy.routes.filter { !TsDns.isReverse($0.names) }.count, 256)
+        XCTAssertEqual(copy.routes.filter { TsDns.isReverse($0.names) }.count, 256)
+        // The extension takes all of them, as many from NetBird, and the 32 manual rules, to label the statistics.
+        let entry = EngineWire.StatsRules.Entry(ending: String(repeating: "a", count: 40) + ".example.org", kind: .manual)
+        let full = EngineWire.StatsRules(entries: Array(repeating: entry, count: 1056))
+        XCTAssertEqual(EngineWire.StatsRules.accepted(try JSONEncoder().encode(full)), full)
+        let over = EngineWire.StatsRules(entries: Array(repeating: entry, count: 1057))
+        XCTAssertNil(EngineWire.StatsRules.accepted(try JSONEncoder().encode(over)))
+    }
+
     func testReverseRoutesAreFilteredBeforeTheSeparateCaps() throws {
         let auto = (1...70).map { route("\($0).100.in-addr.arpa") } + [route("ip6.arpa")]
-        let ordinary = (100...169).map { route("n\($0).example") }
-        let explicit = (100...169).map { route("\($0).192.in-addr.arpa", [resolver("192.0.2.53")]) }
+        let ordinary = (100...369).map { route("n\($0).example") }
+        let explicit = (100...369).map { route("\($0).192.in-addr.arpa", [resolver("192.0.2.53")]) }
         let v6 = route("0.ip6.arpa", [resolver("192.0.2.53")])
         let copy = try XCTUnwrap(TsDns.parse(report(auto + explicit + ordinary + [v6])))
-        XCTAssertEqual(copy.routes.count, 128)
-        XCTAssertEqual(copy.routes.prefix(64).map(\.names), (100...163).map { "n\($0).example" })
-        XCTAssertTrue(copy.routes.prefix(64).allSatisfy(\.applies))
-        XCTAssertEqual(copy.routes.suffix(64).map(\.names), ["0.ip6.arpa"] + (100...162).map { "\($0).192.in-addr.arpa" })
-        XCTAssertTrue(copy.routes.suffix(64).allSatisfy { !$0.applies && TsDns.isReverse($0.names) })
+        XCTAssertEqual(copy.routes.count, 512)
+        XCTAssertEqual(copy.routes.prefix(256).map(\.names), (100...355).map { "n\($0).example" })
+        XCTAssertTrue(copy.routes.prefix(256).allSatisfy(\.applies))
+        XCTAssertEqual(copy.routes.suffix(256).map(\.names), ["0.ip6.arpa"] + (100...354).map { "\($0).192.in-addr.arpa" })
+        XCTAssertTrue(copy.routes.suffix(256).allSatisfy { !$0.applies && TsDns.isReverse($0.names) })
         XCTAssertTrue(TsDns.isReverse("in-addr.arpa"))
         XCTAssertFalse(TsDns.isReverse("other-in-addr.arpa"))
     }

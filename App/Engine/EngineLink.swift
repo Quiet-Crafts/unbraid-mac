@@ -42,6 +42,26 @@ nonisolated enum EngineLink {
         return stream
     }
 
+    /// A connection kept open for several requests: what the extension holds for it ends when it closes (the app
+    /// quitting included).
+    final class Held: @unchecked Sendable {
+        private let connection = EngineLink.connection(events: nil) {}
+        deinit { connection.invalidate() }
+        /// Ends the connection now, and with it whatever the extension holds for it.
+        func close() { connection.invalidate() }
+
+        /// Nil when the extension didn't answer in time.
+        func ask<T: Sendable>(timeout: Double = 5, _ send: (CommandXPCProtocol, @escaping @Sendable (T) -> Void) -> Void) async -> T? {
+            let answer = Answer<T>()
+            return await withCheckedContinuation { k in
+                answer.wait(k)
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) { answer.finish(nil) }
+                guard let proxy = connection.remoteObjectProxyWithErrorHandler({ _ in answer.finish(nil) }) as? CommandXPCProtocol else { return answer.finish(nil) }
+                send(proxy) { answer.finish($0) }
+            }
+        }
+    }
+
     final class Stream: @unchecked Sendable {
         private let lock = NSLock()
         private var lost: (@Sendable () -> Void)?
@@ -53,6 +73,12 @@ nonisolated enum EngineLink {
         func close() {
             let c = lock.withLock { defer { lost = nil; connection = nil }; return connection }
             c?.invalidate()
+        }
+
+        /// One more request on the stream's own connection: it arrives after the one that started it.
+        func tell(_ send: (CommandXPCProtocol) -> Void) {
+            let c = lock.withLock { connection }
+            if let proxy = c?.remoteObjectProxyWithErrorHandler({ _ in }) as? CommandXPCProtocol { send(proxy) }
         }
 
         fileprivate func started() { lock.withLock { isStarted = true } }
@@ -68,7 +94,7 @@ nonisolated enum EngineLink {
     private static func connection(events: EngineEventsProtocol?, ended: @escaping @Sendable () -> Void) -> NSXPCConnection {
         let c = NSXPCConnection(machServiceName: AppGroup.machService, options: .privileged)
         c.setCodeSigningRequirement(AppGroup.tunnelRequirement)
-        c.remoteObjectInterface = NSXPCInterface(with: CommandXPCProtocol.self)
+        c.remoteObjectInterface = CommandInterface.make()
         if let events {
             c.exportedInterface = NSXPCInterface(with: EngineEventsProtocol.self)
             c.exportedObject = events

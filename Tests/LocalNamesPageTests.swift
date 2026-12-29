@@ -160,7 +160,7 @@ final class LocalNamesPageViewTests: XCTestCase {
             tree.has("Your rules", "Tailscale isn't set up, these names won't resolve", "Edit lan",
                      "Local names are answered through one of them")
             tree.lacks("Add Names…")
-            try tree.press("Set up Tailscale or a home WireGuard tunnel first")
+            try tree.press("Set up Tailscale, NetBird or a home WireGuard tunnel first")
             wait(for: [open], timeout: 1)
         }
     }
@@ -267,7 +267,7 @@ final class LocalNamesPageViewTests: XCTestCase {
                                                      to: LocalNamesDraft.nameTyped)
         let serverInput = LocalNamesEditSheet.limited(Binding(get: { server }, set: { server = $0 }),
                                                       to: LocalNamesDraft.serverTyped)
-        let namePrefix = String(repeating: "a", count: 64)
+        let namePrefix = String(repeating: "a", count: LocalNamesDraft.nameTyped)
         let serverPrefix = String(repeating: "1", count: 40)
         namesInput.wrappedValue = namePrefix + "extra"
         serverInput.wrappedValue = serverPrefix + "extra"

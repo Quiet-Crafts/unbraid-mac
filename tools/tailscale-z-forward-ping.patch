@@ -1,0 +1,302 @@
+Changes to tailscale (BSD-3-Clause), made by the unbraid authors on 2026-12-25:
+A ping a peer sends to an address behind this device is answered by this process only when the app allows that address
+(Impl.ForwardPingAllowed). Without the function every ping is answered, as before.
+The app sets what takes the flows and pings of its peers before the stack starts (tsnet.Server.PrepareNetstack).
+A UDP flow to an address behind this device no longer leaves that address on the stack for good.
+
+Tests: TestForwardPingAllowed, TestPrepareNetstack, TestPrepareNetstackFails
+
+diff --git a/tsnet/prepare_netstack_test.go b/tsnet/prepare_netstack_test.go
+new file mode 100644
+index 0000000..e83af06
+--- /dev/null
++++ b/tsnet/prepare_netstack_test.go
+@@ -0,0 +1,136 @@
++package tsnet
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/tailscale/ipn/store/mem"
++	"github.com/sagernet/tailscale/net/packet"
++	"github.com/sagernet/tailscale/types/ipproto"
++	"github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/nettype"
++	"github.com/sagernet/tailscale/wgengine/filter"
++	"github.com/sagernet/tailscale/wgengine/netstack"
++)
++
++type prepareNoNetwork struct{}
++
++func (prepareNoNetwork) DialContext(context.Context, string, M.Socksaddr) (net.Conn, error) {
++	return nil, errors.New("no network")
++}
++
++func (prepareNoNetwork) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("no network")
++}
++
++// PrepareNetstack comes with the handlers set and before the stack starts. A UDP flow of a peer to an address behind this
++// device works in both directions, and its address doesn't stay on the stack.
++func TestPrepareNetstack(t *testing.T) {
++	destination := netip.MustParseAddrPort("192.0.2.7:4000")
++	flows := make(chan nettype.ConnPacketConn, 1)
++	prepared := 0
++	server := &Server{Dir: t.TempDir(), Store: new(mem.Store), Ephemeral: true, Hostname: "engine", ControlURL: "http://127.0.0.1:1",
++		Dialer: prepareNoNetwork{}, Logf: logger.Discard, UserLogf: logger.Discard}
++	const nic = tcpip.NICID(1)
++	server.PrepareNetstack = func(ns *netstack.Impl) error {
++		prepared++
++		if ns.GetTCPHandlerForFlow == nil || ns.GetUDPHandlerForFlow == nil {
++			t.Error("called before the handlers are set")
++		}
++		if server.lb != nil {
++			t.Error("called after the stack has started")
++		}
++		ns.GetUDPHandlerForFlow = func(_, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
++			if dst != destination {
++				return nil, true
++			}
++			return func(conn nettype.ConnPacketConn) { flows <- conn }, true
++		}
++		// The stack answers from any address, as the app sets it.
++		if err := ns.ExportIPStack().SetSpoofing(nic, true); err != nil {
++			t.Error(err)
++		}
++		return nil
++	}
++	if err := server.Start(); err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++	if prepared != 1 {
++		t.Fatalf("called %d times", prepared)
++	}
++
++	ipStack := server.ExportNetstack().ExportIPStack()
++	device := server.Sys().Tun.Get()
++	device.SetFilter(filter.NewAllowAllForTest(logger.Discard))
++	send := func(to netip.AddrPort, payload string) {
++		t.Helper()
++		sent := packet.Generate(packet.UDP4Header{
++			IP4Header: packet.IP4Header{IPProto: ipproto.UDP, Src: netip.MustParseAddr("100.64.0.2"), Dst: to.Addr()},
++			SrcPort:   5000, DstPort: to.Port(),
++		}, []byte(payload))
++		const offset = 64
++		buffer := append(make([]byte, offset), sent...)
++		if _, err := device.Write([][]byte{buffer}, offset); err != nil {
++			t.Fatal(err)
++		}
++	}
++	held := func(address netip.Addr) bool {
++		for _, held := range ipStack.NICInfo()[nic].ProtocolAddresses {
++			if held.AddressWithPrefix.Address == tcpip.AddrFromSlice(address.AsSlice()) {
++				return true
++			}
++		}
++		return false
++	}
++
++	send(destination, "one")
++	var conn nettype.ConnPacketConn
++	select {
++	case conn = <-flows:
++	case <-time.After(5 * time.Second):
++		t.Fatal("no flow")
++	}
++	defer conn.Close()
++	for _, payload := range []string{"one", "two"} {
++		if payload == "two" {
++			send(destination, payload)
++		}
++		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++		got := make([]byte, 16)
++		n, err := conn.Read(got)
++		if err != nil || string(got[:n]) != payload {
++			t.Fatalf("read %q, %v; wanted %q", got[:n], err, payload)
++		}
++		if held(destination.Addr()) {
++			t.Errorf("%s: the address of the flow is still on the stack", payload)
++		}
++		if _, err = conn.Write([]byte("answer")); err != nil {
++			t.Fatalf("answer to %q: %v", payload, err)
++		}
++	}
++	// A flow nobody takes leaves none either.
++	refused := netip.MustParseAddrPort("192.0.2.8:4000")
++	send(refused, "none")
++	if held(refused.Addr()) {
++		t.Error("the address of a refused flow is still on the stack")
++	}
++}
++
++// What can't be prepared stops the start: a peer's packets never meet a stack that is half set up.
++func TestPrepareNetstackFails(t *testing.T) {
++	wanted := errors.New("not prepared")
++	server := &Server{Dir: t.TempDir(), Store: new(mem.Store), Ephemeral: true, Hostname: "engine", ControlURL: "http://127.0.0.1:1",
++		Dialer: prepareNoNetwork{}, Logf: logger.Discard, UserLogf: logger.Discard,
++		PrepareNetstack: func(*netstack.Impl) error { return wanted }}
++	defer server.Close()
++	if err := server.Start(); !errors.Is(err, wanted) {
++		t.Fatal("started: ", err)
++	}
++}
+diff --git a/tsnet/tsnet.go b/tsnet/tsnet.go
+index 976081c..82af77a 100644
+--- a/tsnet/tsnet.go
++++ b/tsnet/tsnet.go
+@@ -318,6 +318,13 @@ type Server struct {
+ 
+ 	Dialer N.Dialer
+ 
++	// PrepareNetstack, if non-nil, is called with the netstack once its flow
++	// handlers are set and before it starts: what it installs is there for the
++	// first packet of a peer.
++	//
++	// Unbraid: the app takes the flows of its peers from the start.
++	PrepareNetstack func(*netstack.Impl) error
++
+ 	LookupHook          dnscache.LookupHookFunc
+ 	PeerDNSQueryHandler ipnlocal.PeerDNSQueryHandler
+ 	OnlyTCP443          bool
+@@ -907,6 +914,11 @@ func (s *Server) start() (reterr error) {
+ 	}
+ 	ns.GetTCPHandlerForFlow = s.getTCPHandlerForFlow
+ 	ns.GetUDPHandlerForFlow = s.getUDPHandlerForFlow
++	if s.PrepareNetstack != nil {
++		if err := s.PrepareNetstack(ns); err != nil {
++			return fmt.Errorf("prepare netstack: %w", err)
++		}
++	}
+ 	s.netstack = ns
+ 	s.dialer.UseNetstackForIP = func(ip netip.Addr) bool {
+ 		// s.lb is assigned below, before any dials can happen.
+diff --git a/wgengine/netstack/forward_ping_test.go b/wgengine/netstack/forward_ping_test.go
+new file mode 100644
+index 0000000..0f40773
+--- /dev/null
++++ b/wgengine/netstack/forward_ping_test.go
+@@ -0,0 +1,58 @@
++package netstack
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/sagernet/tailscale/net/packet"
++	"github.com/sagernet/tailscale/types/ipproto"
++)
++
++// forwardPingRequest is an ICMP echo request from a peer to destination.
++func forwardPingRequest(t *testing.T, destination netip.Addr) *packet.Parsed {
++	t.Helper()
++	buffer := packet.Generate(packet.ICMP4Header{
++		IP4Header: packet.IP4Header{
++			IPProto: ipproto.ICMPv4,
++			Src:     netip.MustParseAddr("100.64.0.2"),
++			Dst:     destination,
++		},
++		Type: packet.ICMP4EchoRequest,
++		Code: packet.ICMP4NoCode,
++	}, []byte{0, 0, 0, 0})
++	var parsed packet.Parsed
++	parsed.Decode(buffer)
++	if !parsed.IsEchoRequest() {
++		t.Fatal("not an echo request")
++	}
++	return &parsed
++}
++
++// A forwarded ping is answered here when nothing objects, and left to the engine when the app says no.
++func TestForwardPingAllowed(t *testing.T) {
++	destination := netip.MustParseAddr("192.168.1.9")
++	asked := netip.Addr{}
++	impl := &Impl{ProcessSubnets: true}
++	if pingIP, answered := impl.shouldHandlePing(forwardPingRequest(t, destination)); !answered || pingIP != destination {
++		t.Errorf("nil: answered %v for %v", answered, pingIP)
++	}
++	impl.ForwardPingAllowed = func(dst netip.Addr) bool {
++		asked = dst
++		return true
++	}
++	if pingIP, answered := impl.shouldHandlePing(forwardPingRequest(t, destination)); !answered || pingIP != destination {
++		t.Errorf("yes: answered %v for %v", answered, pingIP)
++	}
++	if asked != destination {
++		t.Errorf("asked about %v, wanted %v", asked, destination)
++	}
++	impl.ForwardPingAllowed = func(netip.Addr) bool { return false }
++	if pingIP, answered := impl.shouldHandlePing(forwardPingRequest(t, destination)); answered {
++		t.Errorf("no: answered for %v", pingIP)
++	}
++	// A ping this netstack does not answer anyway is not asked about.
++	impl = &Impl{}
++	if pingIP, answered := impl.shouldHandlePing(forwardPingRequest(t, destination)); answered {
++		t.Errorf("no subnet traffic: answered for %v", pingIP)
++	}
++}
+diff --git a/wgengine/netstack/netstack.go b/wgengine/netstack/netstack.go
+index 910f9fd..472723c 100644
+--- a/wgengine/netstack/netstack.go
++++ b/wgengine/netstack/netstack.go
+@@ -252,6 +252,14 @@ type Impl struct {
+ 	// This is currently only used in tests.
+ 	forwardDialFunc netx.DialFunc
+ 
++	// ForwardPingAllowed, if non-nil, is asked before a ping to a forwarded
++	// address is answered from this process. A false answer leaves the packet
++	// to the rest of the engine, as for any other packet. A nil value answers
++	// every ping, as before.
++	//
++	// Unbraid: it lets the app decide which pings it answers itself.
++	ForwardPingAllowed func(dst netip.Addr) bool
++
+ 	// forwardInFlightPerClientDropped is a metric that tracks how many
+ 	// in-flight TCP forward requests were dropped due to the per-client
+ 	// limit.
+@@ -1474,7 +1482,7 @@ func (ns *Impl) shouldHandlePing(p *packet.Parsed) (_ netip.Addr, ok bool) {
+ 		// IPv4 and expect to get a useful result. However, in this specific
+ 		// case things are safe because the 'userPing' function doesn't make
+ 		// use of the input packet.
+-		return tsaddr.UnmapVia(destIP), true
++		return tsaddr.UnmapVia(destIP), ns.pingAnswered(tsaddr.UnmapVia(destIP))
+ 	}
+ 
+ 	// If we get here, we don't do anything unless this netstack instance
+@@ -1491,7 +1499,13 @@ func (ns *Impl) shouldHandlePing(p *packet.Parsed) (_ netip.Addr, ok bool) {
+ 
+ 	// This netstack instance is processing subnet traffic, so handle the
+ 	// ping ourselves.
+-	return destIP, true
++	return destIP, ns.pingAnswered(destIP)
++}
++
++// Unbraid: a ping to a forwarded address is answered here only when
++// ForwardPingAllowed says so.
++func (ns *Impl) pingAnswered(dst netip.Addr) bool {
++	return ns.ForwardPingAllowed == nil || ns.ForwardPingAllowed(dst)
+ }
+ 
+ func netaddrIPFromNetstackIP(s tcpip.Address) netip.Addr {
+@@ -1961,6 +1975,14 @@ func (ns *Impl) acceptUDP(r *udp.ForwarderRequest) {
+ 	if get := ns.GetUDPHandlerForFlow; get != nil {
+ 		h, intercept := get(srcAddr, dstAddr)
+ 		if intercept {
++			// Unbraid: the address wrapUDPProtocolHandler added for this
++			// flow goes again, as in acceptTCP. The app lets the stack
++			// answer from any address (spoofing), so the flow goes on;
++			// otherwise every address a peer ever sent a packet to
++			// stays on the stack.
++			if ip := dstAddr.Addr().Unmap(); !ns.isLocalIP(ip) && !tsaddr.IsTailscaleIP(ip) {
++				ns.removeSubnetAddress(ip)
++			}
+ 			if h == nil {
+ 				ep.Close()
+ 				return

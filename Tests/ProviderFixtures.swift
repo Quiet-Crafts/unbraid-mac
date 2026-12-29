@@ -45,6 +45,10 @@ enum ProviderFixtures {
         p.addressBook = Surfshark.AddressBook(snapshot: .memory())
         return p
     }
+    /// Addresses for a Surfshark cluster list, with a key that must never be used.
+    static func addresses(_ body: Data) throws -> [Catalog.Entry] {
+        try Surfshark.parse(body).map { var e = $0; e.ips = ["198.51.100.1"]; e.wgpubkey = evil; return e }
+    }
     /// The fixture list as both Proton's bundled snapshot, which vouches for keys, and its live copy (or `live`).
     static func protonSource(live: (@Sendable () throws -> [Catalog.Entry])? = nil) -> Catalog.Source {
         Catalog.Source(live: { try live?() ?? catalog("protonvpn") }, pinned: { Catalog.Pinned(try catalog("protonvpn"), vpn: "wireguard") })
@@ -154,7 +158,7 @@ enum ProviderFixtures {
     static func enginePatches() -> [(name: String, data: Data)]? {
         let tools = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "tools")
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: tools.path) else { return nil }
-        let prefixes = ["sing-box-", "sing-openvpn-", "sing-tun-", "gvisor-"]
+        let prefixes = ["sing-box-", "sing-openvpn-", "sing-tun-", "gvisor-", "wireguard-go-", "tailscale-", "netbird-"]
         let patches = names.filter { n in prefixes.contains(where: { n.hasPrefix($0) }) && n.hasSuffix(".patch") }
         let read = patches.compactMap { n in (try? Data(contentsOf: tools.appending(path: n))).map { (name: n, data: $0) } }
         return read.count == patches.count && read.contains(where: { $0.name.hasPrefix("sing-box-") })
@@ -253,4 +257,10 @@ enum ProviderFixtures {
         guard drained.wait(timeout: .now() + 5) == .success else { return nil }
         return (process.terminationStatus, collected.lock.withLock { String(decoding: collected.data, as: UTF8.self) })
     }
+}
+
+/// How much longer a test that measures speed may take: 1, unless UNBRAID_SLOWER says more. Only GitHub's shared
+/// computers set it (`.github/workflows/build.yml`).
+nonisolated enum SpeedLimit {
+    static let slower = max(1, ProcessInfo.processInfo.environment["UNBRAID_SLOWER"].flatMap(Double.init) ?? 1)
 }

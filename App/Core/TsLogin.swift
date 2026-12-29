@@ -21,21 +21,24 @@ nonisolated enum TsLogin {
         private let generation = UUID()
         private let key: String
         private let controller: Data?
+        private let account: String?
 
         init?(_ home: Home) {
             guard home.tsEnrolled == nil, let key = home.tsAuthKey, !key.isEmpty else { return nil }
             self.key = Running.fingerprint(key)
+            account = home.tsAccount
             self.controller = home.tsControlUrl.map { Data($0.utf8) }
         }
 
         func matches(_ home: Home) -> Bool {
-            home.tsEnrolled == nil && home.tsAuthKey.map(Running.fingerprint) == key &&
+            account == home.tsAccount && home.tsEnrolled == nil && home.tsAuthKey.map(Running.fingerprint) == key &&
                 home.tsControlUrl.map { Data($0.utf8) } == controller
         }
     }
 
     /// A presentation-only record of a key admitted by a confirmed live apply.
     struct KeyWait {
+        static let slow = "Sign-in hasn't finished. The key may have expired or been used already. If it is new, check your connection and the server address."
         struct Owner: Equatable {
             let identity: Int
             let controller: Data?
@@ -318,7 +321,7 @@ nonisolated enum TsLogin {
 
     /// Once the key is forgotten, wait for the engine to offer a link without it.
     static func canOpenBrowserLink(saved: Home, running: Home?) -> Bool {
-        saved.tsAuthKey == nil && (running?.tsAuthKey == nil || running?.tsEnrolled != nil)
+        saved.tsAccount == running?.tsAccount && saved.tsAuthKey == nil && (running?.tsAuthKey == nil || running?.tsEnrolled != nil)
     }
 
     enum BrowserAction: Equatable {
@@ -609,6 +612,31 @@ nonisolated struct TailscaleBrowserSetup {
 
         func canOpenClaim(operation: Int) -> Bool {
             claimed && operation == self.operation
+        }
+    }
+}
+
+nonisolated extension TsLogin {
+    /// The browser its person let connect directly to open the sign-in page: its own route is a Tailscale exit, which
+    /// has no way out before the sign-in.
+    struct SignInBrowser: Equatable, Sendable {
+        /// Seconds Tailscale may take to give a link once the browser is out.
+        static let linkWait: TimeInterval = 40
+
+        let name: String
+        let rule: Compiler.Browser
+        /// The account that signs in.
+        let account: String?
+        /// The person's yes.
+        let since: Date
+
+        /// Whether it still connects directly: until the sign-in is done or waits for an administrator, the VPN or the
+        /// browser's exit is off, or `LetOut.limit` has passed. A clock set back ends it too.
+        func stands(_ s: Setup, phase: Snapshot.Phase, status: TailscaleStatus?, now: Date) -> Bool {
+            let age = now.timeIntervalSince(since)
+            guard age >= 0, age < TimeInterval(LetOut.limit), s.home.tsAccount == account, Compiler.signInExit(s, rule.app) != nil,
+                  phase == .on || phase == .connecting else { return false }
+            return status != .connected && status != .awaitingApproval
         }
     }
 }

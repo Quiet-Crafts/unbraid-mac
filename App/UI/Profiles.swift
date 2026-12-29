@@ -8,6 +8,7 @@ struct ProfileMenu: View {
     /// The label while no profile is in use.
     var none = "Profiles"
     private let model = AppModel.shared
+    private let wifi = WifiNames.shared
     @State private var saving = false
     @State private var managing = false
 
@@ -21,11 +22,42 @@ struct ProfileMenu: View {
                 .accessibilityValue(model.setup.profile == profile.name ? "In use" : "")
             }
             if !model.setup.profiles.isEmpty { Divider() }
+            if let entry = model.store.networks.entry(wifi.current, readable: wifi.access == .allowed, profiles: model.setup.profiles.map(\.name)) {
+                wifiEntry(entry)
+                Divider()
+            }
             Button("Save as Profile…") { saving = true }.disabled(model.setup.profiles.count >= Setup.maxProfiles)
             Button("Manage Profiles…") { managing = true }
         } label: { Label(model.setup.profile ?? none, systemImage: "person.crop.square") }
         .sheet(isPresented: $saving) { SaveProfileSheet() }
         .sheet(isPresented: $managing) { ManageProfilesSheet() }
+    }
+
+    /// The profile of the Wi-Fi the Mac is on, with "Switch profiles by Wi-Fi name" on.
+    @ViewBuilder private func wifiEntry(_ entry: NetworkRules.WifiEntry) -> some View {
+        switch entry {
+        case .unreadable: Button("Fix Wi-Fi Name Access…") { managing = true }
+        case .unassigned(let name): choices(name, nil)
+        case .assigned(let name, let profile): choices(name, profile)
+        }
+    }
+
+    private func choices(_ name: String, _ assigned: String?) -> some View {
+        Menu {
+            Section {
+                ForEach(model.setup.profiles) { profile in
+                    Button { model.store.updateNetworks { _ = $0.assign(wifi: name, profile: profile.name) } } label: {
+                        if assigned == profile.name { Label(profile.name, systemImage: "checkmark") } else { Text(verbatim: profile.name) }
+                    }
+                    .accessibilityValue(assigned == profile.name ? "Assigned" : "")
+                }
+            } header: { Text(verbatim: "Profile for \(name)") }
+            if assigned != nil {
+                Divider()
+                Button("Remove Wi-Fi Assignment") { model.store.updateNetworks { _ = $0.assign(wifi: name, profile: nil) } }
+            }
+        } label: { Text(verbatim: assigned.map { "\(name): \($0)" } ?? "Assign Profile to \(name)") }
+        .accessibilityLabel(Text(verbatim: assigned.map { "\(name), profile \($0) assigned" } ?? "Assign Profile to \(name)"))
     }
 }
 
@@ -50,7 +82,7 @@ private struct SaveProfileSheet: View {
                     if counts.count > 3 { Text("+\(counts.count - 3) more") }
                     if !model.setup.sites.isEmpty {
                         let unapplied = Sites.notAppliedCount(model.setup.sites, in: model.setup)
-                        Text("Websites · \(model.setup.sites.count)" + (unapplied > 0 ? ", \(unapplied) not applied" : ""))
+                        Text("Websites · \(Units.number(model.setup.sites.count))" + (unapplied > 0 ? ", \(Units.number(unapplied)) not applied" : ""))
                     }
                     Text("Routes are shared: changing a route's location changes it in every profile that uses it.").foregroundStyle(.secondary)
                 }
@@ -58,9 +90,7 @@ private struct SaveProfileSheet: View {
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             Button("Save") {
-                var picked = false
-                model.store.update { picked = AutoSwitchRun.saveAs(name, in: &$0) }
-                if picked { model.autoSwitch.savedAsFromSavedProfile() }
+                model.saveProfile(name)
                 dismiss()
             }.disabled(model.setup.profileName(name) == nil).keyboardShortcut(.defaultAction).contentButton(prominent: true)
         }
@@ -127,20 +157,14 @@ struct ManageProfilesSheet: View {
             TextField("Name", text: $name)
             Button("Save") {
                 guard let old = rename, let new = model.setup.profileName(name, except: old) else { return }
-                model.store.update { $0.rename(old, new) }
-                // The networks that switch to it follow it.
-                if model.setup.profiles.contains(where: { $0.name == new }) {
-                    model.store.updateNetworks { $0.renamed(old, to: new) }
-                    model.autoSwitch.profileRenamed(old, to: new)
-                }
+                model.editProfile(old, to: new)
             }.disabled(model.setup.profileName(name, except: rename) == nil)
             Button("Cancel", role: .cancel) {}
         }
         .alert("Delete Profile?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } })) {
             Button("Delete", role: .destructive) {
                 guard let name = deleting else { return }
-                model.store.update { $0.forget(name) }
-                model.store.updateNetworks { $0.deleted(name) }
+                model.editProfile(name, to: nil)
             }
             Button("Cancel", role: .cancel) {}
         } message: { Text("Your routes stay as they are now.") }
@@ -152,9 +176,13 @@ private struct SwitchByItself: View {
     private let model = AppModel.shared
     @State private var remembering: String?
     @State private var name = ""
+    @State private var typing = false
+    @State private var typed = ""
+    private let wifi = WifiNames.shared
 
     private var rules: NetworkRules { model.store.networks }
-    private static let footer = "While unbraid is connected, it switches a few seconds after your Mac joins another network; apps reconnect for a moment. unbraid recognises a network by its router, without reading your location or the Wi-Fi's name. Some networks can't be recognised, homes without IPv6 among them: they can't be remembered, and after about 20 seconds they get the profile for any other network. A profile you pick by hand stays until the network changes or unbraid starts again; sleep is no change, and on a network unbraid can't recognise, going offline for more than a moment is one. Another network can pretend to be one you remembered, so don't give a remembered network a profile that protects less than you'd accept anywhere."
+    private static let byNameFooter = "A Wi-Fi with its own profile wins over the networks above. The name must match exactly, and only Wi-Fi with a password counts. Someone who knows a Wi-Fi's password can copy its name, and unbraid would then switch to that name's profile there too. The names stay on this Mac, and in backups you save."
+    private static let footer = "While unbraid is connected, it switches a few seconds after your Mac joins another network; apps reconnect for a moment. unbraid recognises a network by its router, without reading your location or the Wi-Fi's name unless you switch profiles by name below. Some networks can't be recognised, homes without IPv6 among them: they can't be remembered, and after about 20 seconds they get the profile for any other network. A profile you pick by hand stays until the network changes or unbraid starts again; sleep is no change, and on a network unbraid can't recognise, going offline for more than a moment is one. Another network can pretend to be one you remembered, so don't give a remembered network a profile that protects less than you'd accept anywhere."
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -186,6 +214,7 @@ private struct SwitchByItself: View {
                     }.contentButton().disabled(why != nil)
                     if let why { Text(why).font(.system(size: 12)).foregroundStyle(.secondary) }
                 }
+                byWifi
             }
             Text(Self.footer).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
         }
@@ -195,6 +224,83 @@ private struct SwitchByItself: View {
                 .disabled(rules.name(name) == nil)
             Button("Cancel", role: .cancel) {}
         } message: { Text("A name for the network your Mac is on now.") }
+        .alert("Type a Wi-Fi Name", isPresented: $typing) {
+            TextField("Name", text: $typed)
+            Button("Add") { add(typed) }.disabled(NetworkRules.wifiName(typed) == nil)
+            Button("Cancel", role: .cancel) {}
+        } message: { Text(Self.problem(typed)) }
+    }
+
+    /// "Switch profiles by Wi-Fi name", under the networks remembered by their router. Off, nothing is read or asked.
+    @ViewBuilder private var byWifi: some View {
+        Card(spacing: 0, padding: 0) {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 1) {
+                    Text("Switch profiles by Wi-Fi name")
+                    Text(rules.byName ? "Only Wi-Fi networks with a password switch by name"
+                         : "Off, nothing changes. macOS counts Wi-Fi names as location, so turning this on asks for Location.")
+                        .font(.system(size: 12)).foregroundStyle(.secondary)
+                }.accessibilityElement(children: .combine)
+                Spacer(minLength: 8)
+                Toggle("", isOn: Binding(get: { rules.byName }, set: { on in
+                    model.store.updateNetworks { $0.byName = on }
+                    if on, wifi.access == .notAsked { wifi.allow() }
+                })).rowSwitch().accessibilityLabel("Switch profiles by Wi-Fi name")
+            }
+            .padding(.horizontal, Layout.inset).padding(.vertical, 6).frame(minHeight: Measure.listRow)
+            if rules.byName {
+                if wifi.access != .allowed {
+                    Hairline().padding(.leading, Layout.inset)
+                    noName
+                }
+                ForEach(rules.onWifi.keys.sorted(), id: \.self) { network in
+                    Hairline().padding(.leading, Layout.inset + Measure.rowIcon + 12)
+                    row("wifi", network, unusable(rules.onWifi[network]) ?? (wifi.current?.name == network ? (wifi.current?.secured == true ? "This is the Wi-Fi you're on" : "No password here: the name doesn't count") : "By name"),
+                        profile: rules.onWifi[network], keeps: false, set: { p in model.store.updateNetworks { _ = $0.assign(wifi: network, profile: p) } }) {
+                        Button { model.store.updateNetworks { _ = $0.assign(wifi: network, profile: nil) } } label: { Image(systemName: "minus") }
+                            .buttonStyle(.quiet).foregroundStyle(.secondary)
+                            .help("Remove \(network)").accessibilityLabel("Remove \(network)")
+                    }
+                }
+            }
+        }
+        if rules.byName {
+            let actions = WifiNetwork.nameActions(current: wifi.current, readable: wifi.access == .allowed,
+                                                   saved: Array(rules.onWifi.keys), purpose: .profile)
+            HStack(spacing: 10) {
+                Button("Add the Wi-Fi I'm on Now") { if let n = wifi.current?.name { add(n) } }.contentButton().disabled(actions.currentDisabled)
+                Button("Type a Wi-Fi Name…") { typed = ""; typing = true }.contentButton().disabled(actions.manualDisabled)
+            }
+            if let why = actions.reason { Text(why).font(.system(size: 12)).foregroundStyle(.secondary) }
+            Text(Self.byNameFooter).font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    /// Why the name can't be read, with the one click that helps.
+    private var noName: some View {
+        HStack(spacing: 12) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Ink.warningText).frame(width: Measure.rowIcon).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(wifi.access == .off ? "Location is switched off" : "Can't read the Wi-Fi name")
+                Text("Allow Location for unbraid. Until then the networks above decide.").font(.system(size: 12)).foregroundStyle(.secondary)
+            }.accessibilityElement(children: .combine)
+            Spacer(minLength: 8)
+            Button(wifi.access == .notAsked ? "Allow Location…" : "Open System Settings") { wifi.allow() }.contentButton()
+        }
+        .padding(.horizontal, Layout.inset).padding(.vertical, 6).frame(minHeight: Measure.listRow)
+    }
+
+    private static func problem(_ name: String) -> String {
+        if name.isEmpty { return "The name must match exactly, capitals and spaces included." }
+        if name.utf8.count > 32 { return "A Wi-Fi name is at most 32 bytes." }
+        if name.unicodeScalars.contains(where: { $0.properties.generalCategory == .control }) { return "A Wi-Fi name can't have control characters." }
+        return NetworkRules.wifiName(name) == nil ? "That isn't a valid Wi-Fi name." : "The name must match exactly, capitals and spaces included."
+    }
+
+    /// A new name starts with the profile in use, to be changed on its row.
+    private func add(_ network: String) {
+        guard let profile = model.setup.profile ?? model.setup.profiles.first?.name, rules.onWifi[network] == nil else { return }
+        model.store.updateNetworks { _ = $0.assign(wifi: network, profile: profile) }
     }
 
     /// The Mac is on a network that isn't one remembered here (one unbraid can't recognise included).
@@ -215,13 +321,14 @@ private struct SwitchByItself: View {
         unusable(n.profile) ?? "Remembered \(n.added.formatted(.dateTime.day().month(.abbreviated)))" + (model.autoSwitch.here == n.id ? " · this is the network you're on" : "")
     }
 
-    /// A profile whose default route is gone can't be switched to: said where the caption is.
+    /// Why a network can't switch to its assigned profile.
     private func unusable(_ profile: String?) -> String? {
-        guard let p = profile, let saved = model.setup.saved.first(where: { $0.name == p }) else { return nil }
+        guard let profile else { return nil }
+        guard let saved = model.setup.saved.first(where: { $0.name == profile }) else { return "This profile is missing" }
         return saved.defaultRoute == DIRECT || model.setup.route(saved.defaultRoute) != nil ? nil : "This profile needs a default route first"
     }
 
-    private func row(_ symbol: String, _ title: String, _ caption: String, profile: String?, set: @escaping (String?) -> Void,
+    private func row(_ symbol: String, _ title: String, _ caption: String, profile: String?, keeps: Bool = true, set: @escaping (String?) -> Void,
                      @ViewBuilder trailing: () -> some View) -> some View {
         HStack(spacing: 12) {
             Image(systemName: symbol).font(.system(size: 15)).foregroundStyle(Ink.dim).frame(width: Measure.rowIcon).accessibilityHidden(true)
@@ -234,8 +341,11 @@ private struct SwitchByItself: View {
                 ForEach(model.setup.profiles) { p in
                     Button { set(p.name) } label: { if profile == p.name { Label(p.name, systemImage: "checkmark") } else { Text(p.name) } }
                 }
-                Divider()
-                Button { set(nil) } label: { if profile == nil { Label("Don't Switch", systemImage: "checkmark") } else { Text("Don't Switch") } }
+                // A name without a profile is no rule: it is removed with its own button instead.
+                if keeps {
+                    Divider()
+                    Button { set(nil) } label: { if profile == nil { Label("Don't Switch", systemImage: "checkmark") } else { Text("Don't Switch") } }
+                }
             } label: { Text(profile ?? "Don't Switch").lineLimit(1) }
             .accessibilityLabel("Profile on \(title)").accessibilityValue(profile ?? "Don't Switch")
             trailing()

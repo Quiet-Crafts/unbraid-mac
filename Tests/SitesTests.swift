@@ -1,3 +1,4 @@
+import CryptoKit
 import XCTest
 
 /// Websites with a route of their own: how an address is kept, and how the saved setup and its profiles carry them.
@@ -151,6 +152,14 @@ final class SitesTests: XCTestCase {
         XCTAssertEqual(AppsTableRouteText(app: "nas.internal", site: true, current: "us", savedRoute: nil,
                                           label: "United States", rules: rules, in: saved).reason,
                        "Not applied: nas.internal is a name for private networks, which unbraid leaves to them")
+    }
+
+    /// A website's route holds in the apps that pass through unbraid, not in every app.
+    func testTheTooltipSaysWhichAppsAWebsitesRouteHoldsIn() {
+        var saved = setup
+        saved.sites["example.org"] = DIRECT
+        XCTAssertEqual(AppsTableRouteText(app: "example.org", site: true, current: DIRECT, savedRoute: nil, label: "Direct", in: saved).tooltip,
+                       "This website's route, in apps that pass through unbraid")
     }
 
     /// Today's bytes, without rules supplied, and with rules supplied for a name that is not a local name.
@@ -464,6 +473,70 @@ final class SitesTests: XCTestCase {
         XCTAssertEqual(back, setup)
     }
 
+    func testLargeWebsiteListsRequireANewerSetupAndBackup() throws {
+        // The 1.5.2 readers check these stamps before looking at the website rules.
+        func legacyRead(_ data: Data, backup: Bool) throws -> Setup {
+            let object = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            let mac = backup ? try XCTUnwrap(object["mac"] as? [String: Any]) : object
+            let version = mac["version"] as? Int ?? 1
+            if version > 8 || backup && (object["format"] as? Int ?? 1) > 1 { throw Setup.Newer(format: version) }
+            return try backup ? Backup.read(data).setup : JSONDecoder().decode(Setup.self, from: data)
+        }
+
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256)
+        let vault = Sealed(dir: dir, key: { key })
+        for count in [50, 51, 201] {
+            let blocks = Dictionary(uniqueKeysWithValues: (0..<count).map { ("site\($0).example.com", BLOCK) })
+            for inactive in [false, true] {
+                var source = Setup(routes: [], defaultRoute: DIRECT, sites: inactive ? [:] : blocks)
+                if inactive { source.profiles = [Profile(name: "Away", defaultRoute: DIRECT, sites: blocks)] }
+                func rules(_ s: Setup) -> [String: String] { inactive ? s.profiles.first?.sites ?? [:] : s.sites }
+                let portable = try saved(source)
+                let local = try Setup.trustedEncoder().encode(source)
+                let backup = Backup.export(source, app: "1.5.2", created: .distantPast, keys: false)
+                for (data, isBackup) in [(portable, false), (local, false), (backup, true)] {
+                    if count == 50 { XCTAssertEqual(rules(try legacyRead(data, backup: isBackup)), blocks) }
+                    else { XCTAssertThrowsError(try legacyRead(data, backup: isBackup)) { XCTAssertTrue($0 is Setup.Newer) } }
+                }
+                XCTAssertEqual(rules(try JSONDecoder().decode(Setup.self, from: portable)), blocks)
+                XCTAssertEqual(rules(try Setup.trustedDecoder().decode(Setup.self, from: local)), blocks)
+                XCTAssertEqual(rules(try Backup.read(backup).setup), blocks)
+
+                let record = Running.SealedState(setup: source, linked: [])
+                XCTAssertTrue(vault.write("sealed.bin", try Setup.trustedEncoder().encode(record)))
+                let sealed = try XCTUnwrap(Running.decodeSealed(XCTUnwrap(vault.open("sealed.bin"))))
+                XCTAssertEqual(rules(sealed.setup), blocks)
+
+                var old = try XCTUnwrap(JSONSerialization.jsonObject(with: local) as? [String: Any])
+                old["version"] = 2
+                let earlier = try JSONSerialization.data(withJSONObject: old)
+                XCTAssertEqual(rules(try Setup.trustedDecoder().decode(Setup.self, from: earlier)), blocks)
+                XCTAssertEqual(rules(try XCTUnwrap(Running.decodeSealed(earlier)).setup), blocks)
+                var oldBackup = try XCTUnwrap(JSONSerialization.jsonObject(with: backup) as? [String: Any])
+                oldBackup["mac"] = old
+                XCTAssertEqual(rules(try Backup.read(JSONSerialization.data(withJSONObject: oldBackup)).setup), blocks)
+            }
+        }
+    }
+
+    func testLargeWebsiteListKeepsLocalAccountAndDnsPolicy() throws {
+        var source = Setup(routes: [], defaultRoute: DIRECT)
+        source.sites = Dictionary(uniqueKeysWithValues: (0..<51).map { ("site\($0).example.com", BLOCK) })
+        source.home.tsAccount = "abcd1234"
+        source.localTailscaleName = "desk"
+        source.prefs.dnsRules = [DnsRule(names: "lan", server: "192.0.2.53", via: .tailscale)]
+        let saved = try Setup.trustedEncoder().encode(source)
+        XCTAssertEqual(try Setup.trustedDecoder().decode(Setup.self, from: saved), source)
+        let backup = Backup.export(source, app: "1.5.2", created: .distantPast, keys: false)
+        let restored = try Backup.read(backup, localRules: true, netbirdSupported: false).setup
+        XCTAssertEqual(restored.sites, source.sites)
+        XCTAssertEqual(restored.prefs.dnsRules, source.prefs.dnsRules)
+        XCTAssertNil(restored.home.tsAccount)
+        XCTAssertThrowsError(try Backup.read(backup, localRules: false)) { XCTAssertEqual($0 as? Backup.Failure, .newer) }
+    }
+
     func testUnsupportedDNSRulesCannotDecodeAsLegacySetup() throws {
         let switched = #""id":"00000000-0000-4000-8000-000000000001","target":"Lab","when":0,"switched":{"name":"Lab","defaultRoute":"DIRECT"}"#
         let blocked = [
@@ -537,6 +610,39 @@ final class SitesTests: XCTestCase {
         XCTAssertNoThrow(try JSONDecoder().decode(Setup.self, from: Data(#"{"defaultRoute":"direct"}"#.utf8)))
     }
 
+    /// 5,000 names, each as long as a name can be, still make a configuration the extension takes, and a fallback.
+    func testTheLongestListOfWebsitesStillConnects() throws {
+        var s = Setup()
+        s.defaultRoute = DIRECT
+        let fill = String(repeating: String(repeating: "x", count: 59) + ".", count: 4)
+        s.sites = Dictionary(uniqueKeysWithValues: (0..<5_000).map { ("s\($0).\(fill)example", $0 % 2 == 0 ? BLOCK : DIRECT) })
+        XCTAssertGreaterThan(try XCTUnwrap(s.sites.keys.map(\.utf8.count).min()), 248)
+        XCTAssertTrue(s.sites.keys.allSatisfy(Sites.isClean))
+        let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: RestoreTraffic.selfPattern, tsSuffix: nil, ownerless: .refusedWhileSplit)
+        let config = try Compiler.compile(input)
+        let fallback = try Compiler.staleFallback(s, selfPattern: RestoreTraffic.selfPattern, apps: [:])
+        guard let engine = try ProviderFixtures.engine() else { return }
+        XCTAssertNil(ProviderFixtures.engineRefusal(config, engine))
+        XCTAssertNil(ProviderFixtures.engineRefusal(fallback, engine))
+    }
+
+    /// Asking a set for each part of a name finds what going through the whole list would.
+    func testAWebsiteIsFoundAsInTheWholeList() {
+        var seed: UInt64 = 0x5E7
+        func dice(_ n: Int) -> Int { seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407; return Int(seed >> 33) % n }
+        let parts = ["a", "b", "www", "example", "com", "co"]
+        func name() -> String { (0..<(1 + dice(5))).map { _ in parts[dice(parts.count)] }.joined(separator: ".") }
+        var found = 0
+        for _ in 0..<2_000 {
+            let sites = (0..<6).map { _ in name() }, host = name()
+            let whole = sites.filter { host == $0 || host.hasSuffix("." + $0) }.max { $0.count < $1.count }
+            XCTAssertEqual(SiteMatch.match(host.uppercased() + (dice(5) == 0 ? "." : ""), Set(sites)), whole, "\(host) in \(sites)")
+            XCTAssertEqual(sites.contains { Sites.under(host, $0) }, whole != nil)
+            if whole != nil { found += 1 }
+        }
+        XCTAssertGreaterThan(found, 200)
+    }
+
     func testOnlyAddressesAsTheAppWritesThemAreRead() throws {
         let json = #"{"routes":[{"id":"nl"}],"defaultRoute":"nl","sites":{"example.com":"nl","Example.org":"nl","a b.com":"nl","x\".com":"nl","1.2.3.4":"nl"},"#
             + #""profiles":[{"name":"P","defaultRoute":"nl","sites":{"ok.example":"direct","bad..example":"nl"}}]}"#
@@ -545,10 +651,10 @@ final class SitesTests: XCTestCase {
         XCTAssertEqual(s.profiles.first?.sites, ["ok.example": DIRECT])
         // More than the app lets a profile hold is read (a pause's record may hold what ran and the blocks made since),
         // up to a bound; past it the blocks are what stays.
-        let many = Dictionary(uniqueKeysWithValues: (0..<80).map { ("site\($0).example", "nl") })
-        XCTAssertEqual(Setup.readable(many).count, 80)
-        var huge = Dictionary(uniqueKeysWithValues: (0..<300).map { ("site\($0).example", "nl") })
-        for i in 250..<300 { huge["site\(i).example"] = BLOCK }
+        let many = Dictionary(uniqueKeysWithValues: (0..<(Sites.max + 30)).map { ("site\($0).example", "nl") })
+        XCTAssertEqual(Setup.readable(many).count, Sites.max + 30)
+        var huge = Dictionary(uniqueKeysWithValues: (0..<(Sites.readMax + 100)).map { ("site\($0).example", "nl") })
+        for i in (Sites.readMax + 50)..<(Sites.readMax + 100) { huge["site\(i).example"] = BLOCK }
         let kept = Setup.readable(huge)
         XCTAssertEqual(kept.count, Sites.readMax)
         XCTAssertEqual(kept.values.filter { $0 == BLOCK }.count, 50)
@@ -668,5 +774,43 @@ final class SitesTests: XCTestCase {
         plain.back(to: setup)
         XCTAssertEqual(plain.sites["example.com"], BLOCK)
         XCTAssertEqual(plain.sites["api.example.com"], "us")
+    }
+}
+
+extension SitesTests {
+    func testNetbirdDomainNeedsConsentAndKeepsItsSwitch() {
+        var home = Home()
+        home.netbird = true
+        home.nbManagementUrl = "https://management.example.org"
+        home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        XCTAssertFalse(DnsRules.netbirdAnswers("nas.mesh.example.org", home))
+        XCTAssertEqual(DnsRules.netbirdSuffixAsk("Mesh.Example.Org.", home: home), "mesh.example.org")
+        for name in ["netbird.cloud", "eu.netbird.cloud", "co.uk", "tail1.ts.net", "single"] {
+            XCTAssertNil(DnsRules.netbirdSuffixAsk(name, home: home), name)
+        }
+        XCTAssertNil(DnsRules.netbirdSuffixAsk("hs.example.org", home: home, tailnet: "hs.example.org"))
+        home.nbSuffixAllowed = "mesh.example.org"
+        XCTAssertTrue(DnsRules.netbirdAnswers("nas.mesh.example.org", home))
+        for name in [nil, "netbird.cloud", "mesh.example.org"] {
+            XCTAssertEqual(DnsRules.netbirdSuffixChoices(name, home: home), ["mesh.example.org"])
+        }
+        XCTAssertEqual(DnsRules.netbirdSuffixChoices("new.example.org", home: home), ["mesh.example.org", "new.example.org"])
+        XCTAssertNil(home.withoutNetbird().nbSuffixAllowed)
+        XCTAssertNil(home.nbServer("https://other.example.org").nbSuffixAllowed)
+    }
+
+    func testNetbirdNamesSuspendWebsiteRoutesAndKeepBlocksAndSignInHosts() {
+        var s = Setup(routes: [.init(id: "r")], defaultRoute: DIRECT)
+        s.sites = ["peer.mesh.example.org": "r", "blocked.mesh.example.org": BLOCK,
+                   "management.mesh.example.org": "r", "login.mesh.example.org": "r"]
+        s.home.netbird = true
+        s.home.nbManagementUrl = "https://management.mesh.example.org"
+        s.home.nbSignInHost = "login.mesh.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        s.home.nbSuffixAllowed = "mesh.example.org"
+        XCTAssertEqual(Set(Sites.applied(s).keys), ["blocked.mesh.example.org", "management.mesh.example.org", "login.mesh.example.org"])
+        XCTAssertEqual(Sites.inactiveReason("peer.mesh.example.org", in: s, rules: []), .ownNetwork(.netbird))
+        s.home.netbird = false
+        XCTAssertEqual(Sites.applied(s), s.sites)
     }
 }

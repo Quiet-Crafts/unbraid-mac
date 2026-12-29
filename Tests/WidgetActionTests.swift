@@ -31,6 +31,51 @@ final class WidgetActionTests: XCTestCase {
         XCTAssertFalse(SwitchProfileIntent.isDiscoverable)
     }
 
+    func testThePauseQuestionSaysWhatAppsUseMeanwhile() {
+        XCTAssertTrue(PauseQuestion.text.hasPrefix("While paused, apps use your normal connection."))
+    }
+
+    /// The desktop widget's Pause asks; Control Center's acts at once, as before.
+    func testOnlyTheDesktopWidgetsPauseAsks() {
+        XCTAssertEqual(PauseIntent.action, "ask-pause")
+        let now = Date(timeIntervalSince1970: 1_000_000)
+        var s = Snapshot(phase: .on, direct: 0, blocked: 0, defaultRoute: DIRECT)
+        s.updated = now
+        XCTAssertEqual(ConnectPauseIntent.action(s, at: now), "pause")
+        XCTAssertEqual(ConnectPauseIntent.action(s, at: now + 86_400), "connect", "a snapshot nobody keeps fresh never pauses")
+        s.phase = .paused
+        XCTAssertEqual(ConnectPauseIntent.action(s, at: now), "connect")
+    }
+
+    func testTheAppTakesAPauseThatAsks() {
+        XCTAssertTrue(WidgetAction.send(WidgetAction.askPause, press: UUID().uuidString, to: file) {})
+        XCTAssertEqual(WidgetAction.take(from: file), WidgetAction.askPause)
+    }
+
+    func testThePauseQuestionOpensOnlyWhileTheVpnIsOn() {
+        var q = PauseQuestion()
+        q.ask(on: false)
+        XCTAssertFalse(q.open)
+        XCTAssertFalse(q.answer(pause: true, on: true), "nothing was asked")
+        q.ask(on: true)
+        XCTAssertTrue(q.open)
+        q.follow(on: true)
+        XCTAssertTrue(q.open)
+        q.follow(on: false)
+        XCTAssertFalse(q.open, "it goes away by itself")
+        XCTAssertFalse(q.answer(pause: true, on: true), "a press that comes after that does nothing")
+    }
+
+    func testOnlyPauseOnAVpnThatIsOnPauses() {
+        for (pause, on) in [(true, true), (true, false), (false, true), (false, false)] {
+            var q = PauseQuestion()
+            q.ask(on: true)
+            XCTAssertEqual(q.answer(pause: pause, on: on), pause && on)
+            XCTAssertFalse(q.open)
+            XCTAssertFalse(q.answer(pause: true, on: true), "answered once")
+        }
+    }
+
     @MainActor
     func testMediumWidgetReservesDirectAndBlockedRowsAndShowsFailingVia() throws {
         var s = Snapshot(phase: .on, direct: 2, blocked: 1, defaultRoute: DIRECT)
@@ -456,5 +501,127 @@ final class WidgetActionTests: XCTestCase {
             XCTAssertEqual(try leftovers(), [], "a request \(age) s old is removed, taken or not")
         }
         XCTAssertNil(WidgetAction.take(from: file, now: now))
+    }
+
+    // MARK: The actions for Shortcuts
+
+    func testTheProfileInUseDoesNotRequestAChange() throws {
+        let setup = Setup(profiles: [Profile(name: "Desk", defaultRoute: DIRECT)], profile: "Desk")
+        XCTAssertNil(try Automation.profileToSwitch("Desk", in: setup))
+    }
+
+    func testAnotherProfileIsResolvedFromTheCurrentSetup() throws {
+        let setup = Setup(profiles: [Profile(name: "Desk", defaultRoute: DIRECT),
+                                     Profile(name: "Travel", defaultRoute: DIRECT)], profile: "Desk")
+        XCTAssertEqual(try Automation.profileToSwitch("Travel", in: setup), "Travel")
+    }
+
+    func testMissingProfileFailsEvenWhenItsNameIsStillSelected() {
+        XCTAssertThrowsError(try Automation.profileToSwitch("Desk", in: Setup(profile: "Desk"))) {
+            XCTAssertEqual($0 as? Automation.Failure, .profileGone)
+        }
+    }
+
+    func testMissingDeviceFailsEvenWhenAnotherDeviceHasTheSameName() {
+        XCTAssertThrowsError(try Automation.device("gone", in: session([peer()]))) {
+            XCTAssertEqual($0 as? Automation.Failure, .deviceGone)
+        }
+    }
+
+    func testDevicesNeedALiveSession() {
+        XCTAssertThrowsError(try Automation.devices(nil)) {
+            XCTAssertEqual($0 as? Automation.Failure, .noDevices)
+        }
+    }
+
+    func testNoExitRouteFailsWithoutChangingSetup() {
+        var setup = Setup(routes: [Route(id: "regular", loc: Location())], defaultRoute: "regular")
+        let before = setup
+        XCTAssertThrowsError(try Automation.retargetExit("100.64.0.2", name: "Peer", in: &setup)) {
+            XCTAssertEqual($0 as? Automation.Failure, .noExitRoute)
+        }
+        XCTAssertEqual(setup, before)
+    }
+
+    func testOnlyExistingExitRoutesChangeTheirTarget() throws {
+        var first = Route(id: "first", loc: Location())
+        (first.tsExit, first.tsName) = ("100.64.0.3", "Previous")
+        var second = first
+        second.id = "second"
+        let regular = Route(id: "regular", loc: Location())
+        var setup = Setup(routes: [first, regular, second], defaultRoute: regular.id,
+                          apps: ["example.app": first.id], profiles: [Profile(name: "Desk", defaultRoute: second.id)])
+        var expected = setup
+        expected.routes[0].tsExit = "100.64.0.2"
+        expected.routes[0].tsName = "Peer"
+        try Automation.retargetExit("100.64.0.2", name: "Peer", in: &setup)
+        XCTAssertEqual(setup, expected)
+    }
+
+    func testRetargetingSkipsAnExitThatKeptItsVia() throws {
+        let old = Route(id: "old", tsExit: "192.0.2.1", via: "entry")
+        let plain = Route(id: "plain", tsExit: "192.0.2.2")
+        var setup = Setup(routes: [old, plain, Route(id: "entry")], defaultRoute: plain.id,
+                          apps: ["example.app": old.id])
+        try Automation.retargetExit("192.0.2.3", name: "Peer", in: &setup)
+        XCTAssertEqual(setup.route(old.id), old)
+        XCTAssertEqual(setup.route(plain.id)?.tsExit, "192.0.2.3")
+    }
+
+    func testRetargetingKeepsAnExitSavedForProfileSwitchRollback() throws {
+        let old = Route(id: "old", tsExit: "192.0.2.1")
+        let current = Route(id: "current", tsExit: "192.0.2.2")
+        var setup = Setup(routes: [old, current], defaultRoute: old.id, profiles: [Profile(name: "Trip", defaultRoute: current.id)])
+        XCTAssertTrue(setup.beginProfileSwitch("Trip", id: UUID(), running: nil, engine: nil))
+        try Automation.retargetExit("192.0.2.3", name: "Peer", in: &setup)
+        XCTAssertEqual(setup.route(old.id), old)
+        XCTAssertEqual(setup.route(current.id)?.tsExit, "192.0.2.3")
+    }
+
+    func testOnlyOnlineExitNodesWithAnAddressCanBeChosen() throws {
+        XCTAssertThrowsError(try Automation.exitAddress(peer(online: false), offered: "100.64.0.2")) {
+            XCTAssertEqual($0 as? Automation.Failure, .deviceOffline)
+        }
+        XCTAssertThrowsError(try Automation.exitAddress(peer(exit: false), offered: "100.64.0.2")) {
+            XCTAssertEqual($0 as? Automation.Failure, .notAnExit)
+        }
+        XCTAssertThrowsError(try Automation.exitAddress(peer(address: nil), offered: nil)) {
+            XCTAssertEqual($0 as? Automation.Failure, .notAnExit)
+        }
+        XCTAssertEqual(try Automation.exitAddress(peer(), offered: "100.64.0.2"), "100.64.0.2")
+    }
+
+    func testTurnedOnIsOnlySaidWhenTheSetupRuns() {
+        XCTAssertTrue(Automation.isOn(.on, .none))
+        for standIn: RunState.StandIn in [.denyAll, .fallback, .foreign, .pause] { XCTAssertFalse(Automation.isOn(.on, standIn)) }
+        for phase: Snapshot.Phase in [.off, .paused, .connecting] { XCTAssertFalse(Automation.isOn(phase, .none)) }
+    }
+
+    func testStatusSaysWhenEverythingIsHeldBack() {
+        XCTAssertEqual(Automation.status(.on, offline: true, profile: "Home"), "On, apps offline (Home)")
+        XCTAssertEqual(Automation.status(.off, offline: true, profile: nil), "Off")
+    }
+
+    func testStatusIncludesTheProfileWhenPresent() {
+        XCTAssertEqual(Automation.status(.on, profile: "Desk"), "On (Desk)")
+        XCTAssertEqual(Automation.status(.paused, profile: nil), "Paused")
+        XCTAssertEqual(Automation.status(.off, profile: nil), "Off")
+        XCTAssertEqual(Automation.status(.connecting, profile: nil), "Connecting")
+    }
+
+    func testTimeoutsSayWhatDidntHappen() {
+        for failure in [Automation.Failure.notReady, .didntTurnOn, .didntPause, .didntSwitch, .didntChangeExit] {
+            XCTAssertTrue(failure.localizedDescription.contains("didn't"))
+            XCTAssertFalse(failure.localizedDescription.localizedCaseInsensitiveContains("done"))
+        }
+    }
+
+    private func peer(online: Bool = true, exit: Bool = true, address: String? = "100.64.0.2") -> TailnetDevices.Device {
+        .init(id: "peer", name: "Peer", os: "", dns: nil, ipv4: address, ipv6: nil,
+              online: online, lastSeen: 0, exitOption: exit)
+    }
+
+    private func session(_ devices: [TailnetDevices.Device]) -> TailnetDevices.Session {
+        .init(epoch: 1, devices: .init(me: nil, owners: [.init(label: nil, devices: devices)], network: nil))
     }
 }

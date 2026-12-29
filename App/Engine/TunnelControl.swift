@@ -214,6 +214,8 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
         let persist: Bool
         /// The setup stamp it was built from (`SetupStamp`).
         let setup: String
+        /// For rules that let a browser out (`LetOut`): the same without that.
+        let back: String?
         let token: String
         let revision: String
         let at: ContinuousClock.Instant
@@ -230,8 +232,11 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
     /// a minute. Sealed for on-demand starts once it runs, when [persist]. [search]: the tailnet's search domain, applied
     /// with it ("" for none; see `Compiler.searchDomain`); nil leaves it to the VPN profile, as older versions set it.
     /// [setup]: the setup stamp it was built from (`Connection.stamp`), sealed with it.
-    func stage(_ config: String, persist: Bool, search: String? = nil, setup: String) async throws -> Staged {
-        guard let r = await EngineLink.call(timeout: 30, { $0.stageConfig(config, search: search, persist: persist, setup: setup, reply: $1) }) else {
+    func stage(_ config: String, back: String? = nil, persist: Bool, search: String? = nil, setup: String) async throws -> Staged {
+        guard let r = await EngineLink.call(timeout: 30, {
+            if let back { $0.stageConfig(config, back: back, search: search, persist: persist, setup: setup, reply: $1) }
+            else { $0.stageConfig(config, search: search, persist: persist, setup: setup, reply: $1) }
+        }) else {
             throw Unstaged(errorDescription: "The connection engine didn't answer. Check that unbraid is allowed in System Settings › General › Login Items & Extensions.")
         }
         if r["foreign"] != nil { throw Unstaged(errorDescription: Ownership.otherUser, foreign: true) }
@@ -241,7 +246,7 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
             Diagnostics.noteRejection(r["error"], config: config)
             throw Unstaged(errorDescription: "The connection engine rejected this setup.")
         }
-        return Staged(config: config, search: search, persist: persist, setup: setup, token: token, revision: revision, at: .now)
+        return Staged(config: config, search: search, persist: persist, setup: setup, back: back, token: token, revision: revision, at: .now)
     }
 
     /// Another user's engine runs now (it started meanwhile, after this app's staging): theirs, so nothing here may stop
@@ -255,7 +260,7 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
 
     /// Staging again once the tunnel was already changed: its failure is no longer "nothing changed".
     private func restage(_ s: Staged) async throws -> Staged {
-        do { return try await stage(s.config, persist: s.persist, search: s.search, setup: s.setup) } catch let u as Unstaged {
+        do { return try await stage(s.config, back: s.back, persist: s.persist, search: s.search, setup: s.setup) } catch let u as Unstaged {
             if u.foreign { throw Foreign() }
             throw Fail(u.errorDescription ?? "")
         }
@@ -301,15 +306,31 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
     /// False when [persist] was asked but the extension couldn't seal it: it runs, but Connect on Demand can't start it.
     /// [still] as for `start`; when it no longer holds after staging, nothing changed. [search] as for `stage`.
     /// [staged]: told the staged revision before it is sent.
-    func reload(config: String, persist: Bool = true, search: String? = nil, setup: String, while still: () -> Bool = { true },
+    func reload(config: String, back: String? = nil, persist: Bool = true, search: String? = nil, setup: String, while still: () -> Bool = { true },
                 staged told: (Staged) -> Void = { _ in }) async throws -> Bool {
-        let staged = try await stage(config, persist: persist, search: search, setup: setup)
+        let staged = try await stage(config, back: back, persist: persist, search: search, setup: setup)
         guard still() else { throw CancellationError() }
         told(staged)
         applied = nil
         let ack = try await send(Data([3]) + Data(staged.token.utf8))
         applied = staged.revision
         return ack == EngineAck.done
+    }
+
+    /// Leaves an engine that runs exactly [config] already as it is, with every app's connections, and only seals it again
+    /// for [setup] when [persist]. Returns as `reload` does; nil when anything else runs, or it isn't known.
+    func keep(config: String, persist: Bool, search: String?, setup: String) async -> Bool? {
+        guard let revision = await running(config, search: search) else { return nil }
+        applied = revision
+        guard persist else { return true }
+        return (try? await seal(config, search: search, setup: setup)) != nil
+    }
+
+    /// The revision of [config] while this user's engine runs exactly that; nil otherwise, or when it isn't known.
+    func running(_ config: String, search: String?) async -> String? {
+        guard let checked = try? ConfigVet.check(config), let now = await revisions(), status == .connected else { return nil }
+        let wanted = Staging.revision(checked, search: search)
+        return Lifecycle.runsAlready(now, wanted: wanted) ? wanted : nil
     }
 
     /// The extension couldn't seal: `withdrawn` when the copy it had is gone too, so nothing starts unattended now.
@@ -359,9 +380,9 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
     /// launch the provider for this message while stopped. Without a VPN configuration there is no session to send it
     /// on, and none is created for it (an erase never asks the user to add a VPN). The extension removes only this user's
     /// Tailscale identity, and stops only this user's engine (see `Ownership`).
-    func resetTailscale() async throws {
+    func resetTailscale(account: String?) async throws {
         guard try await hasProfile() else { throw Fail("No VPN configuration") }
-        guard let r = await EngineLink.call({ $0.authorizeReset(reply: $1) }) else { throw Fail("The connection engine didn't answer") }
+        guard let r = await EngineLink.call({ $0.authorizeReset(account ?? "*", reply: $1) }) else { throw Fail("The connection engine didn't answer") }
         // Another user's engine runs: the extension removed this user's identity at once, and their tunnel is theirs.
         if r["done"] != nil { return }
         guard let token = r["token"] else { throw Fail("The connection engine didn't answer") }
@@ -369,12 +390,12 @@ final class TunnelControl: NSObject, OSSystemExtensionRequestDelegate {
     }
 
     /// Ask only extensions that support an identity-only reset. An older extension needs the full reset.
-    func resetUnusedIdentity(while current: () -> Bool) async -> TailscaleServerChange.IdentityErase {
+    func resetUnusedIdentity(account: String, while current: () -> Bool) async -> TailscaleServerChange.IdentityErase {
         guard let status = await EngineLink.call(timeout: 5, { $0.revisions(reply: $1) }),
               status["unused-identity-reset"] == "1", let engine = status["engine"].flatMap(Int.init),
               current() else { return .unavailable }
         let deadline = DispatchTime.now().uptimeNanoseconds + 5_000_000_000
-        let result = await EngineLink.call(timeout: 10) { $0.resetUnusedIdentity(engine, before: deadline, reply: $1) }
+        let result = await EngineLink.call(timeout: 10) { $0.resetUnusedIdentity(engine, account: account, before: deadline, reply: $1) }
         return .init(reply: result)
     }
 

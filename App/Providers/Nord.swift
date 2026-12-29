@@ -19,6 +19,11 @@ nonisolated struct Nord: Provider {
     static let openVpnOnly: Set = ["legacy_double_vpn", "legacy_onion_over_vpn"]
     static let dedicatedIp = "legacy_dedicated_ip"
 
+    struct EmptyRecommendations: LocalizedError {
+        let place: String
+        var errorDescription: String? { "No NordVPN server for \(place)" }
+    }
+
     let id = "nord"
     let name = "NordVPN"
     let fields = [Field(key: "token", label: "Access token", hint: "Paste token")]
@@ -53,14 +58,17 @@ nonisolated struct Nord: Provider {
         let a = try Self.account(account)
         let tech = Self.tech(loc)
         let sv: Server
-        if let p = loc.pinned { sv = try Self.current(try await Catalog.unlessOutage { try await lookup(p.name, tech) }, p) } else if loc.group == Self.dedicatedIp {
-            guard let s = try await dedicated(a, loc, tech).first else { throw Fail("Your Dedicated IP isn't in \(loc.label)") }
+        if let p = loc.pinned { sv = try await pinned(p, loc, tech, a) } else if loc.group == Self.dedicatedIp {
+            guard let s = try await dedicated(a, loc, tech).first else { throw Self.dedicatedUnavailable(loc) }
             sv = s
         } else {
             // One of the three least loaded, not always the first: Nord gives an account one WireGuard key for every
             // device, and two devices with one key on one server knock each other off. Every device at the same
             // place (and Nord's own apps) is told the same first choice.
-            guard let s = try await NordApi.recommend(loc, tech: tech).randomElement() else { throw Fail("No NordVPN server for \(loc.label)") }
+            guard let s = try await recommend(loc, 3, tech).randomElement() else {
+                if let g = loc.group, g != "legacy_standard" { throw Unsupported("No NordVPN server for \(loc.label) in this group. Choose another location") }
+                throw EmptyRecommendations(place: loc.label)
+            }
             sv = s
         }
         guard Catalog.Entry.publicIPv4(sv.ip) else { throw Fail("\(sv.name) can't be reached right now") }
@@ -86,7 +94,59 @@ nonisolated struct Nord: Provider {
     }
 
     /// Servers by Nord's name for them; tests replace it.
-    var lookup: @Sendable (_ name: String, _ tech: String) async throws -> [Server] = { try await NordApi.named($0, tech: $1) }
+    var lookup: (@Sendable (_ name: String, _ tech: String) async throws -> [Server])?
+    var recommend: @Sendable (Location, Int, String) async throws -> [Server] = { try await NordApi.recommend($0, limit: $1, tech: $2) }
+    var inPlace: (@Sendable (_ loc: Location, _ p: Server, _ tech: String, _ group: String) async throws -> NordApi.Place)?
+    var dedicatedApi: @Sendable (_ token: String, _ tech: String) async throws -> NordApi.Dedicated = { try await NordApi.dedicated($0, $1) }
+
+    private func pinned(_ p: Server, _ loc: Location, _ tech: String, _ a: Account) async throws -> Server {
+        let group = loc.group ?? "legacy_standard"
+        if let lookup, group == "legacy_standard" {
+            return try Self.current(try await Catalog.unlessOutage { try await lookup(p.name, tech) }, p)
+        }
+        let place: NordApi.Place?
+        var missingAssignment = false
+        do {
+            if group == Self.dedicatedIp {
+                let d = try await dedicatedApi(a.token, tech)
+                place = NordApi.Place(servers: d.servers, named: d.named)
+                missingAssignment = d.missingAssignment
+            } else if let inPlace {
+                place = try await inPlace(loc, p, tech, group)
+            } else {
+                var checked = loc
+                if checked.countryId == nil {
+                    checked.countryCode = loc.countryCode ?? p.country.nilIfEmpty
+                    if let code = checked.countryCode { checked.countryId = await Self.countryOf(code) }
+                }
+                place = try await NordApi.inPlace(checked, tech: tech, group: group)
+            }
+        } catch let e as AuthError { throw e }
+        catch is CancellationError { throw CancellationError() }
+        catch let e as Catalog.Damaged { throw e }
+        catch {
+            if Self.needsGroupCheck(loc) { throw Fail("Can't check \(p.name) in this server group. Try again later") }
+            place = nil
+        }
+        let sv = try Self.refreshed(place, p, missingAssignment: missingAssignment)
+        if group == Self.dedicatedIp, !Self.matchesDedicated(loc, sv) { throw Self.dedicatedUnavailable(loc) }
+        return sv
+    }
+
+    private static func countryOf(_ code: String) async -> Int? {
+        (try? await NordApi.countries())?.first { $0.code.caseInsensitiveCompare(code) == .orderedSame }?.id
+    }
+
+    /// A pinned server as Nord lists it now; as saved when the list can't be read.
+    static func refreshed(_ place: NordApi.Place?, _ p: Server, missingAssignment: Bool = false) throws -> Server {
+        guard let place else { return p }
+        if let s = place.servers.first(where: { $0.host.caseInsensitiveCompare(p.host) == .orderedSame }) { return s }
+        if place.named.contains(where: { $0.caseInsensitiveCompare(p.host) == .orderedSame }) {
+            throw Fail("NordVPN sent details for \(p.name) this Mac can't use. Try again later.")
+        }
+        if missingAssignment { throw Fail("Can't check \(p.name) in this server group. Try again later") }
+        throw Catalog.Gone(provider: "NordVPN", server: p.name, group: true)
+    }
 
     /// A pinned server as Nord lists it now (address and key), matched by host name among the servers with its name;
     /// nil (the API can't be reached) = the saved values. Gone only on evidence: no server by that name at all, or the
@@ -101,29 +161,111 @@ nonisolated struct Nord: Provider {
         return p
     }
 
-    /// Country codes that have servers in a specialty `group` (P2P, Double VPN, Onion…).
-    @concurrent static func groupCountries(_ group: String) async throws -> Set<String> {
-        try await NordApi.groupCountries(group, openVpnOnly.contains(group) ? "openvpn_udp" : "wireguard_udp")
+    /// Standard and P2P pins can use the saved server directly. Other groups need a checked tunnel.
+    static func needsGroupCheck(_ loc: Location) -> Bool {
+        loc.provider == "nord" && loc.pinned != nil && loc.group != nil && loc.group != "legacy_standard" && loc.group != "legacy_p2p"
     }
 
-    /// The servers of the account's own Dedicated IP, narrowed to `loc`'s country; an account without one is told so,
+    struct GroupKey: Hashable, Sendable {
+        var group: String
+        var tech: String
+    }
+
+    struct PickerLookup: Hashable {
+        let key: GroupKey
+        let retry: Int
+        let account: String?
+
+        init(_ key: GroupKey, retry: Int, account: String?) {
+            self.key = key
+            self.retry = retry
+            self.account = key.group == Nord.dedicatedIp ? account : nil
+        }
+    }
+
+    static func pickerOpening(_ location: Location) -> Location {
+        guard location.provider == "nord" else { return location }
+        var l = location
+        if l.group == "legacy_standard" { l.group = nil }
+        if l.proto == "wireguard_udp" { l.proto = nil }
+        return l
+    }
+
+    static func pickerSelection(_ location: Location, group: String?) -> Location? {
+        location.group == group ? location : nil
+    }
+
+    static func pickerToSave(_ location: Location) -> Location {
+        var l = location
+        // A restored pin has no address yet. The server list supplies its address and key when connecting.
+        if l.provider == "nord", l.proto == nil, let p = l.pinned, !p.ip.isEmpty, p.publicKey.isEmpty { l.pinned = nil }
+        return l
+    }
+
+    /// A specialty group's cities and servers depend on the protocol used to connect.
+    static func groupKey(_ group: String, protocol proto: String?) -> GroupKey {
+        GroupKey(group: group, tech: tech(Location(group: group, proto: proto)))
+    }
+
+    static func matchesNordGroup(_ saved: Location, _ group: String?, _ places: NordApi.GroupPlaces?) -> Bool {
+        if saved.provider != "nord" { return true }
+        if group == nil { return saved.pinned == nil || saved.group == nil || saved.group == "legacy_standard" }
+        guard let places else { return false }
+        if let pin = saved.pinned {
+            return (saved.group == nil || saved.group == group) && places.hosts.contains(pin.host)
+        }
+        guard let code = saved.countryCode else { return true }
+        guard let cities = places.cities[code] else { return false }
+        return saved.city.map { cities.contains($0) } ?? true
+    }
+
+    /// A P2P pin can connect from saved details. Older stars need a saved P2P route to identify the group.
+    static func savedP2pPins(_ s: Setup, protocol proto: String?) -> [Location] {
+        let hosts = Set(s.routes.filter { !$0.imported && $0.loc.provider == "nord" && $0.loc.group == "legacy_p2p" }
+            .compactMap { $0.loc.pinned?.host })
+        var seen = Set<Location>()
+        return s.favorites.filter { f in
+            guard let pin = f.pinned, !pin.host.isEmpty else { return false }
+            return f.provider == "nord" && (f.group == "legacy_p2p" || (f.group == nil && hosts.contains(pin.host)))
+                && Catalog.Entry.publicIPv4(pin.ip) && (proto?.hasPrefix("openvpn") == true || validWgKey(pin.publicKey))
+        }.filter { seen.insert($0.favKey).inserted }
+    }
+
+    static func matchesDedicated(_ loc: Location, _ server: Server) -> Bool {
+        (loc.countryCode.map { server.country.caseInsensitiveCompare($0) == .orderedSame } ?? true)
+            && (loc.city.map { server.city.caseInsensitiveCompare($0) == .orderedSame } ?? true)
+    }
+
+    static func dedicatedUnavailable(_ loc: Location) -> Unsupported {
+        var l = loc
+        l.pinned = nil
+        return Unsupported("No Dedicated IP for \(l.label) on this account. Choose another location")
+    }
+
+    /// Dedicated IP locations also depend on the account.
+    static func dedicatedPlaces(_ blob: String, protocol proto: String?,
+                                dedicated: @Sendable (_ token: String, _ tech: String) async throws -> NordApi.Dedicated = { try await NordApi.dedicated($0, $1) }) async throws -> NordApi.GroupPlaces {
+        let mine = try await dedicated(account(blob).token, tech(Location(group: dedicatedIp, proto: proto))).servers
+        var cities: [String: Set<String>] = [:]
+        for s in mine { cities[s.country, default: []].insert(s.city) }
+        return NordApi.GroupPlaces(cities: cities, hosts: Set(mine.map(\.host)))
+    }
+
+    /// The servers of the account's own Dedicated IP, narrowed to `loc`'s country and city; an account without one is told so,
     /// and one whose Dedicated IP this build can't use is told that instead (it would otherwise be asked to buy what it
     /// already owns, the same way every time).
     private func dedicated(_ a: Account, _ loc: Location, _ tech: String) async throws -> [Server] {
-        let (mine, named) = try await NordApi.dedicated(a.token, tech)
-        if mine.isEmpty {
-            guard named > 0 else { throw Fail("This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group.") }
-            throw Fail("NordVPN sent details for your Dedicated IP that this version can't use. Try again later, or pick another server group.")
-        }
-        guard let cc = loc.countryCode else { return mine }
-        return mine.filter { $0.country.caseInsensitiveCompare(cc) == .orderedSame }
+        let mine = try await dedicatedApi(a.token, tech)
+        if mine.unusable { throw Fail("NordVPN sent details for your Dedicated IP this Mac can't use. Try again later, or pick another server group.") }
+        if mine.servers.isEmpty { throw Unsupported("This NordVPN account has no Dedicated IP. Add one in your Nord Account, or pick another server group.") }
+        return mine.servers.filter { Self.matchesDedicated(loc, $0) }
     }
 
     @concurrent func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] {
         if loc.group == Self.dedicatedIp { return Array(try await dedicated(try Self.account(account), loc, Self.tech(loc)).prefix(limit)) }
         var l = loc
         l.pinned = nil
-        return try await NordApi.recommend(l, limit: limit, tech: Self.tech(loc))
+        return try await recommend(l, limit, Self.tech(loc))
     }
 
     /// Nord's profiles rely on `cipher AES-256-CBC`, which OpenVPN 2.6 (and our engine) ignore for negotiation; Nord's

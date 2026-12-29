@@ -12,7 +12,11 @@
 
 unbraid is a split tunneling VPN client for the Mac that lets every app take its own exit. Your banking app can skip
 the VPN while a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands,
-all at the same time. Tailscale runs inside it too, so you can reach your tailnet while those apps use their VPNs.
+all at the same time. Tailscale and NetBird, private networks between your own devices, run inside it too, so you can
+reach them while those apps use their VPNs.
+
+> **Thank you, Ivan.** [@ivkiwi](https://github.com/ivkiwi) built unbraid's NetBird support, and many fixes in the Mac app
+> started as Ivan's. [More in Thanks](#thanks).
 
 <p align="center">
   <a href="https://github.com/quiet-crafts/unbraid-mac/releases/latest"><b>Download the DMG</b></a>
@@ -53,6 +57,8 @@ providers. It needs Android 13 or later.
 - Use the VPN accounts you already have. One route can go through Mullvad while another uses NordVPN.
 - Reach your home network through Tailscale, Headscale or a home WireGuard tunnel, or send chosen apps out through a
   Tailscale exit node.
+- NetBird does the same, next to Tailscale or without it: reach its peers and the networks behind them, or send apps
+  out through a NetBird exit node. Sign in to NetBird or to a server you run yourself, with your browser or a setup key.
 - Connection checks watch each provider tunnel and, after repeated failures, try another port or server. Your own
   servers are checked too, and a route that stops answering says so.
 - Send a WireGuard route *Via* another of your routes, or use IVPN's own multi-hop, so no single server sees both
@@ -80,7 +86,7 @@ You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN),
 IVPN, ExpressVPN or AirVPN. For Proton VPN (Free included) and Surfshark you add your WireGuard key once, and for
 Windscribe you paste one WireGuard config from their website. After that you choose from the servers your plan
 includes; for Proton you also sign in to Proton, so the locations come from Proton's own server list (*Gluetun's list (third party)* can stay on beside it for routes made before). You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a SOCKS5 proxy server,
-or join a Tailscale tailnet (a self-hosted Headscale works as well).
+or join a Tailscale or NetBird network (a self-hosted Headscale or NetBird server works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
 
@@ -94,7 +100,8 @@ had switched to OpenVPN TCP.
 2. macOS asks you to allow unbraid's network extension. Allow it in System Settings › General › Login Items &
    Extensions. unbraid lives in the menu bar; its window opens from there.
 3. Accept the terms and choose your VPN. You can sign in to a provider, import a WireGuard or OpenVPN file (*Import
-   WireGuard or OpenVPN File…*), paste a Shadowsocks key, add a SOCKS5 proxy server, or use Tailscale on its own.
+   WireGuard or OpenVPN File…*), paste a Shadowsocks key, add a SOCKS5 proxy server, or use Tailscale or NetBird on its
+   own.
 4. Select the default route in the sidebar and click the pin at the top of its page (*Change Location…*) to pick a
    country. This is where every app goes unless you say otherwise. Then click *Connect* and allow the VPN
    configuration when macOS asks.
@@ -150,21 +157,21 @@ www.example.com); a service that uses other addresses needs each one added. unbr
 looks up through macOS, never by a name read off the connection, so a browser set to its own secure DNS keeps its
 app's route. Website routes apply while unbraid is connected; a blocked website stays blocked during a pause too. A
 blocked website does not turn the kill switch on. A name on your own network or in a Tailscale network (a printer's
-.local name, a ts.net name) can't take a website rule: the *Home access* and *Tailscale* settings look after those.
+.local name, a ts.net name) can't take a website rule. A name in your NetBird network (a netbird.cloud name) can only be
+blocked while *Reach your NetBird network* is on. The *Home access*, *Tailscale* and *NetBird* settings look after those.
 
 ### Can I use it without a VPN subscription?
 
 Yes. The free Proton VPN plan works, and so does a server of your own. You can import a WireGuard or OpenVPN file,
-paste a Shadowsocks key, add a SOCKS5 proxy server, or use only Tailscale, for example with an exit node at home.
+paste a Shadowsocks key, add a SOCKS5 proxy server, or use only Tailscale or NetBird, for example with an exit
+node at home.
 
 ### Can I use Tailscale and a VPN at the same time?
 
 Yes. Tailscale is built in, so you don't need the Tailscale app. Turn the Tailscale app off while unbraid is
 connected, so the two don't compete for routes and DNS. Apps routed through unbraid can reach your tailnet devices and
 their MagicDNS names while their internet traffic uses a VPN exit, and a Tailscale exit node can be a route's exit.
-All Tailscale routes share one exit node. For now unbraid only connects out: other tailnet devices can't open
-connections to apps on the Mac, and Taildrop and Tailscale SSH are off. Letting them in, as options you turn on, is
-being worked on.
+All Tailscale routes share one exit node.
 
 On the Mac, remove the old server's exit routes, including any used by saved profiles, or sign out of Tailscale
 before changing the Tailscale or Headscale server. Check your default route before removing exits or signing out.
@@ -177,9 +184,43 @@ If you join a different tailnet on the same server with a new auth key, remove t
 the key keeps them. Saving a different server while the VPN is running restarts it. Wait for the server change to
 finish before restoring a backup with an exit route, or that route can end up on the new server.
 
+### Can my other Tailscale devices reach this Mac?
+
+Yes, once you turn it on in *Settings › Tailscale*. Everything here starts off:
+
+- *Let devices reach this Mac* (experimental) lets devices your tailnet allows connect to apps on this Mac that accept
+  connections, such as a web server. Apps set to *Block* or *Direct* stay closed. *Include Screen Sharing, File Sharing
+  and Remote Login* adds the ones you've turned on in System Settings.
+- *Send and receive files* works with Taildrop, also from Finder's Share menu.
+- *Web pages and services* shares one site or service, *Share local networks* a network this Mac is on, and *Offer this
+  Mac as an exit node* its internet connection.
+
+Tailscale's own SSH server isn't part of unbraid. Remote Login uses macOS's.
+
+### Can I use NetBird?
+
+Yes, alone, with a VPN or next to Tailscale. In *Settings › NetBird*, sign in with your browser or with a setup key. If
+you run your own NetBird server, choose it first; browser sign-in works there if your server offers it over HTTPS.
+Apps routed through unbraid then reach your NetBird peers by address and by name, and the private networks behind your
+routing peers. Networks shared by domain name only, or with public addresses, aren't reached yet, and your other
+devices can't open connections to this Mac through NetBird. A NetBird exit node can be a route's exit. All NetBird
+routes in a profile share one exit node.
+
+While *Reach your NetBird network* is on, NetBird answers every name under its own domains, such as netbird.cloud. If a
+server of your own uses another domain, NetBird answers names there only after you allow it in *Settings › NetBird ›
+Device names*. A MagicDNS name reaches your tailnet even when its address is in NetBird's peer range. By address alone,
+your home WireGuard tunnel comes first, then a subnet of your tailnet that overlaps NetBird's own peer range, then that
+peer range (a /16 or smaller network within 100.64.0.0/10), then the rest of your tailnet and its subnets, then networks
+behind NetBird routing peers.
+
+Your NetBird network's own DNS rules apply the same safe way as a tailnet's, and *Local names* lists them.
+
+NetBird in unbraid is new and experimental. Your own server needs a certificate from a public authority, such as Let's
+Encrypt. Turn NetBird's own app off while unbraid is connected, so the two don't compete for routes and DNS.
+
 ### Can I reach my home network while I use a VPN?
 
-Yes. With Tailscale (plus a subnet router for devices that aren't on your tailnet), or with your router's WireGuard
+Yes. With Tailscale (plus a subnet router for devices that aren't on your tailnet), with NetBird, or with your router's WireGuard
 config added as a home tunnel, apps can reach devices at home and still use their VPN route for everything else.
 
 ### Does it have a kill switch?
@@ -277,7 +318,7 @@ engine.
 ```
 apps -> utun -> sing-box -> rules: DNS, blocked, home, LAN, website routes, the app's route, default
                             |- one WireGuard, OpenVPN or Shadowsocks exit per location
-                            |- Tailscale (home, exit nodes)
+                            |- Tailscale and NetBird (home, exit nodes)
                             '- direct
 ```
 
@@ -313,7 +354,7 @@ xcodebuild -project unbraid.xcodeproj -scheme UnbraidTests -destination 'platfor
 The build script keeps its work files in `~/Development/unbraid/mac-deps`. Set `WORK` to use another folder. The
 patches in `tools/` stop the engine from writing the running configuration, which holds private keys, to disk, match
 connections opened for an app by another process to that app, hand the Tailscale node state to the app to be sealed,
-refuse files sent through Taildrop, give an OpenVPN tunnel a resolver inside it when its server pushes none, and let
+let the app decide whether Taildrop takes files, give an OpenVPN tunnel a resolver inside it when its server pushes none, and let
 the app's connection checks look up their servers through the tunnel being checked. They also put the network's IPv4
 DNS servers first, narrow how UDP traffic is matched to its app, keep a test or Tailscale sign-out that overlaps a
 reload from stopping the engine, bound OpenVPN's exit notifications, send a connection that the local network or home
@@ -343,7 +384,17 @@ sign-ins. The
 update check is on unless you turn it off; while on, it asks unbraid.app for the newest version number and sends
 only the app's version with it, so the site sees that and your IP address, like any visit. unbraid's own requests to your providers and to
 unbraid.app use your normal connection, not the VPN. If unbraid can't reach `api.mullvad.net` and your proxy settings
-allow a direct connection, it can contact Mullvad at a second address it knows, still checking Mullvad's certificate. The privacy policy, with every service the app talks to, is at
+allow a direct connection, it can contact Mullvad at a second address it knows, still checking Mullvad's certificate.
+
+If you use NetBird, unbraid connects to its management server (NetBird's or your own), and to the signal, relay and
+STUN servers that one names. As NetBird's own app does, it tells the management server this Mac's name there, its
+processor type, its local network addresses, and its macOS, kernel and NetBird versions. It doesn't name the Mac's
+model, serial number or hardware addresses, and it doesn't report your traffic, also when the server asks for it. While
+you sign in with a browser on a NetBird exit, for ten minutes at most, the sign-in host and the NetBird server skip
+that exit in every app. If you let your browser connect directly, all its tabs use your own IP address for that time,
+except for websites and names with a rule of their own.
+
+The privacy policy, with every service the app talks to, is at
 [unbraid.app/privacy](https://unbraid.app/privacy).
 
 To report a security problem, use GitHub's private [Report a vulnerability](https://github.com/quiet-crafts/unbraid-mac/security/advisories/new)
@@ -369,7 +420,15 @@ unbraid is free and has no paid features. If it is useful to you, see
 Bug reports are welcome in the [issue tracker](https://github.com/quiet-crafts/unbraid-mac/issues). The project
 doesn't take pull requests. [CONTRIBUTING.md](CONTRIBUTING.md) explains why and how else you can help.
 
-## Licence
+## Thanks
+
+**Ivan ([@ivkiwi](https://github.com/ivkiwi))** built unbraid's NetBird support on Android, and unbraid for Mac runs the
+same NetBird engine code. Many fixes in the Mac app also started as Ivan's Android fixes, in routing, Tailscale,
+backups, statistics and speed tests. We thank Ivan warmly for it.
+
+Thanks too to everyone who reports a problem.
+
+## License
 
 unbraid is free software under the GNU General Public License, version 3 or (at your option) any later version.
 See [LICENSE](LICENSE). sing-box, which unbraid is built on, is under the GPL as well.
@@ -379,7 +438,7 @@ lists them, and the full texts ship inside the app (`Resources/notices.txt`, gen
 Go modules that are actually linked). Each release publishes its complete source next to the DMG.
 
 unbraid is an independent project and isn't affiliated with or endorsed by the VPN providers named here,
-Tailscale or SagerNet. Product names belong to their owners.
+Tailscale, NetBird or SagerNet. Product names belong to their owners.
 
 ## About this repository
 

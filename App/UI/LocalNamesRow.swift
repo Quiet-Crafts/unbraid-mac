@@ -47,10 +47,10 @@ nonisolated struct LocalNamesEntryText: Equatable {
     var accessibilityLabel: String { "\(title), \(caption)" }
 
     init(pane: Pane, rules: [DnsRule], setup: Setup, phase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?,
-         effective: [DnsRules.EffectiveRule] = [], useTailnetRules: Bool = false) {
+         effective: [DnsRules.EffectiveRule] = [], useTailnetRules: Bool = false, netbirdSupported: Bool = Setup.netbirdSupported) {
         self.pane = pane
         caption = LocalNamesText(rules: rules, setup: setup, phase: phase, tailscaleStatus: tailscaleStatus,
-                                 effective: effective, useTailnetRules: useTailnetRules).summary
+                                 effective: effective, useTailnetRules: useTailnetRules, netbirdSupported: netbirdSupported).summary
     }
 
     /// The pane a settings path value came from, or nil when it isn't a Local names route.

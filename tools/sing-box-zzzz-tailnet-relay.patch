@@ -1,0 +1,324 @@
+Changes to sing-box 1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-24:
+The connection inside the Mac for sing-tun-zzzzzz-inbound-relay.patch (inbound_dial_darwin.go): from the Mac's own network
+address to 127.0.0.1, so the program doesn't take a peer for the Mac's own user. Only to a program that listens on every address, and
+never where one listens on 127.0.0.1 alone on the same port (DarwinListenerEverywhere).
+
+- common/process: a connection that is just coming in has the state of a listener for a moment. It no longer counts as one.
+
+Tests: TestDarwinListenerEverywhere, TestInboundDialLocal, TestInboundDialLocalMany.
+
+diff --git a/common/process/listener_darwin.go b/common/process/listener_darwin.go
+index 68d8f68..b404915 100644
+--- a/common/process/listener_darwin.go
++++ b/common/process/listener_darwin.go
+@@ -100,3 +100,24 @@ func matchDarwinListeners(entries []darwinConnectionEntry, network string, local
+ 	}
+ 	return wildcard
+ }
++
++// DarwinListenerEverywhere reports whether what listens on a TCP port of local does so on every address, and nothing
++// on local or 127.0.0.1 alone: only then does a connection to 127.0.0.1 reach the program that FindDarwinListenerOwner
++// named for local, and never one that is for this Mac itself.
++func DarwinListenerEverywhere(local netip.AddrPort) (bool, error) {
++	return sharedDarwinConnectionFinder.listenerEverywhere(local)
++}
++
++func (f *darwinConnectionFinder) listenerEverywhere(local netip.AddrPort) (bool, error) {
++	snapshot, _, err := f.loadSnapshot(N.NetworkTCP, true)
++	if err != nil {
++		return false, err
++	}
++	for _, address := range []netip.Addr{normalizeDarwinAddrPort(local).Addr(), netip.AddrFrom4([4]byte{127, 0, 0, 1})} {
++		entries := matchDarwinListeners(snapshot.entries, N.NetworkTCP, netip.AddrPortFrom(address, local.Port()), netip.AddrPort{})
++		if len(entries) == 0 || !entries[0].localAddr.IsUnspecified() {
++			return false, nil
++		}
++	}
++	return true, nil
++}
+diff --git a/common/process/listener_darwin_test.go b/common/process/listener_darwin_test.go
+index 744c5bf..bf1b3c2 100644
+--- a/common/process/listener_darwin_test.go
++++ b/common/process/listener_darwin_test.go
+@@ -122,3 +122,51 @@ func TestDarwinListenerOfThisProcess(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestDarwinListenerEverywhere(t *testing.T) {
++	self := netip.MustParseAddrPort("100.64.0.1:8080")
++	any4, loopback, lan := netip.IPv4Unspecified(), netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.7")
++	on := func(address netip.Addr, port uint16) darwinConnectionEntry {
++		return darwinConnectionEntry{localAddr: address, remoteAddr: any4, localPort: port, pid: 1, lastPID: 1, listening: true}
++	}
++	both := on(any4, 8080)
++	both.bothFamilies = true
++	connected := on(loopback, 8080)
++	connected.listening, connected.remoteAddr, connected.remotePort = false, loopback, 5000
++	for name, c := range map[string]struct {
++		entries []darwinConnectionEntry
++		want    bool
++	}{
++		"everywhere":                       {[]darwinConnectionEntry{on(any4, 8080)}, true},
++		"both families":                    {[]darwinConnectionEntry{both}, true},
++		"nobody":                           {nil, false},
++		"another port":                     {[]darwinConnectionEntry{on(any4, 8081)}, false},
++		"this Mac only":                    {[]darwinConnectionEntry{on(loopback, 8080)}, false},
++		"this Mac only beside everywhere":  {[]darwinConnectionEntry{on(any4, 8080), on(loopback, 8080)}, false},
++		"the tailnet beside everywhere":    {[]darwinConnectionEntry{on(any4, 8080), on(self.Addr(), 8080)}, false},
++		"the network beside everywhere":    {[]darwinConnectionEntry{on(any4, 8080), on(lan, 8080)}, true},
++		"a connection is no listener":      {[]darwinConnectionEntry{on(any4, 8080), connected}, true},
++		"this Mac only, on another's port": {[]darwinConnectionEntry{on(any4, 8080), on(loopback, 8081)}, true},
++	} {
++		if got, err := listenerFinder(c.entries...).listenerEverywhere(self); err != nil || got != c.want {
++			t.Errorf("%s: %v, %v", name, got, err)
++		}
++	}
++	// The system's own list, with real sockets.
++	open := func(address string) (net.Listener, netip.AddrPort) {
++		listener, err := net.Listen("tcp4", address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { listener.Close() })
++		return listener, netip.AddrPortFrom(self.Addr(), uint16(listener.Addr().(*net.TCPAddr).Port))
++	}
++	_, everywhere := open("0.0.0.0:0")
++	if got, err := DarwinListenerEverywhere(everywhere); err != nil || !got {
++		t.Error("a real listener on every address: ", got, err)
++	}
++	_, here := open("127.0.0.1:0")
++	if got, err := DarwinListenerEverywhere(here); err != nil || got {
++		t.Error("a real listener for this Mac only: ", got, err)
++	}
++}
+diff --git a/common/process/searcher_darwin_shared.go b/common/process/searcher_darwin_shared.go
+index 7222143..c393665 100644
+--- a/common/process/searcher_darwin_shared.go
++++ b/common/process/searcher_darwin_shared.go
+@@ -28,6 +28,7 @@ const (
+ 	darwinXinpcbForeignAddr   = 48
+ 	darwinXinpcbLocalAddr     = 64
+ 	darwinXinpcbIPv4Addr      = 12
++	darwinXsocketOptions      = 20
+ 	darwinXsocketUID          = 64
+ 	darwinXsocketLastPID      = 68
+ 	darwinXsocketEffectivePID = 72
+@@ -206,8 +207,10 @@ func parseDarwinSnapshot(buf []byte, itemSize int) []darwinConnectionEntry {
+ 		entry, ok := parseDarwinConnectionEntry(buf[inp:so], buf[so:so+structSize-darwinXsocketOffset])
+ 		if ok {
+ 			if tcp := buf[i+structSize : i+itemSize]; len(tcp) >= darwinXtcpcbState+4 {
++				// A connection that just came in has this state too for a moment, but never the option.
+ 				entry.listening = binary.NativeEndian.Uint32(tcp[darwinXtcpcbKind:]) == darwinXsoTCPCB &&
+-					binary.NativeEndian.Uint32(tcp[darwinXtcpcbState:]) == darwinTCPStateListen
++					binary.NativeEndian.Uint32(tcp[darwinXtcpcbState:]) == darwinTCPStateListen &&
++					binary.NativeEndian.Uint32(buf[so+darwinXsocketOptions:])&unix.SO_ACCEPTCONN != 0
+ 			}
+ 			entries = append(entries, entry)
+ 		}
+diff --git a/protocol/tailscale/inbound_dial_darwin.go b/protocol/tailscale/inbound_dial_darwin.go
+new file mode 100644
+index 0000000..7bcf392
+--- /dev/null
++++ b/protocol/tailscale/inbound_dial_darwin.go
+@@ -0,0 +1,82 @@
++//go:build with_gvisor && darwin
++
++package tailscale
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"syscall"
++
++	"github.com/sagernet/sing-box/common/process"
++	"github.com/sagernet/sing-tun"
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"golang.org/x/sys/unix"
++)
++
++var _ tun.IncomingDialer = (*inboundHost)(nil)
++
++var (
++	errInboundListener = E.New("nobody listens on every address of this Mac")
++	errInboundAddress  = E.New("this Mac has no network address")
++)
++
++// DialLocal connects to the program a flow was admitted for, inside the Mac. macOS with includeAllNetworks lets a
++// program answer only where one end is 127.0.0.1. The Mac's own network address is the other one: a program must
++// not take a peer for the Mac's own user, as many do with whoever comes from 127.0.0.1.
++func (h *inboundHost) DialLocal(ctx context.Context, flow tun.IncomingFlow) (net.Conn, error) {
++	if !flow.Local.Addr().Is4() {
++		return nil, errInboundListener
++	}
++	if everywhere, err := process.DarwinListenerEverywhere(flow.Local); err != nil {
++		return nil, err
++	} else if !everywhere {
++		return nil, errInboundListener
++	}
++	source, loopback := localEnds()
++	if !source.IsValid() || loopback == 0 {
++		return nil, errInboundAddress
++	}
++	dialer := net.Dialer{
++		LocalAddr: net.TCPAddrFromAddrPort(netip.AddrPortFrom(source, 0)),
++		Control: func(_, _ string, conn syscall.RawConn) error {
++			var failed error
++			if err := conn.Control(func(fd uintptr) {
++				failed = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, loopback)
++			}); err != nil {
++				return err
++			}
++			return failed
++		},
++	}
++	return dialer.DialContext(ctx, "tcp4", netip.AddrPortFrom(netip.AddrFrom4([4]byte{127, 0, 0, 1}), flow.Local.Port()).String())
++}
++
++// localEnds are an IPv4 address of this Mac on a network, not a tunnel's, and the loopback interface.
++func localEnds() (address netip.Addr, loopback int) {
++	interfaces, err := net.Interfaces()
++	if err != nil {
++		return
++	}
++	for _, i := range interfaces {
++		if i.Flags&net.FlagUp == 0 {
++			continue
++		}
++		if i.Flags&net.FlagLoopback != 0 {
++			loopback = i.Index
++			continue
++		}
++		if address.IsValid() || i.Flags&net.FlagPointToPoint != 0 {
++			continue
++		}
++		addresses, _ := i.Addrs()
++		for _, a := range addresses {
++			if prefix, err := netip.ParsePrefix(a.String()); err == nil && prefix.Addr().Is4() && prefix.Addr().IsGlobalUnicast() {
++				address = prefix.Addr()
++				break
++			}
++		}
++	}
++	return
++}
+diff --git a/protocol/tailscale/inbound_dial_darwin_test.go b/protocol/tailscale/inbound_dial_darwin_test.go
+new file mode 100644
+index 0000000..ffb9c7b
+--- /dev/null
++++ b/protocol/tailscale/inbound_dial_darwin_test.go
+@@ -0,0 +1,112 @@
++//go:build with_gvisor && darwin
++
++package tailscale
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"strings"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/sing-tun"
++)
++
++// With real sockets: on a Mac whose tunnel has includeAllNetworks this is the real thing.
++func TestInboundDialLocal(t *testing.T) {
++	source, _ := localEnds()
++	if !source.IsValid() {
++		t.Skip("this Mac is on no network")
++	}
++	dial := func(port int) (net.Conn, error) {
++		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
++		defer cancel()
++		return new(inboundHost).DialLocal(ctx, tun.IncomingFlow{Protocol: uint8(header.TCPProtocolNumber),
++			Local: netip.AddrPortFrom(netip.MustParseAddr("100.64.0.1"), uint16(port)), Remote: netip.MustParseAddrPort("100.64.0.2:4000")})
++	}
++	listen := func(address string) (net.Listener, int) {
++		listener, err := net.Listen("tcp4", address)
++		if err != nil {
++			t.Fatal(err)
++		}
++		t.Cleanup(func() { listener.Close() })
++		return listener, listener.Addr().(*net.TCPAddr).Port
++	}
++
++	app, port := listen("0.0.0.0:0")
++	conn, err := dial(port)
++	if err != nil {
++		t.Fatal("can't reach a program that listens on every address: ", err)
++	}
++	defer conn.Close()
++	taken, err := app.Accept()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer taken.Close()
++	if from := taken.RemoteAddr().String(); !strings.HasPrefix(from, source.String()+":") || source.IsLoopback() {
++		t.Error("the program sees another address than the Mac's own")
++	}
++	taken.Write([]byte("hello"))
++	conn.SetReadDeadline(time.Now().Add(3 * time.Second))
++	if n, err := conn.Read(make([]byte, 5)); n != 5 {
++		t.Error("no answer: ", err)
++	}
++
++	_, port = listen("127.0.0.1:0")
++	if conn, err := dial(port); err != errInboundListener {
++		if err == nil {
++			conn.Close()
++		}
++		t.Error("a program for this Mac only was called: ", err)
++	}
++	gone, port := listen("0.0.0.0:0")
++	gone.Close()
++	if _, err := dial(port); err != errInboundListener {
++		t.Error("nobody listens: ", err)
++	}
++	if _, err := new(inboundHost).DialLocal(context.Background(), tun.IncomingFlow{Local: netip.MustParseAddrPort("[fd7a::1]:80")}); err != errInboundListener {
++		t.Error("IPv6: ", err)
++	}
++}
++
++// Many at the same moment, as a browser does: a connection that is just coming in doesn't pass for a program that
++// listens on 127.0.0.1 alone.
++func TestInboundDialLocalMany(t *testing.T) {
++	listener, err := net.Listen("tcp4", "0.0.0.0:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer listener.Close()
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			conn.Close()
++		}
++	}()
++	flow := tun.IncomingFlow{Local: netip.AddrPortFrom(netip.MustParseAddr("100.64.0.1"), uint16(listener.Addr().(*net.TCPAddr).Port))}
++	if source, _ := localEnds(); !source.IsValid() {
++		t.Skip("no network")
++	}
++	for range 20 {
++		var all sync.WaitGroup
++		for range 60 {
++			all.Add(1)
++			go func() {
++				defer all.Done()
++				if conn, err := new(inboundHost).DialLocal(context.Background(), flow); err != nil {
++					t.Error(err)
++				} else {
++					conn.Close()
++				}
++			}()
++		}
++		all.Wait()
++	}
++}

@@ -6,6 +6,12 @@ import Synchronization
 /// MIT-licensed data: https://github.com/qdm12/gluetun-servers. Proton's and ExpressVPN's lists also ship inside the
 /// app at one reviewed commit (`Pinned`); the live copy on `main` only refreshes addresses.
 nonisolated enum Catalog {
+    /// An empty list is a failed fetch: Retry is offered and an earlier list stays.
+    static func located(_ countries: [Country]) throws -> [Country] {
+        guard !countries.isEmpty else { throw Fail("No locations returned.") }
+        return countries
+    }
+
     private static let base = "https://raw.githubusercontent.com/qdm12/gluetun-servers/main/pkg/servers/"
 
     struct Entry: Codable, Hashable, Sendable {
@@ -121,8 +127,12 @@ nonisolated enum Catalog {
         let provider: String, server: String
         /// Only usable servers are listed (Windscribe): one missing may just be down.
         var unavailable = false
+        /// The list was filtered to a server group: a missing pin is gone for this group only.
+        var group = false
         var errorDescription: String? {
-            unavailable ? "\(provider) doesn't offer \(server) right now. Pick another server." : "\(provider) no longer lists \(server). Pick another server."
+            unavailable ? "\(provider) doesn't offer \(server) right now. Pick another server."
+                : group ? "\(provider) no longer lists \(server) in this server group. Pick another server."
+                : "\(provider) no longer lists \(server). Pick another server."
         }
     }
 

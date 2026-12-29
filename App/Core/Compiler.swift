@@ -11,6 +11,11 @@ nonisolated enum Compiler {
     static let nordDns = "103.86.96.100"
     static let nordTP = "103.86.96.108"
     static let tsTag = "home-ts"
+    /// The one NetBird endpoint, shared by home access and any routes on its exit.
+    static let nbTag = "home-nb"
+    /// Tailscale's UDP port, the same for every engine this process starts: after a reload the other devices still
+    /// send to the old one for some seconds. The engine uses another if it is taken.
+    static let tsPort = Int.random(in: 49_152...65_535)
     /// Inbound tag of the app's own way into a chosen exit, for speed and health tests: a proxy on 127.0.0.1 whose
     /// user name is the exit's tunnel tag and whose password is random per engine start.
     static let probeTag = "probe"
@@ -41,6 +46,20 @@ nonisolated enum Compiler {
         /// The tailnet's MagicDNS domain, if known and accepted, while Tailscale runs (Store.tsSuffix): the engine's own
         /// tailnet rules follow it.
         var tsSuffix: String?
+        /// This node's tailnet IPv4 while "Let devices reach this Mac" is on and known; nil = no way in (`Plan.inbound`).
+        var inbound: String? = nil
+        /// "Send and receive files" is on; the node takes files only with Reach your tailnet on (`Plan.taildrop`).
+        var taildrop = false
+        /// "Offer this Mac as an exit node" is on; the node offers itself only with Reach your tailnet on and no exit
+        /// node in use (`Plan.exitNode`).
+        var exitNode = false
+        var networks: [String] = []
+        /// Current peer and routed networks reported by the NetBird engine.
+        var nbNets = NbNets()
+        /// NetBird exit IDs in the current report, or nil before a report arrives.
+        var offeredNetbirdExits: Set<String>? = nil
+        /// Names to refuse while the NetBird endpoint is held.
+        var heldNetbird: NbNames? = nil
         /// The tailnet's domain the user accepted, whether Tailscale runs or not (`Sites.tailnet(of:)`): which websites
         /// are on the own network or in a Tailscale network is judged by it, the same in every input made from one setup.
         /// `.fromSetup` reads it from `setup`'s Home; the app gives every input the saved setup's (`.given`), so an
@@ -48,11 +67,17 @@ nonisolated enum Compiler {
         var siteDomain: SiteDomain = .fromSetup
         /// Loopback port and password of the app's own way into each exit; nil = none.
         var probe: (port: Int, password: String)?
+        /// Tailscale's UDP port: this process's own, or that of the engine it took over.
+        var tsPort = Compiler.tsPort
         /// The domain websites are judged by (see `siteDomain`).
         var websiteDomain: String? { if case .given(let domain) = siteDomain { domain } else { Sites.tailnet(of: setup) } }
         /// What happens to connections whose program can't be found (see `Ownerless`).
         var ownerless: Ownerless = .refusedWhileSplit
         var tsLoginPending = false
+        /// The browser its person let connect directly until Tailscale is signed in (`LetOut`): it counts only while the
+        /// sign-in waits, and only for one that goes through the Tailscale exit.
+        var signInBrowser: Browser? = nil
+        var nbSignInBrowser: Browser? = nil
         /// Proxy server passwords by keychain item (`Socks5Profile.item`). Nil: this caller runs no proxy server, and every
         /// proxy route is refused (`waitingProxies`).
         var socks5: [String: String]? = nil
@@ -74,10 +99,22 @@ nonisolated enum Compiler {
             return Compiler.tailnetDNSCopy(setup.home, enabled: tailnetDNSEnabled && setup.prefs.tailnetDns)
         }
         fileprivate var heldDNSRules: [DnsRules.EffectiveRule] {
-            return DnsRules.effective(manual: protectedScope, tailnet: tsDns,
-                                      acceptedSuffix: Compiler.tsSuffix(tsSuffix) ?? websiteDomain)
+            let local = DnsRules.effective(manual: protectedScope, tailnet: tsDns,
+                                          acceptedSuffix: Compiler.tsSuffix(tsSuffix) ?? websiteDomain)
+            var seen = Set(local.map(\.matchName))
+            return local + (heldNetbird?.rules ?? []).filter { seen.insert($0.matchName).inserted }
         }
-        var needsPauseTunnel: Bool { !setup.assignsNothing || !heldDNSRules.isEmpty }
+        /// What a pause and other stand-ins refuse of [setup], whose home tunnels they drop: the names NetBird and Tailscale answer.
+        mutating func holdNames(of setup: Setup) {
+            protectsTailnetDNS = true
+            heldNetbird = heldNetbird ?? NbNames(setup, tailnet: tsDns, suffix: tsSuffix)
+        }
+        /// For the pause itself: NetBird's names are held beside other blocks, but don't keep the engine running on their own.
+        mutating func holdNamesWhilePaused(of setup: Setup) {
+            protectsTailnetDNS = true
+            if needsPauseTunnel { holdNames(of: setup) }
+        }
+        var needsPauseTunnel: Bool { !setup.assignsNothing || !heldDNSRules.isEmpty || heldNetbird != nil }
         var tailnetDNSEnabled = ConfigVet.tailnetDNSEnabled
         var protonSourceSelectionEnabled = ProtonSetup.production
     }
@@ -109,7 +146,7 @@ nonisolated enum Compiler {
         guard clashes(s, links.filter { !blocked.contains($0.key) }).isEmpty else { throw Refused(clashMessage) }
         var owners: [String: String] = [:]
         var out: [String: String] = [:]
-        for r in s.activeRoutes(tailnet: tailnet) where r.tsExit == nil && !blocked.contains(r.id) {
+        for r in s.activeRoutes(tailnet: tailnet) where !r.meshExit && !blocked.contains(r.id) {
             guard let link = links[r.id] else { throw Fail("No server for \(r.name)") }
             // Each route is checked before it can share: a plain tunnel owned by another route is never handed to it.
             try requireDisguise(r, link, s)
@@ -140,13 +177,21 @@ nonisolated enum Compiler {
         return hop
     }
 
-    static func compile(_ input: Input) throws -> String { try build(gated(input)).string }
+    static func compile(_ input: Input) throws -> String {
+        let input = gated(input)
+        return paused(try build(input).string, input.setup)
+    }
+
+    /// With "Pause on trusted Wi-Fi" on, the config branches (`PauseOnWifi`); off, it is exactly as built.
+    private static func paused(_ config: String, _ s: Setup) -> String {
+        s.home.pauseOnWifi == true && s.home.wg != nil ? PauseOnWifi.wrap(config, home: s.home.wg.map(homeCidrs) ?? []) : config
+    }
 
     /// The exact same plan supplies the JSON and the aliases. A stage can compare the manifest's checked digest
     /// with the bytes returned by its own configuration check.
     static func compileWithInstalledManifest(_ input: Input) throws -> (config: String, manifest: InstalledManifest) {
         let plan = try Plan(gated(input))
-        let config = try build(plan).string
+        let config = paused(try build(plan).string, plan.s)
         let checked = try ConfigVet.check(config, tailnetDNSEnabled: plan.i.tailnetDNSEnabled, hasTailnetDNSCopy: plan.i.tsDns != nil)
         let wire = try ConfigVet.installedWireEvidence(checked)
         let encoder = JSONEncoder()
@@ -247,13 +292,25 @@ nonisolated enum Compiler {
         return (p, tunnels, manual)
     }
 
+    /// The reported tailnet domain the user hasn't accepted: the tailnet's own rules leave it, so NetBird's may cover it.
+    fileprivate static func carvedSuffix(_ tailnet: TsDns?, _ home: Home, suffix: String?) -> String? {
+        guard let name = tsSuffix(tailnet?.magicDNSSuffix ?? suffix) else { return nil }
+        return tailnetDomains(home, suffix: tsSuffix(suffix)).contains(name) ? nil : name
+    }
+
     private static func placedLocalNames(_ p: Plan, rules: [DnsRule], tailnet: TsDns?, tunnels: [String],
                                          outbounds: [J]) -> ManualRules? {
-        guard !rules.isEmpty || tailnet != nil else { return nil }
+        guard !rules.isEmpty || tailnet != nil || p.s.prefs.netbirdDns && !DnsRules.netbirdReports(p.s).isEmpty else { return nil }
         let defaultTunnel = defaultLocalNamesTunnel(p, tunnels: tunnels, outbounds: outbounds)
-        let effective = DnsRules.effective(manual: rules, tailnet: tailnet, acceptedSuffix: tsSuffix(p.i.tsSuffix),
-                                           hasDefaultTunnel: defaultTunnel != nil)
-        return effective.isEmpty ? nil : .placed(ManualPolicy(effective, p, tunnels: tunnels, defaultTunnel: defaultTunnel))
+        let local = DnsRules.effective(manual: rules, tailnet: tailnet, acceptedSuffix: tsSuffix(p.i.tsSuffix),
+                                       hasDefaultTunnel: defaultTunnel != nil)
+        let reported = DnsRules.netbirdResolverRules(p.s, manual: rules, tailnet: local.filter {
+            if case .manual = $0.action { return false }
+            return true
+        }, carved: carvedSuffix(tailnet, p.s.home, suffix: p.i.tsSuffix), hasDefaultTunnel: defaultTunnel != nil)
+        let effective = (local + reported).sorted { (-$0.rank, $0.matchName) < (-$1.rank, $1.matchName) }
+        return effective.isEmpty ? nil : .placed(ManualPolicy(effective, p, tunnels: tunnels, defaultTunnel: defaultTunnel,
+                                                               netbirdNames: reported.map(\.matchName)))
     }
 
     static func hasDefaultLocalNamesTunnel(_ input: Input) -> Bool {
@@ -263,7 +320,7 @@ nonisolated enum Compiler {
 
     private static func defaultLocalNamesTunnel(_ p: Plan, tunnels: [String], outbounds: [J]) -> String? {
         let defaultTag = p.tag(p.s.defaultRoute)
-        let isRelay = outbounds.contains { $0["tag"]?.str == defaultTag && $0["type"]?.str == "shadowsocks" && $0["network"] == nil }
+        let isRelay = outbounds.contains { $0["tag"]?.str == defaultTag && $0["type"]?.str == "shadowsocks" && ($0["network"] == nil || $0["network"]?.str == "tcp") }
         return p.active.contains { $0.id == p.s.defaultRoute } && (tunnels.contains(defaultTag) || isRelay) ? defaultTag : nil
     }
 
@@ -363,7 +420,94 @@ nonisolated enum Compiler {
         }
     }
 
+    /// Peer addresses and the private networks advertised by their routing peers.
+    struct NbNets: Codable, Equatable, Sendable {
+        /// The range assigned by the server for its own peers.
+        var own: String? = nil
+        /// Private networks reachable through a routing peer.
+        var routed: [String] = []
+        /// Every reported range, with the peer range first.
+        var all: [String] { [own].compactMap { $0 } + routed }
+    }
+
+    /// DNS names held when NetBird's endpoint is down.
+    struct NbNames: Equatable, Sendable {
+        /// Peer domains that still need a refusal.
+        let domains: [String]
+        /// Exact hosts that keep their usual DNS path.
+        let hosts: [String]
+        /// Reported rules to refuse with their original name scope.
+        let rules: [DnsRules.EffectiveRule]
+
+        init?(_ setup: Setup, tailnet: TsDns?, suffix: String?) {
+            domains = DnsRules.netbirdDomains(setup.home)
+            guard !domains.isEmpty else { return nil }
+            hosts = DnsRules.netbirdHosts(setup.home)
+            let local = DnsRules.effective(manual: setup.prefs.dnsRules, tailnet: tailnet, acceptedSuffix: suffix)
+            rules = DnsRules.netbirdResolverRules(setup, manual: setup.prefs.dnsRules, tailnet: local,
+                                                carved: Compiler.carvedSuffix(tailnet, setup.home, suffix: suffix),
+                                                hasDefaultTunnel: false)
+        }
+    }
+
+    /// Normalize and reduce the private ranges used by home NetBird access.
+    static func nbHome(_ s: Setup, _ nets: NbNets) -> NbNets {
+        guard s.home.netbird, s.home.netbirdReady else { return NbNets() }
+        let own = nets.own.flatMap(canonical).flatMap { range in
+            within(range, tailnet) && (ipv4(range)?.1 ?? 0) >= 16 ? range : nil
+        }
+        var seen = Set([own].compactMap { $0 })
+        let routed = nets.all.compactMap(canonical).filter { isPrivate($0) && seen.insert($0).inserted }
+        return NbNets(own: own, routed: s.prefs.lan ? routed : routed.filter { range in
+            !routed.contains { $0 != range && within(range, $0) }
+        })
+    }
+
+    /// The route whose NetBird exit is used. Prefer the default among routes that can run.
+    static func netbirdExitChoice(_ s: Setup, _ routes: [Route]) -> Route? {
+        let exits = routes.filter { $0.nbExit != nil }
+        let usable = exits.filter { s.viaProblem($0) == nil }
+        let pool = usable.isEmpty ? exits : usable
+        return pool.first { $0.id == s.defaultRoute } ?? pool.first
+    }
+
+    /// The permanent edit problem or current availability problem for this NetBird exit.
+    static func netbirdExitBlock(_ route: Route, in s: Setup, chosen: Route?, offered: Set<String>?) -> LinkPicker.Blocked? {
+        guard let node = route.nbExit else { return nil }
+        if let why = s.viaProblem(route) { return .unreachable(why) }
+        if let chosen, node != chosen.nbExit {
+            return .otherExit("NetBird uses one exit node at a time, now the one of \(chosen.name). Choose the same node for \(route.name)")
+        }
+        if !s.home.netbirdReady || s.home.nbRefused { return .signedOut("NetBird") }
+        if offered?.contains(node) == false { return .noLongerOffered(route.name) }
+        return nil
+    }
+
+    static func waitsForNetbirdExit(_ s: Setup, chosen: Route?, offered: Set<String>?) -> Bool {
+        guard let chosen else { return false }
+        if case .noLongerOffered? = netbirdExitBlock(chosen, in: s, chosen: chosen, offered: offered) { return true }
+        return false
+    }
+
     private static func activeTailscaleExit(_ routes: [Route]) -> String? { routes.lazy.compactMap(\.tsExit).first }
+
+    /// Active exit routes left without their node, each with the route whose node is used instead: Tailscale uses one
+    /// exit node at a time. The default route's node is used, else the first usable route's; the others are blocked,
+    /// never sent out through it. [running]: the routes the caller goes by, which must be the ones it then runs.
+    static func otherNodes(_ s: Setup, blocked: Set<String> = [], running: [Route]? = nil) -> [String: Route] {
+        let exits = (running ?? s.activeRoutes).filter { $0.tsExit != nil }
+        let viaAble = exits.filter { s.viaProblem($0) == nil }
+        let unblocked = viaAble.filter { !blocked.contains($0.id) }
+        let able = !unblocked.isEmpty ? unblocked : (!viaAble.isEmpty ? viaAble : exits)
+        guard let used = able.first(where: { $0.id == s.defaultRoute }) ?? able.first, let node = used.tsExit else { return [:] }
+        return Dictionary(uniqueKeysWithValues: exits.filter { $0.tsExit != node }.map { ($0.id, used) })
+    }
+
+    /// The exit node an active route of [s] names, as the plan judges it (`Plan.tsExit`).
+    static func activeExit(_ s: Setup) -> String? {
+        let other = otherNodes(s).keys
+        return activeTailscaleExit(s.activeRoutes(tailnet: Sites.tailnet(of: s)).filter { !other.contains($0.id) })
+    }
 
     /// What the engine can actually use, after proxy overrides, website exclusions and route blocks.
     struct Routing: Sendable {
@@ -376,7 +520,7 @@ nonisolated enum Compiler {
     static func routing(_ input: Input) throws -> Routing {
         let plan = try Plan(gated(input))
         var tags = plan.shared
-        for route in plan.active where route.tsExit != nil { tags[route.id] = tsTag }
+        for route in plan.active where route.meshExit { tags[route.id] = plan.tag(route.id) }
         return Routing(tags: tags, probeDNS: plan.probeTags, tailscale: plan.tailscale, tsExit: plan.tsExit)
     }
 
@@ -403,7 +547,51 @@ nonisolated enum Compiler {
         i.links = LinkPicker.ported(i.setup, i.links, step: i.portStep)
         i.blocked.formUnion(waitingProxies(i))
         for r in i.setup.activeRoutes where !i.blocked.contains(r.id) { if let app = r.socks5?.proxyApp { i.setup.apps[app] = DIRECT } }
+        func letBrowserOut(_ browser: Browser) {
+            i.setup.apps[browser.app] = DIRECT
+            i.apps[browser.app] = browser.patterns
+        }
+        if i.tsLoginPending, let browser = i.signInBrowser, let exit = signInExit(i.setup, browser.app) {
+            // The exit keeps running with nobody else on it: it is what waits for the sign-in.
+            i.setup.testing.insert(exit)
+            letBrowserOut(browser)
+        }
+        if let browser = i.nbSignInBrowser, i.setup.home.nbSignInHost != nil, i.setup.home.nbSignInApp == browser.app,
+           let exit = netbirdSignInExit(i, browser.app) {
+            i.setup.testing.insert(exit)
+            letBrowserOut(browser)
+        }
         return i
+    }
+
+    /// The same rules without what a sign-in lets out (a browser, or NetBird's sign-in and server hosts); nil when
+    /// nothing is out. The extension runs them once this app can't end the sign-in itself.
+    static func withoutSignIn(_ input: Input) -> Input? {
+        guard input.signInBrowser != nil || input.nbSignInBrowser != nil || input.setup.nbExit != nil && input.setup.home.nbSignInHost != nil else { return nil }
+        var i = input
+        i.signInBrowser = nil
+        i.nbSignInBrowser = nil
+        i.setup.home.nbSignInHost = nil
+        i.setup.home.nbSignInApp = nil
+        return i
+    }
+
+    /// A browser as the engine matches it: its app key and its programs' patterns.
+    struct Browser: Hashable, Sendable {
+        let app: String
+        let patterns: [String]
+    }
+
+    /// The Tailscale exit route `app` goes through, or nil: what has no way out until Tailscale is signed in.
+    static func signInExit(_ s: Setup, _ app: String) -> String? {
+        s.route(s.apps[app] ?? s.defaultRoute).flatMap { $0.tsExit == nil ? nil : $0.id }
+    }
+
+    /// The NetBird exit route `app` goes through, or nil. Also while that route is blocked, as on Android: a refused
+    /// account blocks it, and the browser on it is what signs in again.
+    static func netbirdSignInExit(_ i: Input, _ app: String) -> String? {
+        let s = i.setup, id = s.apps[app] ?? s.defaultRoute
+        return s.activeRoutes(tailnet: i.websiteDomain).contains { $0.id == id && $0.nbExit != nil } ? id : nil
     }
 
     /// The proxy routes that can't run now, refused like a route without a tunnel (never sent another way): all of them
@@ -449,7 +637,7 @@ nonisolated enum Compiler {
         var prefs = s.prefs
         prefs.directPing = false
         // As for a pause: without the home tunnels a remote home's subnets can't be told from this network.
-        if s.home.wg != nil || (s.home.tailscale && !s.home.subnets.isEmpty), prefs.killLevel == .internet { prefs.killSwitchHome = true }
+        if hasRemoteNetworks(s.home), prefs.killLevel == .internet { prefs.killSwitchHome = true }
         // With a VPN as the default, the default route is one no route answers to: Direct apps then get rules of their
         // own, ahead of the refusal of everything else.
         let deny = s.defaultRoute != DIRECT
@@ -461,6 +649,7 @@ nonisolated enum Compiler {
         // from the Mac's own address.
         // Only websites whose rules apply: one on the own network or in a Tailscale network stays without a rule here too.
         let sites = Sites.applied(s, tailnet: i.websiteDomain).mapValues { $0 == DIRECT ? DIRECT : BLOCK }
+        blocking.heldNetbird = i.heldNetbird ?? NbNames(s, tailnet: i.tsDns, suffix: i.tsSuffix)
         blocking.explicitBlocks = i.explicitBlocks ?? Set(s.apps.compactMap { $0.value == BLOCK ? $0.key : nil })
         blocking.siteDomain = .given(i.websiteDomain)
         blocking.setup = Setup(routes: [], defaultRoute: deny ? denied : DIRECT, apps: apps, sites: sites, favorites: [],
@@ -469,19 +658,28 @@ nonisolated enum Compiler {
         blocking.links = [:]
         blocking.blocked = []
         blocking.probe = nil
+        blocking.signInBrowser = nil
+        blocking.nbSignInBrowser = nil
         return blocking
     }
 
     static func pausedInput(_ source: Input) -> Input {
         var paused = source
         paused.setup = pausedSetup(source.setup, tailnetDNSEnabled: source.tailnetDNSEnabled)
-        paused.protectsTailnetDNS = true
+        paused.holdNames(of: source.setup)
         paused.siteDomain = .given(source.websiteDomain)
         paused.links = [:]
         paused.blocked = []
         paused.probe = nil
+        paused.signInBrowser = nil
+        paused.nbSignInBrowser = nil
         paused.socks5 = nil
         return paused
+    }
+
+    /// The home tunnels lead to networks elsewhere. NetBird's are its server's to name, so any NetBird counts.
+    private static func hasRemoteNetworks(_ home: Home) -> Bool {
+        home.wg != nil || (home.tailscale && !home.subnets.isEmpty) || (home.netbird && home.netbirdReady)
     }
 
     static func pausedSetup(_ s: Setup, tailnetDNSEnabled: Bool = ConfigVet.tailnetDNSEnabled) -> Setup {
@@ -489,7 +687,7 @@ nonisolated enum Compiler {
         prefs.directPing = false
         // The pause drops the home tunnels, so the engine can't tell a remote home's subnets from this network: blocked apps
         // get no LAN allowance meanwhile (the profile is the same at both levels, so this needs no restart).
-        if s.home.wg != nil || (s.home.tailscale && !s.home.subnets.isEmpty), prefs.killLevel == .internet { prefs.killSwitchHome = true }
+        if hasRemoteNetworks(s.home), prefs.killLevel == .internet { prefs.killSwitchHome = true }
         // What is blocked stays blocked through a pause: apps, and websites (refused for every app that asks macOS).
         let copy = tailnetDNSCopy(s.home, enabled: tailnetDNSEnabled && prefs.tailnetDns && s.home.tailscale)
         return Setup(routes: [], defaultRoute: DIRECT, apps: s.apps.filter { $0.value == BLOCK }, sites: s.sites.filter { $0.value == BLOCK },
@@ -547,7 +745,7 @@ nonisolated enum Compiler {
         let input = staleFallbackInput(setup, selfPattern: selfPattern, apps: apps, tailnetDNSEnabled: tailnetDNSEnabled)
         let json = try compile(input)
         // A permanent rejection must take the empty-fallback path in SetupNote.publish, so the new stamp still arrives.
-        let hasCopy = input.tsDns != nil
+        let hasCopy = input.tsDns != nil || input.heldNetbird?.rules.isEmpty == false
         let checked = try ConfigVet.check(json, tailnetDNSEnabled: tailnetDNSEnabled, hasTailnetDNSCopy: hasCopy)
         guard ConfigVet.isFallback(checked, blocks: true, allowsTailnetDNS: tailnetDNSEnabled && hasCopy) else {
             throw Fail("The stale fallback was refused")
@@ -561,6 +759,8 @@ nonisolated enum Compiler {
         var prefs = setup.prefs
         prefs.filter = Filter(); prefs.customDns = []
         prefs.directPing = false
+        // A home WireGuard's and Tailscale's networks are refused by name below; NetBird's aren't known here.
+        if setup.home.netbird, setup.home.netbirdReady, prefs.killLevel == .internet { prefs.killSwitchHome = true }
         let copy = tailnetDNSCopy(setup.home, enabled: tailnetDNSEnabled && prefs.tailnetDns && setup.home.tailscale)
         let protectionHome = dnsProtectionHome(setup.home, copy: copy)
         var s = Setup(routes: [], defaultRoute: DIRECT, apps: [:], favorites: [], home: protectionHome, prefs: prefs, servers: [])
@@ -573,7 +773,8 @@ nonisolated enum Compiler {
             s.apps[key] = BLOCK
             let patterns = apps[key] ?? []
             if proxies.contains(id) { fallback.proxies += patterns }
-            else if id == BLOCK { fallback.blocks += patterns }
+            // NetBird's networks aren't known here, so no app may take one of their addresses for this network's.
+            else if id == BLOCK || setup.home.netbird && setup.home.netbirdReady { fallback.blocks += patterns }
             else { fallback.vpn += patterns }
         }
         // Only the websites whose rules apply (`Sites.applied`): one normal compilation ignores (a name on the own network
@@ -581,11 +782,11 @@ nonisolated enum Compiler {
         let sites = Sites.applied(setup)
         let held = sites.filter { $0.value != DIRECT }
         s.sites = held.mapValues { _ in BLOCK }
-        for (name, id) in sites where id == DIRECT && held.keys.contains(where: { Sites.under(name, $0) }) {
+        for (name, id) in sites where id == DIRECT && SiteMatch.nearest(name, where: { held[$0] != nil }) != nil {
             s.sites[name] = DIRECT
         }
-        return Input(setup: s, links: [:], apps: apps.filter { s.apps[$0.key] != nil }, selfPattern: selfPattern, tsSuffix: nil, probe: nil,
-                     fallback: fallback, explicitBlocks: Set(setup.apps.compactMap { $0.value == BLOCK ? $0.key : nil }),
+        return Input(setup: s, links: [:], apps: apps.filter { s.apps[$0.key] != nil }, selfPattern: selfPattern, tsSuffix: nil,
+                     heldNetbird: NbNames(setup, tailnet: copy, suffix: Sites.tailnet(of: setup)), probe: nil, fallback: fallback, explicitBlocks: Set(setup.apps.compactMap { $0.value == BLOCK ? $0.key : nil }),
                      protectedDNSRules: protectedDNSRules, protectsTailnetDNS: true, tailnetDNSEnabled: tailnetDNSEnabled)
     }
 
@@ -679,6 +880,8 @@ nonisolated enum Compiler {
         let home: [String]
         /// Every tunnel the app can test → the DNS of a route on it.
         let probeTags: [String: String]
+        /// On a shared tunnel each leg of a combined test names its own route in the connection events.
+        let probeUsers: [String: [String]]
         /// Where lookups no rule claims go (mDNSResponder's for every app, and `final` for the engine's own, though its
         /// servers' names are resolved on `local` by `default_domain_resolver`): the default VPN's resolver, or the local
         /// one with Direct as the default or no route in use.
@@ -688,13 +891,41 @@ nonisolated enum Compiler {
         /// The Tailscale exit node in use, judged as the rules judge which routes run (by the input's tailnet domain, not
         /// the setup's own `tsExit`): a website alone on an exit route then always gets the Tailscale it is sent to.
         let tsExit: String?
+        /// The exit of the running NetBird endpoint, if it carries a route.
+        let nbExit: String?
+        /// NetBird's private networks after applying home access and route precedence.
+        let nbNets: NbNets
+        /// The endpoint is needed for home access or a running exit.
+        var netbird: Bool {
+            s.home.netbirdReady && (s.home.netbird || nbExit != nil || Compiler.waitsForNetbirdExit(s,
+                chosen: Compiler.netbirdExitChoice(s, s.activeRoutes(tailnet: i.websiteDomain)), offered: i.offeredNetbirdExits))
+        }
+        /// The peer domains in force, including any that must be refused while held.
+        var nbDomains: [String] { i.heldNetbird?.domains ?? DnsRules.netbirdDomains(s.home) }
+        /// Only home access exposes NetBird's own resolver.
+        var homeNetbirdDNS: Bool { s.home.netbird && i.heldNetbird == nil }
         /// Tailscale runs for home access or for an exit route in use.
         var tailscale: Bool { s.home.tailscale || tsExit != nil }
+        /// Only with Reach your tailnet on: an exit node alone never brings the way in.
+        var inbound: String? { s.home.tailscale ? i.inbound.flatMap { Inbound.isTailnetAddress($0) ? $0 : nil } : nil }
+        /// An exit node alone never sends or receives files.
+        var taildrop: Bool { s.home.tailscale && i.taildrop }
+        /// Only with Reach your tailnet on and no exit node in use: this Mac is nobody's exit while it uses one.
+        var exitNode: Bool { s.home.tailscale && i.exitNode && tsExit == nil }
 
-        init(_ i: Input, deny: Bool = false) throws {
-            let s = i.setup, running = s.activeRoutes(tailnet: i.websiteDomain), active = running.filter { !i.blocked.contains($0.id) }
+        init(_ source: Input, deny: Bool = false) throws {
+            var i = source
+            let s = i.setup, running = s.activeRoutes(tailnet: i.websiteDomain)
+            let chosen = Compiler.netbirdExitChoice(s, running)
+            i.blocked.formUnion(Compiler.otherNodes(s, blocked: i.blocked, running: running).keys)
+            for r in running where Compiler.netbirdExitBlock(r, in: s, chosen: chosen, offered: i.offeredNetbirdExits) != nil {
+                i.blocked.insert(r.id)
+            }
+            let active = running.filter { !i.blocked.contains($0.id) }
             self.s = s; self.i = i; self.active = active; self.deny = deny
             tsExit = Compiler.activeTailscaleExit(active)
+            nbExit = active.lazy.compactMap(\.nbExit).first
+            nbNets = Compiler.nbHome(s, i.nbNets)
             // Block is an app's choice, not a default: everything else would go Direct, or to tunnels that don't exist.
             guard s.defaultRoute != BLOCK else { throw Fail("Block can't be the default route. Make Direct or a VPN route the default.") }
             guard !s.routes.contains(where: { Compiler.reservedIds.contains($0.id) }) else { throw Fail("A route has a name unbraid keeps for itself. Remove that route, then connect again.") }
@@ -702,9 +933,6 @@ nonisolated enum Compiler {
             // is in use, and name a tunnel that doesn't exist otherwise: refused either way, never silently Direct.
             guard deny || s.defaultRoute == DIRECT || s.route(s.defaultRoute) != nil else {
                 throw Fail("The default route is no longer one of your routes. Choose a default route in unbraid, then connect again.")
-            }
-            guard Set(active.compactMap(\.tsExit)).count <= 1 else {
-                throw Fail("Tailscale allows one exit node at a time. Use the same node for every Tailscale route.")
             }
             // Tailscale-exit routes ride the Tailscale endpoint, whose exit node is set there. Routes that resolve to the
             // same server with the same credentials share one tunnel: two with one key would fight over it.
@@ -755,7 +983,7 @@ nonisolated enum Compiler {
             appsOnExits = liveRoutes.contains { $0 != DIRECT && $0 != Compiler.filteredDirect && $0 != BLOCK }
             let tunnels = shared, defaultTag = Self.tag(s.defaultRoute, s, tunnels)
             appsOffDefault = liveRoutes.contains { $0 != BLOCK && Self.tag($0, s, tunnels) != defaultTag }
-            home = (s.home.tailscale ? homeSubnets(s) : []) + (s.home.wg.map(homeCidrs) ?? [])
+            home = (s.home.tailscale ? homeSubnets(s) : []) + (s.home.wg.map(homeCidrs) ?? []) + nbNets.all
             defaultDns = s.defaultRoute == DIRECT && s.prefs.effectiveFilter.server != nil && s.prefs.effectiveFilter.direct && !deny ? "dns-filter" : s.defaultRoute == DIRECT || active.isEmpty || i.blocked.contains(s.defaultRoute) ? "local" : Self.dns(s.defaultRoute, s, shared, i.links)
             // The websites whose rules apply (`Sites.applied`): a block always, a route or Direct unless its name is on the
             // own network or in a Tailscale network, judged by the domain the user accepted, the same in every input.
@@ -765,15 +993,25 @@ nonisolated enum Compiler {
             }
             // Tailscale even without an exit route (its nodes). Health checks distinguish failed exits from an offline Mac,
             // including when STUN is blocked, so Direct joins any other.
+            let byTunnel = Dictionary(grouping: active, by: { Self.tag($0.id, s, tunnels) })
             var probeTags: [String: String] = [:]
             for r in active where probeTags[Self.tag(r.id, s, shared)] == nil { probeTags[Self.tag(r.id, s, shared)] = Self.dns(r.id, s, shared, i.links) }
             if s.home.tailscale || tsExit != nil, probeTags[tsTag] == nil { probeTags[tsTag] = defaultDns }
             if !probeTags.isEmpty { probeTags["direct"] = "local" }
             self.probeTags = probeTags
+            var probeUsers: [String: [String]] = [:]
+            for t in probeTags.keys {
+                let routes = byTunnel[t] ?? []
+                probeUsers[t] = routes.count > 1 ? [t] + routes.map { "\(t)/\($0.id)" } : [t]
+            }
+            self.probeUsers = probeUsers
         }
 
         private static func tag(_ id: String, _ s: Setup, _ shared: [String: String]) -> String {
-            (id == DIRECT || id == Compiler.filteredDirect) ? "direct" : s.route(id)?.tsExit != nil ? tsTag : shared[id] ?? "r-\(id)"
+            if id == DIRECT || id == Compiler.filteredDirect { return "direct" }
+            if s.route(id)?.tsExit != nil { return tsTag }
+            if s.route(id)?.nbExit != nil { return nbTag }
+            return shared[id] ?? "r-\(id)"
         }
 
         func tag(_ id: String) -> String { Self.tag(id, s, shared) }
@@ -794,6 +1032,12 @@ nonisolated enum Compiler {
             // from its server at runtime, and a Shadowsocks relay can carry IPv6 destinations.
             guard shared[id] != nil, case .wg = i.links[id] else { return false }
             return true
+        }
+        /// Whether the route's tunnel carries TCP only: a Shadowsocks plugin does (UDP would go past it); a proxy
+        /// server is taken to carry UDP too.
+        func tcpOnly(_ id: String) -> Bool {
+            guard case .ss(_, let profile)? = i.links[id] else { return false }
+            return profile.plugin != nil
         }
         var homeTs: Bool { s.home.tailscale }
         var proxyApps: [String] { active.compactMap(\.socks5?.proxyApp).flatMap { i.apps[$0] ?? [] } }
@@ -837,16 +1081,83 @@ nonisolated enum Compiler {
 
     /// Order of decisions: what comes in through a tunnel → blocked apps → DNS → the app's own tests → unbraid itself →
     /// home networks and LAN → each app's route → the default route.
+    private static let unspecified: J = ["ip_cidr": ["0.0.0.0/32", "::/128"], "action": "reject", "no_drop": true]
+
+    private static func homeNetworkRules(_ p: Plan) -> [J] {
+        let s = p.s
+        var network: [J] = [unspecified]
+        if let w = s.home.wg, !homeCidrs(w).isEmpty { network.append(["ip_cidr": J.strings(homeCidrs(w)), "outbound": "home-wg"]) }
+        let subnets = p.homeTs ? homeSubnets(s) : []
+        let priorSubnets = p.nbNets.own.map { own in subnets.filter { within($0, own) || within(own, $0) } } ?? []
+        if !priorSubnets.isEmpty { network.append(["ip_cidr": J.strings(priorSubnets), "outbound": .s(tsTag)]) }
+        if let own = p.nbNets.own { network.append(["ip_cidr": [.s(own)], "outbound": .s(nbTag)]) }
+        if p.homeTs { network.append(["ip_cidr": J.strings([tailnet] + subnets), "outbound": .s(tsTag)]) }
+        if !p.nbNets.routed.isEmpty { network.append(["ip_cidr": J.strings(p.nbNets.routed), "outbound": .s(nbTag)]) }
+        if s.prefs.lan { network.append(["ip_cidr": J.strings(lan + lan6), "outbound": "direct"]) }
+        return network
+    }
+
+    /// The hosts under NetBird's domains that keep their usual DNS path, also while its names are held.
+    private static func netbirdHosts(_ p: Plan) -> [String] { p.i.heldNetbird?.hosts ?? DnsRules.netbirdHosts(p.s.home) }
+
+    /// Peer domains in lookup order, leaving control hosts and the tailnet its own names.
+    private static func netbirdNames(_ p: Plan) -> [[J]] {
+        let h = p.s.home
+        let tailnet = p.homeTs ? tailnetDomains(h, suffix: tsSuffix(p.i.tsSuffix)) : []
+        return p.nbDomains.sorted { $0.count > $1.count }.map { domain in
+            let hosts = netbirdHosts(p).filter { Sites.under($0, domain) }
+            let cuts = Set(tailnet.filter { Sites.under($0, domain) }).sorted()
+            var matches: [J] = [["domain_suffix": [.s(domain)]]]
+            if !hosts.isEmpty { matches.append(["domain": J.strings(hosts), "invert": true]) }
+            if !cuts.isEmpty { matches.append(["domain_suffix": J.strings(cuts), "invert": true]) }
+            return matches
+        }
+    }
+
+    /// Emit a single predicate directly and join multiple predicates with AND.
+    private static func meshRule(_ matches: [J], _ action: [String: J]) -> J {
+        if matches.count == 1, let match = matches[0].obj { return .o(match.merging(action) { $1 }) }
+        return ruleAnd(matches, action: action)
+    }
+
+    /// Peer-domain records can return an address outside the peer networks.
+    private static func netbirdDNS(_ p: Plan) -> [J] {
+        let refusal: [String: J] = ["action": "predefined", "rcode": "REFUSED"]
+        let netbird: J = "dns-netbird"
+        // The network's own records only with its rules on, as the page says; its device names always.
+        let records = (p.s.prefs.netbirdDns ? DnsRules.netbirdReports(p.s) : []).filter { $0.servers.isEmpty }.map { route in
+            let wildcard = route.names.hasPrefix("*.")
+            return DnsRules.EffectiveRule(names: wildcard ? String(route.names.dropFirst(2)) : route.names,
+                                          action: .tailnetResolver, record: wildcard ? .wildcard : .exact)
+        }
+        return netbirdNames(p).flatMap { names -> [J] in
+            if p.i.heldNetbird != nil { return [ruleAnd(names, action: refusal)] }
+            if p.s.home.nbRefused { return [meshRule(names, refusal)] }
+            var rules: [J] = []
+            let domain = names[0]["domain_suffix"]?.strs?.first ?? ""
+            for record in records where record.names.hasSuffix("." + domain) {
+                rules.append(meshRule(names + [.o(localNameMatch([record]))], ["server": netbird]))
+            }
+            let asks = names + [["inbound": ["tun"], "query_type": ["A"]]]
+            rules.append(meshRule(asks, ["action": "evaluate", "server": netbird, "disable_optimistic_cache": true]))
+            for rule in homeNetworkRules(p) {
+                guard let cidrs = rule["ip_cidr"] else { continue }
+                let evidence: J = ["match_response": true, "ip_cidr": cidrs]
+                let action: [String: J] = rule["outbound"]?.str == nbTag ? ["action": "respond"] : refusal
+                rules.append(meshRule(asks + [evidence], action))
+            }
+            rules.append(meshRule(asks + [["match_response": true, "ip_accept_any": true]], refusal))
+            rules.append(meshRule(asks + [["match_response": true]], ["action": "respond"]))
+            rules.append(meshRule(asks, refusal))
+            rules.append(meshRule(names, ["server": netbird]))
+            return rules
+        }
+    }
+
     private static func routingRules(_ p: Plan, refusing tunnels: [String], manualRules: ManualRules? = nil,
                                      productionDNS: Bool = false) -> [J] {
         let s = p.s
-        // Destination rules that beat any app rule, repeated after every resolve: fake-IP connections only get a real
-        // address there.
-        let unspecified: J = ["ip_cidr": ["0.0.0.0/32", "::/128"], "action": "reject", "no_drop": true]
-        var network: [J] = [unspecified]
-        if let w = s.home.wg, !homeCidrs(w).isEmpty { network.append(["ip_cidr": J.strings(homeCidrs(w)), "outbound": "home-wg"]) }
-        if p.homeTs { network.append(["ip_cidr": J.strings([tailnet] + homeSubnets(s)), "outbound": .s(tsTag)]) }
-        if s.prefs.lan { network.append(["ip_cidr": J.strings(lan + lan6), "outbound": "direct"]) }
+        let network = homeNetworkRules(p)
 
         // Tailscale's control plane and login pages never ride the tailnet for apps on a Tailscale exit: a not yet
         // signed-in exit node would otherwise block its own sign-in.
@@ -859,6 +1170,13 @@ nonisolated enum Compiler {
                     tsLogin.append(ipv4(h) != nil ? ("ip_cidr", .a([.s("\(h)/32")])) : h.contains(":") ? ("ip_cidr", .a([.s("\(h)/128")])) : ("domain", .a([.s(h)])))
                 }
             }
+        }
+
+        let nbLogin: [J] = s.home.nbSignInHost == nil ? [] : DnsRules.netbirdHosts(s.home).compactMap { host in
+            let bare = host.trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+            if ipv4(bare) != nil { return ["ip_cidr": [.s(bare + "/32")]] }
+            if bare.contains(":") { return bare.contains("%") ? nil : ["ip_cidr": [.s(bare + "/128")]] }
+            return ["domain": [.s(host)]]
         }
 
         // Blocked apps first: no LAN, no home, no connections. Their DNS queries reach the engine through the system
@@ -918,11 +1236,32 @@ nonisolated enum Compiler {
             // (ssh -D among them) don't carry, so a working proxy would fail the check.
             let proxies = Set(p.active.filter { $0.socks5 != nil }.map { p.tag($0.id) })
             for (t, dns) in p.probeTags.sorted(by: { $0.key < $1.key }) {
+                let users = p.probeUsers[t] ?? [t]
                 if !proxies.contains(t) {
-                    rules.append(["inbound": .s(probeTag), "auth_user": [.s(t)], "action": "resolve", "server": .s(dns)])
+                    rules.append(["inbound": .s(probeTag), "auth_user": .strings(users), "action": "resolve", "server": .s(dns)])
                     rules.append(unspecified)
                 }
-                rules.append(["inbound": .s(probeTag), "auth_user": [.s(t)], "outbound": .s(t)])
+                rules.append(["inbound": .s(probeTag), "auth_user": .strings(users), "outbound": .s(t)])
+            }
+        }
+        for names in netbirdNames(p) {
+            rules.append(meshRule(names, ["action": "reject"]))
+        }
+        if p.netbird && p.homeNetbirdDNS, p.homeTs {
+            let domains = tailnetDomains(s.home, suffix: tsSuffix(p.i.tsSuffix))
+            if !domains.isEmpty {
+                let names: J = ["domain_suffix": J.strings(domains)]
+                if let overlap = p.nbNets.own {
+                    let openings = p.sites.filter { !p.refused(site: $0.id) }.flatMap { Self.names($0.match) }
+                    for (id, match) in p.sites where id == BLOCK {
+                        let children = Self.under(Self.names(match), openings)
+                        let criteria = [names, .o(match)] + (children.isEmpty ? [] : [dnsOutsideSites(children)])
+                        rules.append(ruleAnd(criteria, action: ["action": "reject"]))
+                    }
+                    rules.append(meshRule([names], ["action": "resolve", "server": "dns-tailnet"]))
+                    rules.append(ruleAnd([names, ["ip_cidr": [.s(overlap)]]], action: ["outbound": .s(tsTag)]))
+                }
+                rules.append(meshRule([names], ["action": "reject"]))
             }
         }
         switch manualRules {
@@ -930,6 +1269,12 @@ nonisolated enum Compiler {
         case .some(.restricted(let names)):
             rules += restrictedLocalNames(names, action: ["action": "reject", "no_drop": true], fromTun: true)
         case nil: break
+        }
+        // A stand-in an app kept for a tailnet name is refused, so the app looks the name up again instead of reaching it
+        // through its route (with NetBird on, refused above). After the rules for names of your own, as `ConfigVet` reads them.
+        if p.homeTs, !(p.netbird && p.homeNetbirdDNS) {
+            let domains = tailnetDomains(s.home, suffix: tsSuffix(p.i.tsSuffix))
+            if !domains.isEmpty { rules.append(["domain_suffix": J.strings(domains), "action": "reject"]) }
         }
         // A running proxy's own address and port go Direct, whoever connects: never into that proxy itself.
         for r in p.active { if let x = r.socks5 { rules.append(proxyGuard(x)) } }
@@ -970,6 +1315,7 @@ nonisolated enum Compiler {
         // exit, the home and LAN rules again, the exit.
         for (id, match) in p.sites {
             func rule(_ fields: [String: J]) -> J { .o(match.merging(fields) { $1 }) }
+            if s.route(id)?.nbExit != nil { rules += nbLogin.map { ruleAnd([.o(match), $0], action: ["outbound": "direct"]) } }
             if p.refused(site: id) { rules.append(rule(["action": "reject", "no_drop": true])); continue }
             // A website on a Tailscale exit that is itself a sign-in page skips the exit while the sign-in waits.
             if p.onTs(id) { rules += tsLogin.map { k, v in ["type": "logical", "mode": "and", "outbound": "direct", "rules": [.o(match), [k: v]]] } }
@@ -978,12 +1324,15 @@ nonisolated enum Compiler {
                 rules += network
             }
             if p.v4Only(id) { rules.append(rule(["ip_version": 6, "action": "reject"])) }
+            if p.tcpOnly(id) { rules.append(rule(["network": "udp", "action": "reject", "no_drop": true])) }
             rules.append(rule(["outbound": .s(p.tag(id))]))
         }
         for (id, match) in p.perApp where id != BLOCK {
+            if s.route(id)?.nbExit != nil { rules += nbLogin.map { ruleAnd([["process_path_regex": match], $0], action: ["outbound": "direct"]) } }
             if p.i.blocked.contains(id) { rules.append(["process_path_regex": match, "action": "reject", "no_drop": true]) }
             else { wayOut(id, match, dns: p.dns(id)) }
         }
+        if s.route(s.defaultRoute)?.nbExit != nil { rules += nbLogin.map { meshRule([$0], ["outbound": "direct"]) } }
         if p.deny || p.i.blocked.contains(s.defaultRoute) {
             // Refused before anything is looked up for it: a fake address resolved here would ask the local resolver.
             rules += network
@@ -1021,16 +1370,21 @@ nonisolated enum Compiler {
                 if let v = peer.vmess { outbounds.append(try vmess(p.tag(r.id), v, r.name)) }
                 if let hop { outbounds.append(try ss(p.tag(r.id), hop, r.name)) }
             case .ovpn(_, let o):
-                let e = try Manual.ovpnEndpoint(p.tag(r.id), o)
-                endpoints.append(p.active.contains { p.tag($0.id) == p.tag(r.id) && (p.pushedDns($0) || (s.prefs.effectiveFilter.coversRoutes && s.prefs.effectiveFilter.server?.byName == true && ($0.imported || $0.loc.provider != "nord"))) } ? openVpn(e) : e)
-            case .ss(_, let o): outbounds.append(Manual.ssOutbound(p.tag(r.id), o))
+                let e = resolveServer(try Manual.ovpnEndpoint(p.tag(r.id), o))
+                let pushed = p.active.contains { p.tag($0.id) == p.tag(r.id) && (p.pushedDns($0) || (s.prefs.effectiveFilter.coversRoutes && s.prefs.effectiveFilter.server?.byName == true && ($0.imported || $0.loc.provider != "nord"))) }
+                endpoints.append(pushed && !Manual.ovpnDns(o).noPull ? openVpn(e) : e)
+            case .ss(_, let o):
+                var out = resolveServer(Manual.ssOutbound(p.tag(r.id), o))
+                if p.tcpOnly(r.id) { out["network"] = "tcp" } // the engine refuses UDP instead of sending it past the plugin
+                outbounds.append(out)
             case .socks5(_, let x): outbounds.append(socks5Outbound(p.tag(r.id), x, password: p.i.socks5?[x.item]))
             case .ts: break
             }
         }
         if let w = s.home.wg { endpoints.append(try wg("home-wg", w, "the home network")) }
         if p.tailscale {
-            var ts: J = ["type": "tailscale", "tag": .s(tsTag), "state_directory": "tailscale", "hostname": .s(s.tailscaleHostname), "accept_routes": true]
+            var ts: J = ["type": "tailscale", "tag": .s(tsTag), "state_directory": .s(ConfigVet.tailscaleFolder(s.home.tsAccount)), "hostname": .s(s.tailscaleHostname),
+                         "accept_routes": true, "listen_port": .i(p.i.tsPort)]
             // Only until the node is enrolled: its identity, sealed, logs it in from then on (`TsEnrolment`).
             if let key = PendingTailscalePermission.key(s.home, active: p.tailscale) { ts["auth_key"] = .s(key) }
             if let raw = s.home.tsControlUrl {
@@ -1042,7 +1396,24 @@ nonisolated enum Compiler {
             if let x = p.tsExit { ts["exit_node"] = .s(x) }
             // Home alone can acquire an exit during a speed test without rebuilding this endpoint.
             ts["exit_node_allow_lan_access"] = .b(s.prefs.lan)
+            if p.inbound != nil { ts["inbound"] = true }
+            if p.exitNode { ts["advertise_exit_node"] = true }
+            if p.homeTs, !p.i.networks.isEmpty { ts["advertise_routes"] = J.strings(p.i.networks.sorted()) }
+            if p.taildrop { ts["taildrop_receive"] = true; ts["taildrop_min_free_bytes"] = .i(Int(Taildrop.floor)) }
             endpoints.append(ts)
+        }
+        if p.netbird {
+            guard let raw = s.home.nbManagementUrl, let url = URLComponents(string: raw), url.scheme == "https",
+                  url.host?.isEmpty == false, url.user == nil, url.password == nil,
+                  url.path.isEmpty || url.path == "/", url.query == nil, url.fragment == nil else {
+                throw Fail("NetBird needs an https:// management address. Change it in Settings.")
+            }
+            guard let key = s.home.nbPrivateKey, validWgKey(key) else { throw Fail("Invalid NetBird key. Sign in again.") }
+            var endpoint: J = ["type": "netbird", "tag": .s(nbTag), "management_url": .s(raw),
+                               "private_key": .s(key), "hostname": .s(s.home.nbHost.flatMap { $0.isEmpty ? nil : $0 } ?? "unbraid")]
+            if let key = s.home.nbSetupKey, !key.isEmpty { endpoint["setup_key"] = .s(key) }
+            if let node = p.nbExit { endpoint["exit_node"] = .s(node) }
+            endpoints.append(endpoint)
         }
         return (endpoints, outbounds)
     }
@@ -1073,6 +1444,13 @@ nonisolated enum Compiler {
     /// routes them).
     static let tailnetReverse = ["0.e.1.a.c.5.1.1.a.7.d.f.ip6.arpa"] + (64...127).map { "\($0).100.in-addr.arpa" }
 
+    /// Those of `names` that are under one of `parents`, in their order: a lookup for each of a name's labels, as either
+    /// list can hold thousands.
+    private static func under(_ parents: [String], _ names: [String]) -> [String] {
+        let parents = Set(parents)
+        return names.filter { name in SiteMatch.nearest(name) { $0 != name && parents.contains($0) } != nil }
+    }
+
     /// Resolvers and the order they answer in: lookups from a tunnel and blocked apps' refused, the tailnet's names, local
     /// names, fake addresses for every A/AAAA, then other query types on the asking app's exit, else by the default route.
     private static func dns(_ p: Plan, refusing tunnels: [String], manualRules: ManualRules? = nil) -> J {
@@ -1082,11 +1460,36 @@ nonisolated enum Compiler {
         let filter = s.prefs.effectiveFilter
         let suffix = tsSuffix(p.i.tsSuffix)
         let domains = tailnetDomains(s.home, suffix: suffix)
-        // A filter that lives in a home network is asked through that tunnel, as any connection to its address goes:
-        // through a route's own tunnel, or straight out, a home address can't be reached.
-        let filterVia = filter.server.flatMap { homeVia(s, $0, tsDomains: domains) }
+        let manual: ManualPolicy? = if case .placed(let policy)? = manualRules { policy } else { nil }
+        let home = filter.server.flatMap { homeVia(s, $0, tsDomains: domains, nb: p.nbNets) }
+        let homeBoot = home == nbTag ? "dns-netbird" : "dns-tailnet"
+        var filterVia = home
+        var filterBoot: String?
+        if let server = filter.server, server.byName {
+            func covers(_ match: [String: J], excluding: String?) -> Bool {
+                guard excluding.map({ !Sites.under(server.address, $0) }) ?? true else { return false }
+                return match["domain"]?.strs?.contains(server.address) == true || match["domain_suffix"]?.strs?.contains {
+                    $0.hasPrefix(".") ? server.address.hasSuffix($0) : Sites.under(server.address, $0)
+                } == true
+            }
+            // The first matching rule owns the name even when its resolver can't run. So do NetBird's domains while held.
+            if p.i.heldNetbird != nil, p.nbDomains.contains(where: { Sites.under(server.address, $0) }), !netbirdHosts(p).contains(server.address) {
+                filterBoot = "dns-filter-refused"
+            } else if case .restricted(let names)? = manualRules, names.contains(where: { covers(localNameMatch([$0]), excluding: $0.excluding) }) {
+                filterBoot = "dns-filter-refused"
+            } else if let entry = manual?.entries.first(where: { covers($0.match, excluding: $0.excluding) }),
+                      home == nil || home == nbTag && s.home.nbRefused && entry.path == nil {
+                // Only a home tunnel carries the filter itself. Asked through the default route, its name alone goes there.
+                filterVia = entry.throughDefault ? nil : entry.path?.endpoint
+                filterBoot = entry.path == nil ? "dns-filter-refused" : entry.tag
+            }
+        }
+        // A device of this network: only this network's own resolver is asked its name. A route's would be told it, and a
+        // stranger could answer; the filter couldn't be reached through a VPN anyway. Except a `.internal` name on an own
+        // server: a company's network, whose resolver may be the one that knows it.
+        let filterKind = filterBoot == nil && home == nil ? filter.server.flatMap { $0.byName ? Sites.ownNetwork($0.address, tailnet: nil) : nil } : nil
         if let server = filter.server, (p.defaultDns == "dns-filter" || p.sitesFiltered || p.perApp.contains(where: { $0.id == filteredDirect })) {
-            servers.append(filterDns(server, tag: "dns-filter", detour: filterVia, boot: filterVia != nil ? "dns-tailnet" : "local"))
+            servers.append(filterDns(server, tag: "dns-filter", detour: filterVia, boot: filterBoot ?? (home != nil ? homeBoot : "local")))
         }
         for r in p.active {
             let link = p.i.links[r.id]
@@ -1094,27 +1497,32 @@ nonisolated enum Compiler {
                 guard pushed.insert("filter-\(p.tag(r.id))").inserted else { continue }
                 // At home: no lookup of its name on the route first (a tailnet name is the tailnet resolver's to answer).
                 // Never for a proxy server: its apps' lookups go through the proxy, not a home tunnel.
-                if let filterVia, r.socks5 == nil { servers.append(filterDns(server, tag: p.dns(r.id), detour: filterVia, boot: "dns-tailnet")); continue }
-                let boot = "boot-\(p.tag(r.id))"
-                if server.byName, pushed.insert(boot).inserted {
-                    if case .ovpn = link, r.imported || r.loc.provider != "nord" {
-                        servers.append(["type": "openvpn", "tag": .s(boot), "endpoint": .s(p.tag(r.id)), "accept_default_resolvers": true, "fallback_server": "9.9.9.9"])
+                if let filterVia, r.socks5 == nil { servers.append(filterDns(server, tag: p.dns(r.id), detour: filterVia, boot: filterBoot ?? homeBoot)); continue }
+                let here = filterKind != nil && filterKind != .tailscale && !(filterKind == .privateName && r.imported)
+                let refused = here ? "dns-filter-refused" : filterBoot
+                let boot = refused ?? "boot-\(p.tag(r.id))"
+                if server.byName, refused == nil, pushed.insert(boot).inserted {
+                    if case .ovpn(_, let o) = link, r.imported || r.loc.provider != "nord" {
+                        servers.append(openVpnDns(boot, p.tag(r.id), o))
                     } else {
                         servers.append(["type": "udp", "tag": .s(boot), "server": .s(dnsServer(s, r, link, providerBlocking: false)), "detour": .s(p.tag(r.id))])
                     }
                 }
                 servers.append(filterDns(server, tag: p.dns(r.id), detour: p.tag(r.id), boot: boot))
-            } else if case .ovpn = link, p.pushedDns(r) {
+            } else if case .ovpn(_, let o) = link, p.pushedDns(r) {
                 guard pushed.insert(p.tag(r.id)).inserted else { continue }
-                servers.append(["type": "openvpn", "tag": .s(p.dns(r.id)), "endpoint": .s(p.tag(r.id)), "accept_default_resolvers": true, "fallback_server": "9.9.9.9"])
+                servers.append(openVpnDns(p.dns(r.id), p.tag(r.id), o))
             } else {
                 servers.append(["type": "udp", "tag": .s(p.dns(r.id)), "server": .s(dnsServer(s, r, link)), "detour": .s(p.tag(r.id))])
             }
         }
+        if let server = filter.server, servers.contains(where: { $0["domain_resolver"]?.str == "dns-filter-refused" }) {
+            servers.append(["type": "hosts", "tag": "dns-filter-refused", "predefined": .o([server.address: .a([])])])
+        }
         if p.homeTs { servers.append(["type": "tailscale", "tag": "dns-tailnet", "endpoint": .s(tsTag), "accept_default_resolvers": false]) }
+        if p.netbird && p.homeNetbirdDNS { servers.append(["type": "netbird", "tag": "dns-netbird", "endpoint": .s(nbTag)]) }
 
         var rules: [J] = []
-        let manual: ManualPolicy? = if case .placed(let policy)? = manualRules { policy } else { nil }
         // Lookups from a tunnel's far side (a tailnet peer asking through Tailscale's peer API) are never answered.
         if !tunnels.isEmpty { rules.append(["inbound": J.strings(tunnels), "action": "predefined", "rcode": "REFUSED"]) }
         // Blocked apps first, before any exception: a lookup sent straight to the tunnel's resolver (any type, TXT and
@@ -1155,10 +1563,21 @@ nonisolated enum Compiler {
         // A stale fallback has only Direct and Block, with no tailnet resolver. Its Direct exceptions can go
         // beside their parents in specificity order, using the simple DNS rules the fallback validator accepts.
         let laterSites = p.i.fallback == nil ? p.sites.filter { $0.id != BLOCK } : []
-        let routed = laterSites.flatMap { Self.names($0.match) }
+        let routed: [String]
+        if p.nbDomains.isEmpty {
+            routed = laterSites.flatMap { Self.names($0.match) }
+        } else {
+            // Only rules in use: one the network's own names switch off opens nothing in a blocked website.
+            routed = Sites.applied(s, tailnet: p.i.websiteDomain).compactMap { name, id in
+                guard id != BLOCK,
+                      !p.refused(site: id) || !p.nbDomains.contains(where: { Sites.under(name, $0) || Sites.under($0, name) })
+                          && !(manual?.entries.contains { Sites.under(name, $0.name) || Sites.under($0.name, name) } ?? false)
+                else { return nil }
+                return name
+            }.sorted()
+        }
         for (id, match) in p.sites where id == BLOCK || p.i.fallback != nil {
-            let names = Self.names(match)
-            site(id, match, except: routed.filter { r in names.contains { r.hasSuffix("." + $0) } },
+            site(id, match, except: Self.under(Self.names(match), routed),
                  only: manual?.outsideScope)
         }
         // Then the names the tailnet and the local network answer themselves, so a website above one of them (a public
@@ -1169,15 +1588,29 @@ nonisolated enum Compiler {
             // Pause and deny-all keep the search domain, so short names still end here while Tailscale is off.
             ["domain_suffix": [.s(suffix)], "action": "predefined", "rcode": "NXDOMAIN"]
         } else { nil }
+        rules += netbirdDNS(p)
         let explicitReverse = manual?.entries.map(\.name).filter(TsDns.isReverse) ?? []
         let deferTrusted = (trusted?["domain_suffix"]?.strs ?? []).contains { suffix in
             explicitReverse.contains { Sites.under($0, suffix) || Sites.under(suffix, $0) }
         }
-        if let trusted, !deferTrusted { rules.append(trusted) }
+        if let trusted, !deferTrusted {
+            if let own = p.nbNets.own, trusted["server"]?.str == "dns-tailnet" {
+                let scope: J = ["domain_suffix": trusted["domain_suffix"] ?? .a([])]
+                let match = [scope, ["inbound": ["tun"], "query_type": ["A"]]]
+                rules.append(meshRule(match, ["action": "evaluate", "server": "dns-tailnet", "disable_optimistic_cache": true]))
+                rules.append(meshRule(match + [["match_response": true, "ip_cidr": [.s(own)]]], ["server": "fake", "rewrite_ttl": 1]))
+                rules.append(meshRule(match + [["match_response": true]], ["action": "respond"]))
+                rules.append(meshRule(match, ["action": "predefined", "rcode": "REFUSED"]))
+            }
+            rules.append(trusted)
+        }
         // Explicit reverse refusals must take precedence over the built-in reverse zones.
         let reverse: J = ["domain_suffix": J.strings(tailnetReverse), "server": "dns-tailnet"]
         if p.homeTs && explicitReverse.isEmpty { rules.append(reverse) }
         if let manual { appendManualDNS(manual.entries, to: &rules, servers: &servers) }
+        // Lookups through a tunnel that carries TCP only go over TCP.
+        let tcpTags = Set(p.active.filter { p.tcpOnly($0.id) }.map { p.tag($0.id) })
+        for i in servers.indices where servers[i]["type"]?.str == "udp" && servers[i]["detour"]?.str.map(tcpTags.contains) == true { servers[i]["type"] = "tcp" }
         if let trusted, deferTrusted { rules.append(trusted) }
         if p.homeTs && !explicitReverse.isEmpty { rules.append(reverse) }
         if s.prefs.lan { rules.append(["domain_suffix": J.strings(localNames), "server": "local"]) }
@@ -1228,25 +1661,36 @@ nonisolated enum Compiler {
         return ruleAnd([.o(match), ["domain_suffix": [.s(excluding)], "invert": true]], action: action)
     }
 
+    /// Exact records use domain; wildcard records use a suffix that excludes the bare name.
+    private static func localNameMatch(_ rules: [DnsRules.EffectiveRule]) -> [String: J] {
+        let exact = rules.filter { $0.record == .exact }.map(\.names).sorted()
+        let suffix = rules.filter { $0.record != .exact }.map { $0.record == .wildcard ? "." + $0.names : $0.names }.sorted()
+        var match: [String: J] = [:]
+        if !exact.isEmpty { match["domain"] = J.strings(exact) }
+        if !suffix.isEmpty { match["domain_suffix"] = J.strings(suffix) }
+        return match
+    }
+
     private static func restrictedLocalNames(_ entries: [DnsRules.EffectiveRule], action: [String: J], fromTun: Bool = false) -> [J] {
-        func refusal(_ names: [String]) -> J {
-            var rule = action
-            rule["domain_suffix"] = J.strings(names)
+        func refusal(_ names: [DnsRules.EffectiveRule]) -> J {
+            var rule = action.merging(localNameMatch(names)) { $1 }
+            if names.allSatisfy({ $0.record == nil }) { rule["domain_suffix"] = J.strings(names.map(\.names)) }
             if fromTun { rule["inbound"] = "tun" }
             return .o(rule)
         }
-        let plain = entries.filter { $0.excluding == nil }.map(\.names)
+        let plain = entries.filter { $0.excluding == nil }
         return (plain.isEmpty ? [] : [refusal(plain)]) + entries.compactMap { entry in
-            entry.excluding.map { nameCarve(refusal([entry.names]), excluding: $0) }
+            entry.excluding.map { nameCarve(refusal([entry]), excluding: $0) }
         }
     }
 
     private static func appendManualDNS(_ entries: [ManualEntry], to rules: inout [J], servers: inout [J]) {
         let addresses: J = ["A", "AAAA"]
         for entry in entries {
-            let name: J = [.s(entry.name)]
+            let match = entry.match
+            func named(_ rest: [String: J]) -> J { .o(match.merging(rest) { $1 }) }
             guard let path = entry.path else {
-                rules.append(nameCarve(["domain_suffix": name, "action": "reject"], excluding: entry.excluding))
+                rules.append(nameCarve(named(["action": "reject"]), excluding: entry.excluding))
                 continue
             }
             let tag = J.s(entry.tag)
@@ -1254,13 +1698,13 @@ nonisolated enum Compiler {
                 servers.append(["type": "udp", "tag": tag, "server": .s(address), "detour": .s(path.endpoint)])
             }
             let group: [J] = [
-                ["domain_suffix": name, "query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"],
-                ["domain_suffix": name, "query_type": addresses, "action": "evaluate", "server": tag, "disable_optimistic_cache": true],
-                ruleAnd([["domain_suffix": name, "query_type": addresses], ["match_response": true, "ip_accept_any": true]],
+                named(["query_type": ["HTTPS", "SVCB"], "action": "predefined", "rcode": "NOERROR"]),
+                named(["query_type": addresses, "action": "evaluate", "server": tag, "disable_optimistic_cache": true]),
+                ruleAnd([named(["query_type": addresses]), ["match_response": true, "ip_accept_any": true]],
                         action: ["server": "fake", "rewrite_ttl": 1]),
-                ["domain_suffix": name, "query_type": addresses, "match_response": true, "action": "respond"],
-                ["domain_suffix": name, "query_type": addresses, "action": "reject"],
-                ["domain_suffix": name, "server": tag, "disable_cache": true],
+                named(["query_type": addresses, "match_response": true, "action": "respond"]),
+                named(["query_type": addresses, "action": "reject"]),
+                named(["server": tag, "disable_cache": true]),
             ]
             rules += group.map { nameCarve($0, excluding: entry.excluding) }
         }
@@ -1273,10 +1717,12 @@ nonisolated enum Compiler {
         }
 
         let name: String
+        let match: [String: J]
         let excluding: String?
         let address: String?
         let tag: String
         let path: Path?
+        let throughDefault: Bool
     }
 
     private enum ManualRules {
@@ -1290,8 +1736,7 @@ nonisolated enum Compiler {
         let outsideScope: J
         let protectedNames: J?
         let blockedSites: [[J]]
-
-        init(_ rules: [DnsRules.EffectiveRule], _ p: Plan, tunnels: [String], defaultTunnel: String?) {
+        init(_ rules: [DnsRules.EffectiveRule], _ p: Plan, tunnels: [String], defaultTunnel: String?, netbirdNames: [String] = []) {
             entries = rules.enumerated().map { index, rule in
                 let tag = "dns-rule-\(index)"
                 let destination: (address: String?, tag: String, path: ManualEntry.Path?)
@@ -1302,25 +1747,32 @@ nonisolated enum Compiler {
                 case .manual(let saved):
                     destination = (saved.server, tag, Compiler.manualPath(saved, p))
                 case .tailnetResolver:
-                    destination = (nil, "dns-tailnet", tailnetPath)
+                    if rule.record != nil {
+                        destination = (nil, "dns-netbird", .init(endpoint: Compiler.nbTag,
+                            carries: p.nbExit == nil ? Compiler.privateRanges : ["0.0.0.0/0"]))
+                    } else {
+                        destination = (nil, "dns-tailnet", tailnetPath)
+                    }
                 case .tailnet(let server):
                     destination = (server, tag, tailnetPath)
                 case .defaultTunnel(let server):
-                    destination = (server, tag, ConfigVet.previewOutsideResolver(server) ? tailnetPath.flatMap { _ in
-                        defaultTunnel.map { .init(endpoint: $0, carries: ["0.0.0.0/0"]) }
-                    } : nil)
+                    let permitted = tailnetPath != nil || netbirdNames.contains(rule.matchName)
+                    destination = (server, tag, permitted && ConfigVet.previewOutsideResolver(server)
+                        ? defaultTunnel.map { .init(endpoint: $0, carries: ["0.0.0.0/0"]) } : nil)
                 case .refuse:
                     destination = (nil, tag, nil)
                 }
                 let path = destination.path.flatMap { tunnels.contains($0.endpoint) || $0.endpoint == defaultTunnel ? $0 : nil }
-                return ManualEntry(name: rule.names, excluding: rule.excluding, address: destination.address, tag: destination.tag, path: path)
+                let throughDefault = if case .defaultTunnel = rule.action { true } else { false }
+                return ManualEntry(name: rule.names, match: Compiler.localNameMatch([rule]), excluding: rule.excluding,
+                                   address: destination.address, tag: destination.tag, path: path, throughDefault: throughDefault)
             }
 
-            let plain = rules.filter { $0.excluding == nil }.map(\.names).sorted()
+            let plain = rules.filter { $0.excluding == nil }
             let carved = rules.sorted { $0.names < $1.names }.compactMap { rule in
                 rule.excluding.map { Compiler.nameCarve(["domain_suffix": [.s(rule.names)]], excluding: $0) }
             }
-            let plainMatch: J = ["domain_suffix": J.strings(plain)]
+            let plainMatch: J = .o(Compiler.localNameMatch(plain))
             let manualNames: J = carved.isEmpty ? plainMatch
                 : ["type": "logical", "mode": "or", "rules": .a((plain.isEmpty ? [] : [plainMatch]) + carved)]
             let suffix = Compiler.tsSuffix(p.i.tsSuffix)
@@ -1340,12 +1792,11 @@ nonisolated enum Compiler {
             let exceptions = p.s.sites.compactMap { name, id -> String? in
                 let own = Sites.ownNetwork(name, tailnet: p.i.websiteDomain)
                 let usable = id == DIRECT || p.active.contains { $0.id == id }
-                return Sites.isClean(name) && (own == nil || own == .device) && usable && !p.refused(site: id) ? name : nil
+                return Sites.isClean(name) && (own == nil || own == .device) && !DnsRules.netbirdAnswers(name, p.s.home) && usable && !p.refused(site: id) ? name : nil
             }.sorted()
             blockedSites = p.sites.compactMap { id, match in
                 guard id == BLOCK else { return nil }
-                let parents = Compiler.names(match)
-                let children = exceptions.filter { child in parents.contains { child.hasSuffix("." + $0) } }
+                let children = Compiler.under(Compiler.names(match), exceptions)
                 var criteria = [J.o(match), matchingScope]
                 if !children.isEmpty { criteria.append(Compiler.dnsOutsideSites(children)) }
                 return criteria
@@ -1355,6 +1806,9 @@ nonisolated enum Compiler {
 
     private static func manualPath(_ rule: DnsRule, _ p: Plan) -> ManualEntry.Path? {
         switch rule.via {
+        case .netbird:
+            guard p.s.home.netbird, p.netbird, !p.s.home.nbRefused, isPrivate(rule.server) else { return nil }
+            return .init(endpoint: nbTag, carries: p.nbExit == nil ? privateRanges : ["0.0.0.0/0"])
         case .wireGuard:
             guard let wg = p.s.home.wg else { return nil }
             let allowed = Set(wg.allowedIps.compactMap(canonical))
@@ -1385,7 +1839,7 @@ nonisolated enum Compiler {
         }
         if let protectedNames = manual.protectedNames { rules.append(ruleAnd([ingress, protectedNames], action: reject)) }
         for entry in manual.entries {
-            let match: [String: J] = ["inbound": "tun", "domain_suffix": J.strings([entry.name])]
+            let match = entry.match.merging(["inbound": "tun"]) { $1 }
             var group: [J] = []
             if let path = entry.path {
                 group.append(.o(match.merging(["action": "resolve", "server": .s(entry.tag), "strategy": "ipv4_only",
@@ -1443,13 +1897,21 @@ nonisolated enum Compiler {
         // too); home subnets reached through a tunnel stay routed (the longer prefix wins). With an app blocked it enters,
         // so the block holds there too, and the LAN rule sends everyone else's LAN direct.
         if s.lanBypassesTunnel {
-            tun["route_exclude_address"] = J.strings(lan.filter { !p.home.contains($0) } + lan6)
+            tun["route_exclude_address"] = J.strings(lan.filter { range in
+                !p.home.contains(range) && !p.nbNets.all.contains { within($0, range) || within(range, $0) }
+            } + lan6)
+        }
+        // Incoming connections: the tailnet's address beside the tunnel's own, and packets that fit Tailscale.
+        if let address = p.inbound {
+            tun["address"] = J.strings(["172.19.0.1/30", "fdfe:dcba:9876::1/126", "\(address)/32"])
+            tun["mtu"] = .i(ConfigVet.inboundMtu)
         }
         var inbounds: [J] = [tun]
         // No tunnel to test, no inbound: sing-box would run a proxy with an empty user list unauthenticated.
         if let probe = p.i.probe, !p.probeTags.isEmpty {
+            let users = p.probeTags.keys.sorted().flatMap { p.probeUsers[$0] ?? [$0] }
             inbounds.append(["type": "mixed", "tag": .s(probeTag), "listen": "127.0.0.1", "listen_port": .i(probe.port),
-                             "users": .a(p.probeTags.keys.sorted().map { ["username": .s($0), "password": .s(probe.password)] })])
+                             "users": .a(users.map { ["username": .s($0), "password": .s(probe.password)] })])
         }
         return inbounds
     }
@@ -1474,7 +1936,8 @@ nonisolated enum Compiler {
         return (0..<4).reversed().map { String(net >> UInt32($0 * 8) & 255) }.joined(separator: ".") + "/\(len)"
     }
 
-    private static func homeSubnets(_ s: Setup) -> [String] {
+    static func homeSubnets(_ s: Setup) -> [String] {
+        guard s.home.tailscale else { return [] }
         var seen: Set<String> = []
         return s.home.subnets.compactMap(canonical).filter { isPrivate($0) && seen.insert($0).inserted }
     }
@@ -1483,7 +1946,7 @@ nonisolated enum Compiler {
     static func isPrivate(_ cidr: String) -> Bool { privateRanges.contains { within(cidr, $0) } }
 
     /// True when the whole of IPv4 address or network `cidr` lies inside `range`.
-    private static func within(_ cidr: String, _ range: String) -> Bool {
+    static func within(_ cidr: String, _ range: String) -> Bool {
         guard let (a, l) = ipv4(cidr), let (b, m) = ipv4(range) else { return false }
         return l >= m && (m == 0 || (a ^ b) >> UInt32(32 - m) == 0)
     }
@@ -1491,13 +1954,24 @@ nonisolated enum Compiler {
     /// The home tunnel that reaches DNS server `d`, or nil when it is out on the internet: the home WireGuard tunnel or
     /// the tailnet for an address inside it, the tailnet for a name its DNS answers (`tsDomains`). The same order as
     /// for an app's connection to that address. The local network is left out: there the address is whoever holds it.
-    static func homeVia(_ s: Setup, _ d: FilterServer, tsDomains: [String]? = nil) -> String? {
+    static func homeVia(_ s: Setup, _ d: FilterServer, tsDomains: [String]? = nil, nb: NbNets = NbNets()) -> String? {
         if let w = s.home.wg, homeCidrs(w).contains(where: { within(d.address, $0) }) { return "home-wg" }
-        guard s.home.tailscale else { return nil }
-        // On Tailscale's own control server all of ts.net is the tailnet's; on another, only the domain the user accepted.
         let domains = tsDomains ?? (officialTs(s.home) ? ["ts.net"] : [trustedStoredSuffix(s.home)].compactMap { $0 })
         let name = d.address.lowercased()
-        return ([tailnet] + homeSubnets(s)).contains { within(d.address, $0) } || d.byName && domains.contains { name == $0 || name.hasSuffix("." + $0) } ? tsTag : nil
+        let tsName = s.home.tailscale && d.byName ? domains.filter { Sites.under(name, $0) }.map(\.count).max() : nil
+        // Also while it waits for a new sign-in: then nothing answers, and no other network is asked.
+        if s.home.netbird && s.home.netbirdReady {
+            if nb.own.map({ within(d.address, $0) }) == true, !s.home.tailscale || !homeSubnets(s).contains(where: { within(d.address, $0) }) {
+                return nbTag
+            }
+            if d.byName, DnsRules.netbirdAnswersFirst(name, s.home, tailnet: domains) {
+                return nbTag
+            }
+        }
+        if s.home.tailscale && (tsName != nil || ([tailnet] + homeSubnets(s)).contains { within(d.address, $0) }) { return tsTag }
+        if s.home.netbird && s.home.netbirdReady,
+           s.home.nbFilter == d.address || nb.routed.contains(where: { within(d.address, $0) }) { return nbTag }
+        return nil
     }
 
     /// How the user's own DNS server is reached when it lives at home, or what that still needs; nil when it is out
@@ -1549,6 +2023,22 @@ nonisolated enum Compiler {
         return tag
     }
 
+    /// Only the server on the Mac's network can use IPv6. App lookups and Via stay IPv4-only.
+    private static let serverResolver: J = ["server": "local", "strategy": "prefer_ipv4"]
+    private static func serverByName(_ host: String) -> Bool { !host.contains(":") && !FilterServer.ipv4(host) }
+
+    /// One resolver per transport, including OpenVPN profiles with several remotes.
+    private static func resolveServer(_ transport: J) -> J {
+        let remotes = transport["servers"]?.list ?? [transport]
+        guard remotes.contains(where: { remote in
+            guard let host = remote["server"]?.str else { return false }
+            return remote["network"]?.str != "udp4" && remote["network"]?.str != "tcp4" && serverByName(host)
+        }) else { return transport }
+        var transport = transport
+        transport["domain_resolver"] = serverResolver
+        return transport
+    }
+
     /// The engine's error for a bad key quotes it, so every key is checked here and never named.
     private static func wg(_ tag: String, _ p: WgPeer, _ name: String, maxMtu: Int = 1280, detour: String? = nil) throws -> J {
         guard validWgKey(p.privateKey), validWgKey(p.publicKey), p.presharedKey.map(validWgKey) ?? true else {
@@ -1578,6 +2068,7 @@ nonisolated enum Compiler {
         if p.vmess != nil { endpoint["detour"] = .s(vmessTag(tag)) }
         else if p.ss != nil { endpoint["detour"] = .s(ssTag(tag)) }
         else if let detour { endpoint["detour"] = .s(detour) }
+        else if serverByName(host) { endpoint["domain_resolver"] = serverResolver }
         return endpoint
     }
 
@@ -1611,6 +2102,11 @@ nonisolated enum Compiler {
         o["route_no_pull"] = nil
         o["pull_filters"] = .a(openVpnRouting.map { ["action": "ignore", "text": .s($0)] } + (e["pull_filters"]?.list ?? []))
         return .o(o)
+    }
+
+    private static func openVpnDns(_ tag: String, _ endpoint: String, _ p: OvpnProfile) -> J {
+        ["type": "openvpn", "tag": .s(tag), "endpoint": .s(endpoint), "accept_default_resolvers": true,
+         "fallback_server": .s(Manual.ovpnDns(p).fallback ?? "9.9.9.9")]
     }
 
     /// A MagicDNS suffix as Tailscale reports it ("tail1234.ts.net." or a Headscale base domain), or nil if unusable.

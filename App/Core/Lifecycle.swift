@@ -101,6 +101,9 @@ nonisolated struct Retry<Key: Equatable & Sendable>: Sendable {
 nonisolated enum Lifecycle {
     enum QuitPause: Equatable { case wait, resume, done }
 
+    /// A timed pause that didn't end by itself (`OtherVpn`).
+    static let otherVpnText = "Another VPN is on, so unbraid stays paused until you choose Resume. Resuming may turn the other VPN off."
+
     /// Invalidate a pending publication before changing the ordinary committed run.
     /// Keep the callback synchronous, with no XPC, persistence or nested publication lock.
     /// A lost lock may have admitted the callback, but supplies no nonce for publication.
@@ -230,7 +233,7 @@ nonisolated enum Lifecycle {
     /// gets the same answer until something changes, so the provider isn't asked again with it.
     static func waitsForInputs(_ blocked: [String: LinkPicker.Blocked], blocking: Bool) -> Bool {
         blocking && !blocked.isEmpty && blocked.values.allSatisfy {
-            switch $0 { case .signedOut, .refused, .removed, .keyLeftOut: return true; default: return false }
+            switch $0 { case .signedOut, .refused, .removed, .keyLeftOut, .otherExit: return true; default: return false }
         }
     }
 
@@ -281,12 +284,14 @@ nonisolated enum Lifecycle {
     /// Whether a takeover installs this pick. [unvouched]: what runs holds a server its provider no longer vouches for, so
     /// keeping it and trying again later isn't on offer (`takeoverFailure` would end the whole VPN): then any pick that
     /// still runs something is taken, its held routes blocked (their apps can't get out) and retried as after a change.
-    static func acceptsTakeover(_ blocked: [String: LinkPicker.Blocked], activeRoutes: Int, unvouched: Bool = false) -> Bool {
-        guard activeRoutes == 0 || blocked.count < activeRoutes else { return false }
+    /// [held]: NetBird exits that wait (`LinkPicker.heldNetbirdExits`). They are taken as they are, blocked, also when
+    /// nothing else runs: only a running engine can sign in again or hear that the exit is back.
+    static func acceptsTakeover(_ blocked: [String: LinkPicker.Blocked], activeRoutes: Int, unvouched: Bool = false, held: Set<String> = []) -> Bool {
+        guard activeRoutes == 0 || blocked.count < activeRoutes || !held.isEmpty else { return false }
         if unvouched { return true }
         // A route restored without its keys is as settled as one signed out: refused until the user acts, so it
         // never holds a takeover back.
-        return blocked.values.allSatisfy { switch $0 { case .signedOut, .keyLeftOut: true; default: false } }
+        return blocked.allSatisfy { switch $0.value { case .signedOut, .keyLeftOut, .otherExit: true; default: held.contains($0.key) } }
     }
 
     static func holds(_ provider: String, setup: Setup, linked: Set<String>?) -> Bool {
@@ -309,9 +314,11 @@ nonisolated enum Lifecycle {
     /// The worst [Provenance] of the record's provider routes (imported servers and Tailscale have no account). [record]:
     /// the running record's setup and its account fingerprints (`Running.State`); nil when there is no record at all, which
     /// says nothing about what runs whatever today's setup holds. A missing account counts before a missing fingerprint.
+    /// [saved]: the setup now, for its NetBird sign-in (nil: it can't be read).
     static func provenance(_ record: (setup: Setup, linked: Set<String>, made: [String: String]?)?, accounts: [String: String],
-                           fingerprint: (String) -> String) -> Provenance {
+                           saved: Setup? = nil, fingerprint: (String) -> String) -> Provenance {
         guard let record else { return .unknown }
+        guard LinkPicker.netbirdAccountCurrent(record.setup, saved: saved) else { return .signedOut }
         return record.setup.activeRoutes.filter { !$0.imported && record.linked.contains($0.id) }.map { r -> Provenance in
             let p = r.loc.provider
             guard let account = accounts[p] else { return .signedOut }
@@ -357,6 +364,12 @@ nonisolated enum Lifecycle {
                 r["fallback-running"] != nil && r["foreign"] != nil,
                 // This user's engine runs a stale copy's fallback (`SetupStamp`): never their configuration, whatever its revision.
                 r["stale-running"] != nil && r["running"] != nil)
+    }
+
+    /// Whether this user's engine runs exactly [wanted] (a revision) already, and it is their own configuration: no
+    /// stand-in for it. A takeover then restarts nothing.
+    static func runsAlready(_ now: Revisions, wanted: String) -> Bool {
+        now.running == wanted && !now.foreign && !now.fallbackRunning && !now.staleRunning
     }
 
     /// Whether Connect on Demand may stay on while nothing of this user's runs (after a stop unbraid didn't ask for, or
@@ -716,7 +729,8 @@ nonisolated extension Lifecycle {
             if let id = nodes.first(where: { $0.ip == ip && !$0.id.isEmpty })?.id {
                 guard used != id else { return .fine }
             } else {
-                guard !used.isEmpty, nodes.contains(where: { $0.id == used && $0.ip != ip }) else { return .fine }
+                // A name or an IPv6 address that no listed device answers to proves nothing.
+                guard FilterServer.ipv4(ip), !used.isEmpty, nodes.contains(where: { $0.id == used && $0.ip != ip }) else { return .fine }
             }
         } else { guard !used.isEmpty else { return .fine } }
         if let at = repairedAt, now - at < repairEvery { return .later(repairEvery - (now - at)) }
@@ -789,7 +803,7 @@ nonisolated extension Lifecycle {
         p.prefs.directPing = record.prefs.directPing && store.prefs.directPing
         p.prefs.killSwitch = store.prefs.killSwitch
         p.prefs.killSwitchHome = store.prefs.killSwitchHome
-        guard p.activeRoutes.allSatisfy({ $0.tsExit != nil || linked.contains($0.id) || (ran.contains($0.id) && blockedRoutes.contains($0.id)) }) else { return nil }
+        guard p.activeRoutes.allSatisfy({ $0.meshExit || linked.contains($0.id) || (ran.contains($0.id) && blockedRoutes.contains($0.id)) }) else { return nil }
         return p
     }
 
@@ -925,9 +939,11 @@ nonisolated struct PauseKey: Equatable, Sendable {
     /// A blocked app back where it was remembered takes the whole-Mac guards back with the same patterns.
     var remembered: Set<String>
     let protectedScope: [DnsRule]
+    /// NetBird's names it refuses: signed out or switched off during the pause, they are no longer held.
+    let heldNetbird: Compiler.NbNames?
     init(_ input: Compiler.Input, search: String = "") {
         setup = input.setup; apps = input.apps; suffix = input.tsSuffix; remembered = input.remembered; self.search = search
-        protectedScope = input.protectedScope
+        protectedScope = input.protectedScope; heldNetbird = input.heldNetbird
     }
 }
 
@@ -1015,16 +1031,21 @@ nonisolated struct TsTestRecovery: Sendable {
         return requested?.note == key.note ? .hold : .restart
     }
 
-    /// Empty selects no node. Nil means the configured node cannot safely be identified.
-    static func target(_ routed: String?, _ nodes: [(id: String, ip: String, name: String)]) -> String? {
+    /// Empty selects no node. Nil means the configured node cannot safely be identified. [dns]: full MagicDNS names by
+    /// node id. A full name picks the node that has it, and a node with one is never picked by the short name it shares
+    /// with another tailnet's.
+    static func target(_ routed: String?, _ nodes: [(id: String, ip: String, name: String)], dns: [String: String] = [:]) -> String? {
         guard var name = routed else { return "" }
         if name.hasSuffix(".") { name.removeLast() }
         guard !name.isEmpty else { return nil }
         var found = nodes.filter { $0.ip == name || $0.id == name }
         if found.isEmpty, !FilterServer.ipv4(name), !name.contains(":") {
-            let short = String(name.prefix { $0 != "." })
-            found = nodes.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame ||
-                                   $0.name.caseInsensitiveCompare(short) == .orderedSame }
+            let short = String(name.prefix { $0 != "." }), full = name.contains(".")
+            if full { found = nodes.filter { dns[$0.id]?.caseInsensitiveCompare(name) == .orderedSame } }
+            if found.isEmpty {
+                found = nodes.filter { $0.name.caseInsensitiveCompare(name) == .orderedSame ||
+                                       (!full || (dns[$0.id] ?? "").isEmpty) && $0.name.caseInsensitiveCompare(short) == .orderedSame }
+            }
         }
         guard found.count == 1, let id = found.first?.id, !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         return id
@@ -1246,6 +1267,17 @@ nonisolated struct TsEnrolment: Sendable {
     }
 }
 
+/// What a round of route checks belongs to. It waits for the network several times, and anything here can change meanwhile;
+/// then what it found is dropped and the next round looks again.
+nonisolated struct HealthRound: Equatable {
+    /// The engine and every change made to it (`Connection.engineEpoch`).
+    var engine: [Int] = []
+    var resets = 0
+    /// Speed tests started so far: one that began since, finished or not, used the routes, and one that runs must keep its server.
+    var speedTests = 0
+    func stands(_ now: HealthRound, on: Bool, testing: Bool) -> Bool { on && !testing && self == now }
+}
+
 /// Health timing and the recent regular results for each tunnel.
 nonisolated struct HealthSchedule {
     static let every = 48.0..<72.0
@@ -1253,6 +1285,36 @@ nonisolated struct HealthSchedule {
     static let recover: Duration = .seconds(60)
     static let cooldown: Duration = .seconds(120)
     static let grace: Duration = .seconds(30)
+    /// How long the last results may stand over a sleep.
+    static let kept: Duration = .seconds(3600)
+    /// A tag can survive a provider or protocol edit. Automatic's own switch to TCP keeps the saved choice.
+    static func changedProviderOrProtocol(_ setup: Setup, groups: [String: [String]],
+                                          previous: inout [String: (String, String?)]) -> Set<String> {
+        var changed = Set<String>()
+        var seen = Set<String>()
+        for (tag, ids) in groups {
+            for id in ids {
+                seen.insert(id)
+                let route = setup.route(id)
+                let choice: (String, String?)
+                if let route, !route.imported { choice = (route.loc.provider, route.loc.proto) } else { choice = ("", nil) }
+                if let old = previous[id], old.0 != choice.0 || old.1 != choice.1 { changed.insert(tag) }
+                previous[id] = choice
+            }
+        }
+        previous = previous.filter { seen.contains($0.key) }
+        return changed
+    }
+
+    /// What the results belong to. `resets` counts every reason to start the checks over; `sleeps`, those of them where
+    /// the Mac only slept and the last results still stand.
+    struct Basis: Equatable {
+        var engine = 0, resets = 0, sleeps = 0
+        func onlySlept(since old: Basis) -> Bool { engine == old.engine && resets - old.resets == sleeps - old.sleeps }
+    }
+    static func stands(checked: ContinuousClock.Instant?, now: ContinuousClock.Instant) -> Bool {
+        checked.map { now - $0 <= kept } ?? false
+    }
 
     struct Streak: Equatable {
         var fails = 0
@@ -1279,16 +1341,33 @@ nonisolated struct HealthSchedule {
     private(set) var history: [String: [Bool]] = [:]
     private(set) var slow = 1
     private var holds: [String: ContinuousClock.Instant] = [:]
+    /// Silent before the Mac slept and not answered since. Shown only: a move takes a new run of failed checks.
+    private var stillSilent: Set<String> = []
+    /// When the last checks were counted: what is shown was decided then.
+    private var counted: ContinuousClock.Instant?
     private(set) var graceUntil: ContinuousClock.Instant
     private(set) var round: ContinuousClock.Instant
 
     init(now: ContinuousClock.Instant = .now, draw: Double = 48) {
         graceUntil = now + Self.grace; round = now + .seconds(draw)
     }
-    mutating func restart(now: ContinuousClock.Instant, resetSlow: Bool = true) {
-        streaks.removeAll(); history.removeAll()
+    /// [slept]: the same engine on the same network, only the Mac slept. The checks start over; what the last ones found stands.
+    mutating func restart(now: ContinuousClock.Instant, resetSlow: Bool = true, slept: Bool = false) {
+        // As it was shown before the sleep: the hours asleep don't make a short run of failures a long one.
+        stillSilent = slept ? stillSilent.union(streaks.keys.filter { id in counted.map { silent(id, now: $0) } ?? false }) : []
+        streaks.removeAll()
+        if !slept { history.removeAll() }
         if resetSlow { slow = 1 }
         graceUntil = now + Self.grace; round = graceUntil
+    }
+    /// A route's provider or saved protocol changed: its old hold and silent mark don't carry over.
+    mutating func changed(_ tags: Set<String>) {
+        for tag in tags {
+            holds[tag] = nil
+            streaks[tag] = nil
+            history[tag] = nil
+        }
+        stillSilent.subtract(tags)
     }
     func checks(_ eligible: Set<String>, now: ContinuousClock.Instant) -> (Set<String>, Bool) {
         guard now >= graceUntil else { return ([], false) }
@@ -1305,6 +1384,7 @@ nonisolated struct HealthSchedule {
     mutating func finish(_ answers: [String: Bool], regular: Bool, now: ContinuousClock.Instant, draw: Double, networkUp: Bool = false) -> Set<String> {
         if regular { round = now + .seconds(draw * Double(slow)) }
         guard !answers.isEmpty else { return [] }
+        counted = now
         if answers.values.allSatisfy({ !$0 }), !networkUp {
             for id in answers.keys { streaks[id] = nil }
             if regular { slow = min(slow * 2, 8); round = now + .seconds(draw * Double(slow)) }
@@ -1314,6 +1394,7 @@ nonisolated struct HealthSchedule {
         if regular { round = now + .seconds(draw) }
         var dead: Set<String> = []
         for (id, ok) in answers {
+            if ok { stillSilent.remove(id) }
             var streak = streaks[id] ?? Streak()
             streak.record(ok, now: now)
             streaks[id] = streak.fails == 0 ? nil : streak
@@ -1324,7 +1405,7 @@ nonisolated struct HealthSchedule {
     }
     /// A tunnel that has stopped answering: its run of failed checks is long enough to count as dead, cooldown or not.
     /// It stays so until a check is answered again.
-    func silent(_ id: String, now: ContinuousClock.Instant) -> Bool { streaks[id]?.dead(now: now) ?? false }
+    func silent(_ id: String, now: ContinuousClock.Instant) -> Bool { stillSilent.contains(id) || streaks[id]?.dead(now: now) == true }
     func dropping(_ id: String) -> Bool {
         let h = history[id] ?? []
         return h.filter { !$0 }.count >= 3 && !(h.count >= 3 && h.suffix(3).allSatisfy { $0 })

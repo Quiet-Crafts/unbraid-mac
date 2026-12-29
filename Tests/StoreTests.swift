@@ -19,6 +19,205 @@ private final class KeyBox: Sendable {
 /// The store on a temporary folder, sealed with a key the test holds (never the keychain), and its own defaults.
 @MainActor
 final class StoreTests: XCTestCase {
+    func testPickingAnExitForAnAppOrDefaultLeavesTheOldViaAlone() throws {
+        let via = Route(id: "old", tsExit: "192.0.2.1", tsName: "Office", via: "entry")
+        let entry = Route(id: "entry")
+        let s = store()
+        for target in ["app:example.app", "default"] {
+            s.update { $0 = Setup(routes: [via, entry], defaultRoute: via.id) }
+            var result: String?
+            s.update { result = try? Automation.pickExit(target, address: "192.0.2.1", name: "Device", signedIn: [], in: &$0) }
+            let id = try XCTUnwrap(result)
+            XCTAssertNotEqual(id, via.id)
+            XCTAssertEqual(s.setup.route(via.id), via)
+            XCTAssertNil(s.setup.route(id)?.via)
+            XCTAssertEqual(s.setup.route(id)?.tsExit, via.tsExit)
+            XCTAssertEqual(target == "default" ? s.setup.defaultRoute : s.setup.apps["example.app"], id)
+        }
+    }
+
+    func testChoosingAnExitKeepsOtherProfilesAndCopiesASharedRoute() throws {
+        let shared = Route(id: "shared", tsExit: "192.0.2.1", tsName: "Original")
+        let other = Route(id: "other", tsExit: "192.0.2.2")
+        let current = Route(id: "current", tsExit: "192.0.2.3")
+        let work = Profile(name: "Work", defaultRoute: other.id, apps: ["example.work": shared.id])
+        let s = store()
+        s.update {
+            $0 = Setup(routes: [other, shared, current], defaultRoute: shared.id, apps: ["example.app": current.id],
+                       sites: ["example.org": shared.id], profiles: [work, Profile(name: "Home", defaultRoute: shared.id)], profile: "Home")
+        }
+        var result: String?
+        s.update { result = try? Automation.pickExit("default", address: "192.0.2.1", name: "Device", signedIn: [], in: &$0) }
+        XCTAssertEqual(result, shared.id)
+        XCTAssertEqual(s.setup.route(shared.id), shared)
+        XCTAssertEqual(s.setup.route(current.id)?.tsExit, shared.tsExit)
+        s.update { result = try? Automation.pickExit("default", address: "192.0.2.4", name: "New", signedIn: [], in: &$0) }
+        let copy = try XCTUnwrap(result)
+        XCTAssertNotEqual(copy, shared.id)
+        XCTAssertEqual(Automation.exitRoutes(in: s.setup).map(\.tsExit), ["192.0.2.4", "192.0.2.4"])
+        XCTAssertEqual(s.setup.route(shared.id), shared)
+        XCTAssertEqual(s.setup.route(other.id), other)
+        XCTAssertEqual(s.setup.defaultRoute, copy)
+        XCTAssertEqual(s.setup.sites["example.org"], copy)
+        XCTAssertEqual(s.setup.saved.first { $0.name == work.name }, work)
+    }
+
+    func testRefusingAnExplicitRouteWithViaLeavesEveryRouteAndAssignmentAlone() throws {
+        let exit = Route(id: "old", tsExit: "192.0.2.1")
+        let route = Route(id: "r", via: "entry")
+        var setup = Setup(routes: [exit, route, Route(id: "entry")], defaultRoute: exit.id, apps: ["example.app": route.id])
+        let before = setup
+        XCTAssertThrowsError(try Automation.pickExit(route.id, address: "192.0.2.2", name: "Device", signedIn: [], in: &setup)) {
+            XCTAssertEqual($0.localizedDescription, "A Tailscale exit node can't use Via. To use this node, choose “Straight to the server” under Via first.")
+        }
+        XCTAssertEqual(setup, before)
+        try Automation.pickExit(route.id, address: "192.0.2.2", name: "Device", straight: true, signedIn: [], in: &setup)
+        XCTAssertNil(setup.route(route.id)?.via)
+        XCTAssertEqual(setup.route(route.id)?.tsExit, "192.0.2.2")
+        XCTAssertEqual(setup.apps["example.app"], route.id)
+    }
+
+    func testStartFreshKeepsAccountCopyAndOwesEveryErase() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let list = TsAccounts(entries: [TsAccount(id: "abcd1234")])
+        let data = try Setup.trustedEncoder().encode(list)
+        XCTAssertTrue(vault.write("tailscale.bin", data))
+        XCTAssertTrue(vault.write("setup.bin", Data(#"{"version":99}"#.utf8)))
+        let s = store()
+        XCTAssertEqual(s.tsAccounts.entries.count, 1)
+        XCTAssertTrue(s.startFresh())
+        XCTAssertFalse(s.setup.pristine, "It replaces a setup that was used")
+        await settle()
+        XCTAssertEqual(try vault.open("tailscale.bin.newer"), data)
+        XCTAssertTrue(Store.credentialFiles.contains("tailscale.bin.newer"))
+        XCTAssertTrue(s.tsAccounts.entries.isEmpty)
+        XCTAssertTrue(store().tsAccounts.entries.isEmpty)
+        XCTAssertEqual(store().pendingErasures, [nil])
+    }
+
+    /// The sample route of a new install stays a sample over a restart, until a provider sign-in uses it: signing out
+    /// again doesn't make it one.
+    func testANewInstallsSampleRouteIsAChoiceOnceAProviderWasSignedIn() async throws {
+        let first = store()
+        XCTAssertTrue(first.setup.pristine)
+        first.update { $0.prefs.stats.toggle() }
+        await settle()
+        let second = store()
+        XCTAssertTrue(second.setup.pristine)
+        second.account("mullvad", "fixture-account")
+        second.account("mullvad", nil)
+        await settle()
+        let third = store()
+        XCTAssertFalse(third.setup.pristine)
+        XCTAssertEqual(NbSignIn.preparingFirstSetup(third.setup, noProviders: true).defaultRoute, Setup().defaultRoute)
+    }
+
+    /// A setup that is there but can't be read, or an account left from before, was someone's: no new install.
+    func testAReplacedSetupIsNoNewInstall() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        XCTAssertTrue(vault.write("accounts.bin", try JSONEncoder().encode(["mullvad": "fixture-account"])))
+        let left = store()
+        XCTAssertTrue(left.setup.pristine)
+        left.account("mullvad", nil)
+        XCTAssertFalse(left.setup.pristine)
+        await settle()
+        try Data("damaged".utf8).write(to: dir.appending(path: "setup.bin"))
+        XCTAssertFalse(store().setup.pristine)
+    }
+
+    func testUnknownFormat13DNSIsHeldWithNetbirdSupportOn() async throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let setup = Data(#"{"version":13,"prefs":{"dnsRules":[{"names":"lab.example.org","server":"192.0.2.53","via":"future"}]}}"#.utf8)
+        XCTAssertTrue(vault.write("setup.bin", setup))
+        let file = dir.appending(path: "setup.bin")
+        let bytes = try Data(contentsOf: file)
+        let launch = Store(dir: dir, vault: vault, defaults: defaults, netbirdSupported: true)
+        XCTAssertEqual(launch.setupReadBlock, .newer(format: 13))
+
+        let heldKey = key.withLock { value in let held = value; value = nil; return held }
+        let locked = Store(dir: dir, vault: Sealed(dir: dir, key: { [key] in key.withLock { $0 } }),
+                           defaults: defaults, netbirdSupported: true)
+        XCTAssertTrue(locked.isHeld)
+        key.withLock { $0 = heldKey }
+        locked.update { $0.prefs.lan.toggle() }
+        XCTAssertEqual(locked.setupReadBlock, .newer(format: 13))
+        await settle()
+        XCTAssertEqual(try Data(contentsOf: file), bytes)
+        XCTAssertFalse(exists("setup.bin.bad"))
+    }
+
+    func testReadingAnOldTailscaleAccountFileLeavesItsBytesAlone() throws {
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        let old = TsAccount(id: "abcd1234", home: Home(tailscale: true, nbPrivateKey: "fixture-legacy",
+                                                       nbDns: [.init(names: "lab.example.org", servers: [], applies: true)]))
+        let legacy = try Setup.trustedEncoder().encode(TsAccounts(entries: [old]))
+        XCTAssertTrue(vault.write("tailscale.bin", legacy))
+        let path = dir.appending(path: "tailscale.bin")
+        let bytes = try Data(contentsOf: path)
+        let s = store()
+        XCTAssertFalse(s.tsAccountsHeld)
+        XCTAssertEqual(s.tsAccounts.entries.first?.home, old.home.withoutNetbird())
+        XCTAssertEqual(try Data(contentsOf: path), bytes)
+        XCTAssertTrue(s.saveTsAccounts(.init(entries: [old])))
+        let saved = try XCTUnwrap(vault.open("tailscale.bin"))
+        let stored = try Setup.trustedDecoder().decode(TsAccounts.self, from: saved)
+        XCTAssertEqual(stored.entries.first?.home, old.home.withoutNetbird())
+    }
+
+    func testLockedAccountFileIsNeverReplacedByTheStandIn() throws {
+        let saved = store()
+        let first = TsAccount(id: "", login: "ada@example.com", network: "tailnet.example")
+        let second = TsAccount(id: "abcd1234")
+        XCTAssertTrue(saved.saveTsAccounts(.init(entries: [first, second])))
+        let bytes = try Data(contentsOf: dir.appending(path: "tailscale.bin"))
+        XCTAssertNil(bytes.range(of: Data(first.login.utf8)))
+        let savedKey = key.withLock { $0 }
+        key.withLock { $0 = nil }
+        let locked = store()
+        XCTAssertTrue(locked.tsAccountsHeld)
+        key.withLock { $0 = savedKey }
+        XCTAssertFalse(locked.saveTsAccounts(.init()))
+        locked.reloadHeld()
+        XCTAssertEqual(locked.tsAccounts.entries.map(\.id), ["", second.id])
+        XCTAssertTrue(locked.saveTsAccounts(.init(entries: [second])))
+        XCTAssertEqual(store().tsAccounts.entries.map(\.id), [second.id])
+        XCTAssertFalse(locked.saveTsAccounts(.init(entries: Array(repeating: first, count: 9))))
+    }
+
+    func testAccountEraseRequestsSurviveRelaunchAndAllSupersedesThem() {
+        let s = store()
+        s.oweErase(account: "abcd1234")
+        XCTAssertEqual(store().pendingErasures, ["abcd1234"])
+        s.oweErase(account: "")
+        XCTAssertEqual(store().pendingErasures, ["", "abcd1234"])
+        s.oweErase(account: nil)
+        s.oweErase(account: "")
+        XCTAssertEqual(store().pendingErasures, [nil])
+        s.extensionWipePending = false
+        XCTAssertTrue(store().pendingErasures.isEmpty)
+    }
+
+    func testBothAccountsSurviveEitherSideOfSetupWrite() async throws {
+        let s = store()
+        s.update { $0.home.tailscale = true; $0.localTailscaleName = "first" }
+        await settle()
+        let original = s.setup
+        let second = TsAccount(id: "abcd1234", login: "ada@example.com", network: "tailnet.example")
+        var first = TsAccount(id: ""), next = original
+        next.useAccount(second, settingAside: &first)
+        XCTAssertTrue(s.saveTsAccounts(.init(entries: [first, second])))
+        XCTAssertEqual(store().setup, original)
+        XCTAssertEqual(store().tsAccounts.entries.count, 2)
+        s.update { $0 = next }
+        await settle()
+        XCTAssertEqual(store().setup.home.tsAccount, second.id)
+        XCTAssertEqual(store().tsAccounts.entries.first?.localTailscaleName, "first")
+        s.update { $0 = original }
+        await settle()
+        XCTAssertEqual(store().setup, original)
+        XCTAssertEqual(store().tsAccounts.entries.last?.login, second.login)
+    }
+
     func testNewKeyMenuSelectionSurvivesStoreReload() async throws {
         let saved = store()
         let ivpn = NewKeyMenu.selection(for: "ivpn", in: saved)
@@ -1751,6 +1950,25 @@ final class StoreTests: XCTestCase {
         } else {
             XCTFail("The applied setup must remain available for takeover")
         }
+    }
+
+    /// The app's own way into each exit stays with the record of what runs: without it the next start of the app builds
+    /// another configuration than the one that runs, and restarts the engine. Read as JSON: a record is what is on disk.
+    func testTheRecordOfWhatRunsKeepsTheAppsWayIn() async throws {
+        func object(_ s: Running.State) throws -> [String: Any] {
+            try XCTUnwrap(JSONSerialization.jsonObject(with: Setup.trustedEncoder().encode(s)) as? [String: Any])
+        }
+        let first = store()
+        first.update { $0.home.tailscale = true }
+        let vault = Sealed(dir: dir, key: { [key] in key.withLock { $0 } })
+        var written = try object(.init(setup: first.setup, links: [:]))
+        written["probe"] = ["port": 23456, "password": "p"]
+        let record = try Setup.trustedDecoder().decode(Running.State.self, from: JSONSerialization.data(withJSONObject: written))
+        Running.save(record, store: first, vault: vault)
+        let running = await Running.load(store: first, vault: vault)
+        let probe = try object(XCTUnwrap(running))["probe"] as? [String: Any]
+        XCTAssertEqual(probe?["port"] as? Int, 23456)
+        XCTAssertEqual(probe?["password"] as? String, "p")
     }
 
     func testNamedTailscaleSetupIsRefusedByThePreviousBuildAndRoundTrips() throws {
@@ -3678,6 +3896,21 @@ final class StoreTests: XCTestCase {
         XCTAssertEqual(reopened.catalogDate("proton"), 1_785_990_858)
     }
 
+    func testARestoreThatChangesMullvadsOptionsDropsItsCountryList() async {
+        func options(_ values: [String: String]) -> Setup { var s = Setup(); s.opts["mullvad"] = values; return s }
+        XCTAssertFalse(Mullvad.countriesChanged(Setup(), options(["owned": "off", "disguise": "off", "protect": "on"])))
+        for changed in [options(["owned": "on"]), options(["disguise": "shadowsocks"])] {
+            XCTAssertTrue(Mullvad.countriesChanged(Setup(), changed))
+            XCTAssertTrue(Mullvad.countriesChanged(changed, Setup()))
+        }
+        let s = store()
+        s.countries("mullvad", [Country(id: 1, name: "Sweden", code: "SE", serverCount: 1, cities: [])], published: 5)
+        s.forgetCountries("mullvad")
+        await settle()
+        XCTAssertEqual(s.countries("mullvad"), [])
+        XCTAssertFalse(s.countriesFresh("mullvad"))
+    }
+
     /// A plain file another process planted is never read as the list; the list is fetched again instead.
     func testAPlantedCountryListIsNotOffered() async throws {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -4434,6 +4667,44 @@ final class StoreTests: XCTestCase {
         XCTAssertTrue(reopened.setup.tailscaleConfigured, "The ongoing logout can still see that Tailscale was configured")
     }
 
+    func testASignOutThatLeftTheVPNOnIsOwedAfterAQuit() {
+        defaults.set("a1", forKey: "tailscaleRetiring")
+        let s = store()
+        XCTAssertTrue(s.extensionWipePending, "every start erases first")
+        XCTAssertEqual(s.pendingErasures, ["a1"])
+        s.extensionWipePending = false
+        XCTAssertFalse(store().extensionWipePending, "owed once")
+    }
+
+    func testARetiringErasureDoesNotHoldBackTheEngine() {
+        let s = store()
+        s.oweErase(account: "a1")
+        XCTAssertTrue(s.retireErase(account: "a1"))
+        XCTAssertFalse(s.extensionWipePending, "an owed erase stops every reload, also the one without the account")
+        XCTAssertEqual(s.retiringErase, "a1")
+        XCTAssertEqual(store().pendingErasures, ["a1"], "a quit meanwhile")
+
+        let done = store()
+        done.extensionWipePending = false
+        done.oweErase(account: "")
+        XCTAssertTrue(done.retireErase(account: ""), "the first account has no id")
+        done.endRetiring()
+        XCTAssertNil(done.retiringErase)
+        XCTAssertFalse(store().extensionWipePending)
+    }
+
+    func testAnotherOwedErasureIsNeverRetired() {
+        for other in ["a2", nil] as [String?] {
+            let s = store()
+            s.oweErase(account: "a1")
+            s.oweErase(account: other)
+            XCTAssertFalse(s.retireErase(account: "a1"))
+            XCTAssertTrue(s.extensionWipePending)
+            XCTAssertNil(s.retiringErase)
+            s.extensionWipePending = false
+        }
+    }
+
     func testTailscaleSignOutQueuesCredentialClearBeforeLogout() throws {
         // The host-less target cannot instantiate the app model or talk to the VPN.
         let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
@@ -4522,6 +4793,26 @@ final class StoreTests: XCTestCase {
             XCTAssertEqual(loggedOut, false)
             XCTAssertTrue(erased)
         }
+    }
+
+    /// The server's answer to a NetBird sign-out decides what is forgotten here: a quit waits for it as for the others.
+    func testAQuitWaitsForANetbirdSignOut() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .appending(path: "App/AppModel.swift")
+        let source = try String(contentsOf: file, encoding: .utf8)
+        func code(_ start: String) throws -> Substring {
+            let from = try XCTUnwrap(source.range(of: start)).upperBound
+            return source[from..<(try XCTUnwrap(source.range(of: "\n    }\n", range: from..<source.endIndex)).lowerBound)]
+        }
+        let settle = try code("func settleSignOuts() async {")
+        XCTAssertTrue(settle.contains("await netbirdSignOutTask?.value"))
+        for other in ["Array(signOutTasks.values)", "await tailscaleSignOutTask?.value", "await signOutAllTask?.value"] {
+            XCTAssertTrue(settle.contains(other), other)
+        }
+        let signOut = try code("func signOutNetbird() async {")
+        XCTAssertTrue(signOut.contains("netbirdSignOutTask == nil else { return }"), "a second click never replaces the one waited for")
+        XCTAssertTrue(signOut.contains("defer { netbirdSignOutTask = nil }"))
+        XCTAssertTrue(signOut.contains("netbirdSignOutTask = task\n        await task.value"))
     }
 
     func testSignOutAllQueuesRemovalBeforeWaitsAndJoinsQuitDrain() throws {
@@ -5299,6 +5590,9 @@ final class StoreTests: XCTestCase {
     func testCleanupWaitsForSuccessfulRetryAndItsOwnFile() async throws {
         let s = store()
         let clipboard = Mutex("secret")
+        // A setup in use: the first sign-in on a new one writes the setup as well.
+        s.update { $0.defaultRoute = DIRECT }
+        await settle()
         try readOnly(true)
         s.update { $0.home.tsAuthKey = "secret" }
         s.afterSave("setup") { clipboard.withLock { value in if clipboardContains(value, secret: "secret") { value = "" } } }

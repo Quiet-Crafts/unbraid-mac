@@ -19,7 +19,7 @@ final class CommandXPC: NSObject, NSXPCListenerDelegate, @unchecked Sendable {
 
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
         c.setCodeSigningRequirement(AppGroup.appRequirement)
-        c.exportedInterface = NSXPCInterface(with: CommandXPCProtocol.self)
+        c.exportedInterface = CommandInterface.make()
         c.remoteObjectInterface = NSXPCInterface(with: EngineEventsProtocol.self)
         let session = CommandSession(events: c.remoteObjectProxy as? EngineEventsProtocol, uid: c.effectiveUserIdentifier)
         session.connection = c
@@ -43,9 +43,18 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
     private var events: EngineEventsProtocol?
     private var closers: [@Sendable () -> Void] = []
     private var closed = false
+    /// Whether this connection has its closer for the Wi-Fi it vouches for. Under `lock`.
+    private var vouched = false
+    /// This connection's hold on the way in, if it opened one. Under `lock`.
+    private var inboundHold: Inbound.Held.Hold?
+    /// The send this connection asked for, and whether it has cancelled it: a Cancel reaches only its own send. Under `lock`.
+    private var fileSend: (job: Taildrop.SendJob?, cancelled: Bool) = (nil, false)
     private enum PingState: Equatable { case unused, running(UUID), stopped }
     private var pingState = PingState.unused
+    private var netbirdPinging = false
+    private var netbirdSignIn: UUID?
     private let pingID = UUID()
+    private let letOutID = UUID()
     /// Ended from here for a stale stream or a change that got no answer in time (see `change`).
     weak var connection: NSXPCConnection?
     /// The user whose app this is: the owner of what it stages, and the only one served while their engine runs.
@@ -94,12 +103,13 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
     fileprivate var isOpen: Bool { lock.withLock { !closed } }
 
     func close() {
-        let (all, ping) = lock.withLock {
-            defer { closers = []; closed = true; events = nil; pingState = .stopped }
-            if case .running = pingState { return (closers, true) }
-            return (closers, false)
+        let (all, ping, signIn) = lock.withLock {
+            defer { closers = []; closed = true; events = nil; pingState = .stopped; netbirdSignIn = nil }
+            if case .running = pingState { return (closers, true, netbirdSignIn) }
+            return (closers, false, netbirdSignIn)
         }
         if ping { PacketTunnelProvider.pings.stop(pingID) }
+        if let signIn { NetbirdHost.cancel(signIn) }
         // Callbacks only hand values over: closing a stream from inside one of its callbacks would wait for itself.
         for c in all { Self.queue.async(execute: c) }
     }
@@ -119,14 +129,24 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
     }
 
     func stageConfig(_ json: String, search: String?, persist: Bool, setup: String, reply: @escaping ([String: String]) -> Void) {
+        stage(json, back: nil, search: search, persist: persist, setup: setup, reply: reply)
+    }
+
+    func stageConfig(_ json: String, back: String, search: String?, persist: Bool, setup: String, reply: @escaping ([String: String]) -> Void) {
+        stage(json, back: back, search: search, persist: persist, setup: setup, reply: reply)
+    }
+
+    private func stage(_ json: String, back: String?, search: String?, persist: Bool, setup: String, reply: @escaping ([String: String]) -> Void) {
         nonisolated(unsafe) let reply = reply
         let uid = self.uid, epoch = Staging.shared.epoch(for: uid)
         Self.queue.async {
             // Another user's running engine is theirs to change (checked again where the reload runs).
             guard Ownership.mayStage(uid, running: PacketTunnelProvider.owner) else { return reply(["error": Ownership.otherUser, "foreign": "1"]) }
             guard let checked = Self.check(json, search: search, reply) else { return }
+            var without: String?
+            if let back { without = Self.check(back, search: search, reply); if without == nil { return } }
             // Kept by the process, not this connection: the app closes it as soon as it has the token.
-            guard let staged = try? Staging.shared.stage(checked, search: search, persist: persist, setup: SetupStamp.valid(setup) ? setup : nil, uid: uid, epoch: epoch) else {
+            guard let staged = try? Staging.shared.stage(checked, search: search, persist: persist, setup: SetupStamp.valid(setup) ? setup : nil, back: without, uid: uid, epoch: epoch) else {
                 return reply(["error": "Could not stage the configuration"])
             }
             reply(["token": staged.token, "revision": staged.revision])
@@ -213,28 +233,38 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
         reply(Ownership.mayStage(uid, running: PacketTunnelProvider.owner) ? [:] : ["foreign": "1"])
     }
 
-    func resetUnusedIdentity(_ engine: Int, before deadline: UInt64, reply: @escaping ([String: String]) -> Void) {
+    func resetUnusedIdentity(_ engine: Int, account: String, before deadline: UInt64, reply: @escaping ([String: String]) -> Void) {
         nonisolated(unsafe) let reply = reply
         let uid = self.uid, epoch = Staging.shared.epoch(for: uid)
         Self.queue.async {
-            let done = PacketTunnelProvider.resetUnusedIdentity(uid, engine: engine, epoch: epoch, before: deadline)
+            let done = (account.isEmpty || ConfigVet.validAccount(account)) && PacketTunnelProvider.resetUnusedIdentity(uid, account: account, engine: engine, epoch: epoch, before: deadline)
             reply(["result": done ? "ok" : "refused"])
         }
     }
 
-    func authorizeReset(reply: @escaping ([String: String]) -> Void) {
+    func selectSharingAccount(_ account: String, reply: @escaping ([String: String]) -> Void) {
+        guard account.isEmpty || ConfigVet.validAccount(account) else { return reply([:]) }
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async {
+            reply(["result": PacketTunnelProvider.selectSharingAccount(uid, account: account) ? "ok" : "failed"])
+        }
+    }
+
+    func authorizeReset(_ account: String, reply: @escaping ([String: String]) -> Void) {
+        guard account == "*" || account.isEmpty || ConfigVet.validAccount(account) else { return reply([:]) }
         nonisolated(unsafe) let reply = reply
         let uid = self.uid, epoch = Staging.shared.epoch(for: uid)
         Self.queue.async {
             // While another user's engine runs, this user's own identity is all a reset may remove: done here, without a
             // token in the pool or a message to their tunnel.
-            switch Result(catching: { try PacketTunnelProvider.resetIdentity(uid) }) {
+            switch Result(catching: { try PacketTunnelProvider.resetIdentity(uid, account: account == "*" ? nil : account) }) {
             case .success(true): return reply(["done": "1"])
             case .success(false): break
             case .failure: return reply([:])
             }
             // What it may remove is decided when it runs, against whoever owns the engine and the sealed copy then.
-            guard let t = try? Staging.shared.stage("", persist: false, uid: uid, epoch: epoch, for: .reset) else { return reply([:]) }
+            guard let t = try? Staging.shared.stage(account, persist: false, uid: uid, epoch: epoch, for: .reset) else { return reply([:]) }
             reply(["token": t.token])
         }
     }
@@ -343,18 +373,149 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
         reply()
     }
 
+    func netbirdStatus(reply: @escaping (Data?) -> Void) {
+        let asked = PacketTunnelProvider.subscription
+        guard asked.owner == uid, isOpen else { return reply(nil) }
+        nonisolated(unsafe) let reply = reply
+        Self.queue.async {
+            let status = PacketTunnelProvider.withNetbirdEngine(asked.engine, for: self.uid) {
+                self.isOpen ? Data(LibboxNetbirdStatus().utf8) : nil
+            }
+            reply(status)
+        }
+    }
+
+    func netbirdPing(_ address: String, timeoutMs: Int32, reply: @escaping (NSNumber?) -> Void) {
+        let asked = PacketTunnelProvider.subscription
+        guard asked.owner == uid, NetbirdRequest.canPing(address, timeoutMs: timeoutMs) else { return reply(nil) }
+        let deadline = DispatchTime.now().uptimeNanoseconds + UInt64(timeoutMs) * 1_000_000
+        guard lock.withLock({
+            guard !closed, !netbirdPinging else { return false }
+            netbirdPinging = true
+            return true
+        }) else { return reply(nil) }
+        nonisolated(unsafe) let reply = reply
+        Self.queue.async {
+            let ms = PacketTunnelProvider.withNetbirdEngine(asked.engine, for: self.uid) {
+                let now = DispatchTime.now().uptimeNanoseconds
+                guard self.isOpen, now < deadline else { return nil as NSNumber? }
+                return NetbirdHost.ping(address, timeoutMs: Int32((deadline - now + 999_999) / 1_000_000))
+            }
+            self.lock.withLock { self.netbirdPinging = false }
+            reply(self.isOpen ? ms : nil)
+        }
+    }
+
+    // Account requests use the supplied key and need no engine. A running engine still reserves these calls for its user.
+    private var mayManageNetbird: Bool { Ownership.mayStage(uid, running: PacketTunnelProvider.owner) }
+
+    func startNetbirdSignIn(_ url: String, privateKey: String, hostname: String, reply: @escaping (Bool) -> Void) {
+        guard mayManageNetbird, let server = NetbirdRequest.server(url), NetbirdRequest.validKey(privateKey) else { return reply(false) }
+        let id = UUID()
+        let attempt = lock.withLock {
+            guard !closed, netbirdSignIn == nil, events != nil,
+                  let attempt = NetbirdHost.begin(id, page: { [weak self] in self?.sendNetbirdSignIn($0, id: id) })
+            else { return nil as NetbirdHost.SignIn? }
+            netbirdSignIn = id
+            return attempt
+        }
+        guard let attempt else { return reply(false) }
+        reply(true)
+        Self.queue.async {
+            let result = attempt.run(server, key: privateKey, hostname: hostname) {
+                self.mayManageNetbird && self.lock.withLock { self.netbirdSignIn == id }
+            }
+            self.sendNetbirdSignIn(result, id: id, finished: true)
+        }
+    }
+
+    private func sendNetbirdSignIn(_ event: NetbirdSignInWire, id: UUID, finished: Bool = false) {
+        guard let data = try? JSONEncoder().encode(event) else { return }
+        lock.withLock {
+            guard netbirdSignIn == id else { return }
+            if finished { netbirdSignIn = nil }
+            if mayManageNetbird { events?.netbirdSignIn?(data) }
+        }
+    }
+
+    func cancelNetbirdSignIn(reply: @escaping () -> Void) {
+        let id = lock.withLock { defer { netbirdSignIn = nil }; return netbirdSignIn }
+        if let id { NetbirdHost.cancel(id) }
+        reply()
+    }
+
+    func netbirdSignOut(_ url: String, privateKey: String, reply: @escaping (Bool) -> Void) {
+        guard mayManageNetbird, isOpen, let server = NetbirdRequest.server(url), NetbirdRequest.validKey(privateKey) else { return reply(false) }
+        let answer = Once(reply)
+        Self.queue.async {
+            guard self.mayManageNetbird, self.isOpen else { return answer.finish(false) }
+            let signedOut = NetbirdHost.signOut(server, key: privateKey)
+            answer.finish(signedOut && self.mayManageNetbird && self.isOpen)
+        }
+    }
+
     func stunTest(_ server: String, outboundTag: String, reply: @escaping (Bool) -> Void) {
         let answer = Once(reply)
         Self.queue.async {
             // As for statistics: the answer counts only if it came from the very engine that was theirs when asked.
             let asked = PacketTunnelProvider.subscription
-            guard asked.owner == self.uid, let session = try? LibboxNewStandaloneCommandClient()?.startSTUNTest(
+            guard asked.owner == self.uid, let client = LibboxNewStandaloneCommandClient() else { return answer.finish(false) }
+            guard let session = try? client.startSTUNTest(
                 server, outboundTag: outboundTag, handler: STUNRelay(answer, still: { PacketTunnelProvider.subscription == asked })) else {
+                try? client.disconnect()
                 return answer.finish(false)
             }
-            let box = Unchecked(value: session)
-            self.adopt { _ = try? box.value.close() }
+            // The client holds its engine context until it is disconnected: it goes with the session.
+            let box = Unchecked(value: (session, client))
+            self.adopt { _ = try? box.value.0.close(); try? box.value.1.disconnect() }
         }
+    }
+
+    func inbound(reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async {
+            let record = InboundHost.record(uid)
+            var out = ["on": record == nil ? "0" : "1"]
+            out["address"] = record?.address
+            reply(out)
+        }
+    }
+
+    /// Off runs here, on XPC's queue: it waits behind nothing.
+    func setInbound(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = on ? InboundHost.turnOn(uid, at: at) : InboundHost.turnOff(uid, at: at)
+        reply(["result": done ? "ok" : "failed"])
+        TailscaleWatch.refresh()
+    }
+
+    func openInbound(_ request: Data, reply: @escaping (Bool) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async {
+            guard self.isOpen, let asked = try? JSONDecoder().decode(Inbound.Open.self, from: request),
+                  let hold = PacketTunnelProvider.openInbound(asked, for: uid) else { return reply(false) }
+            self.lock.withLock { self.inboundHold = hold }
+            // Closed with this connection; at once if it ended meanwhile.
+            self.adopt { PacketTunnelProvider.inboundSessionEnded(hold) }
+            reply(true)
+        }
+    }
+
+    func letOut(reply: @escaping (Bool) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid, id = letOutID
+        Self.queue.async {
+            guard self.isOpen, PacketTunnelProvider.letOut(id, for: uid) else { return reply(false) }
+            // Ends with this connection; at once if it ended meanwhile.
+            self.adopt { PacketTunnelProvider.letOutEnds(id) }
+            reply(true)
+        }
+    }
+
+    func quitInbound(reply: @escaping () -> Void) {
+        if let hold = lock.withLock({ inboundHold }) { InboundHost.quits(hold) }
+        reply()
     }
 
     /// Logging out asks the control server, which can take long: it isn't held against stops (Disconnect would wait for
@@ -362,10 +523,137 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
     /// the engine hasn't answered within 8 seconds is cancelled, so it ends before a start waiting for it gives up (10
     /// seconds) and doesn't keep an engine being stopped waiting as long; the app then gets no answer, as it may still
     /// have been made in part.
+    func files(reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(["on": TaildropHost.choices.isOn(uid) ? "1" : "0"]) }
+    }
+
+    /// Off runs here, on XPC's queue: it waits behind nothing.
+    func setFiles(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = on ? TaildropHost.turnOn(uid, at: at) : TaildropHost.turnOff(uid, at: at)
+        reply(["result": done ? "ok" : "failed"])
+        TailscaleWatch.refresh()
+    }
+
+    func nextFile(_ skip: [String], reply: @escaping (FileHandle?, [String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async {
+            let (file, info) = TaildropHost.next(uid, skip: Set(skip.prefix(256)))
+            reply(file, info)
+        }
+    }
+
+    func fileSaved(_ id: String, reply: @escaping (Bool) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(TaildropHost.saved(uid, id: id)) }
+    }
+
+    func exitNode(reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(["on": ExitNodeHost.choices.isOn(uid) ? "1" : "0"]) }
+    }
+
+    func serveList(_ account: String, reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(ServeHost.rows(uid, account: account)) }
+    }
+
+    func serveCheck(_ account: String, target: Int, reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(ServeHost.encoded(ServeHost.check(uid, account: account, target: target))) }
+    }
+
+    func serveAdd(_ account: String, target: Int, web: Bool, shown: String, at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = PacketTunnelProvider.editServe(uid) {
+            ServeHost.add(uid, account: account, target: target, web: web, shown: shown, at: at)
+        }
+        reply(["result": done ? "ok" : "failed"])
+    }
+
+    func serveChange(_ account: String, entry: Data, action: String, at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = PacketTunnelProvider.editServe(uid) {
+            ServeHost.change(uid, account: account, entry: entry, action: action, at: at)
+        }
+        reply(["result": done ? "ok" : "failed"])
+    }
+
+    func localNetworks(reply: @escaping ([String: String]) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        Self.queue.async { reply(NetworksHost.rows(uid)) }
+    }
+
+    func setLocalNetworks(_ networks: [String: String], at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = networks.isEmpty ? NetworksHost.turnOff(uid, at: at) : NetworksHost.set(uid, networks, at: at)
+        reply(["result": done ? "ok" : "failed"])
+        TailscaleWatch.refresh()
+    }
+
+    /// Off runs here, on XPC's queue: it waits behind nothing.
+    func setExitNode(_ on: Bool, at: UInt64, reply: @escaping ([String: String]) -> Void) {
+        let done = on ? ExitNodeHost.turnOn(uid, at: at) : ExitNodeHost.turnOff(uid, at: at)
+        reply(["result": done ? "ok" : "failed"])
+        TailscaleWatch.refresh()
+    }
+
+    func sendFiles(_ files: [FileHandle], names: [String], sizes: [Int64], peer: String, reply: @escaping (String) -> Void) {
+        nonisolated(unsafe) let reply = reply
+        let uid = self.uid
+        guard files.count == names.count, files.count == sizes.count, peer.utf8.count <= 128 else {
+            return reply(Taildrop.SendRefusal.badFiles.rawValue)
+        }
+        let chosen = zip(files, zip(names, sizes)).map { Taildrop.SendFile(handle: $0, name: $1.0, size: $1.1) }
+        let report: @Sendable (Taildrop.SendState) -> Void = { [weak self] state in
+            guard let data = try? JSONEncoder().encode(state) else { return }
+            self?.tell { $0.fileSend?(data) }
+        }
+        Self.queue.async {
+            switch TaildropHost.send(uid, peer: peer, files: chosen, report: report) {
+            case .failure(let why): reply(why.rawValue)
+            case .success(let job):
+                // A connection already closed cancels it before it starts; it still runs, to close its files.
+                let asked = self.lock.withLock { self.fileSend.job = job; return self.fileSend.cancelled }
+                if !self.adopt({ job.cancel() }) || asked { job.cancel() }
+                reply("ok")
+                job.start()
+            }
+        }
+    }
+
+    /// The end of a send is told even when the engine it ran through is gone: it is this user's own.
+    private func tell(_ f: (EngineEventsProtocol) -> Void) {
+        if let e = lock.withLock({ closed ? nil : events }) { f(e) }
+    }
+
+    func cancelFileSend(reply: @escaping (Bool) -> Void) {
+        lock.withLock { fileSend.cancelled = true; return fileSend.job }?.cancel()
+        reply(true)
+    }
+
+    func releaseMemory(reply: @escaping (Bool) -> Void) {
+        let answer = Once(reply)
+        guard owns else { return answer.finish(false) }
+        Self.queue.async { LibboxReleaseMemory(); answer.finish(true) }
+    }
+
     func tailscaleLogout(_ endpointTag: String, reply: @escaping (Bool) -> Void) {
         change(reply) { engine, client in
             PacketTunnelProvider.loggingOut {
                 guard PacketTunnelProvider.engine == engine && self.owns else { return false }
+                // The node goes, and what was saved for it with it.
+                // The record first, so an opening beside this finds none or is shut by the close.
+                InboundHost.remove(self.uid)
+                InboundHost.close()
+                TaildropHost.turnOff(self.uid)
+                ExitNodeHost.turnOff(self.uid)
+                NetworksHost.turnOff(self.uid)
+                ServeHost.turnOff(self.uid)
                 let box = Unchecked(value: client)
                 return Deadline.run(8, cancel: { try? box.value.disconnect() }) { (try? client.tailscaleLogout(endpointTag)) != nil }
             }
@@ -374,6 +662,25 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
 
     /// The exit node is the engine's own setting, changed at once: made with engine work held, so it reaches exactly the
     /// engine it was asked of.
+    func wifiEpoch(reply: @escaping (Int) -> Void) {
+        reply(owns ? PacketTunnelProvider.wifiTrust.epoch : 0)
+    }
+
+    func vouchWifi(_ epoch: Int, home: String, interface: String, trusted: Bool, reply: @escaping (Bool) -> Void) {
+        guard owns else { return reply(false) }
+        let holds = PacketTunnelProvider.wifiTrust.vouch(epoch: epoch, home: home, interface: interface, trusted: trusted, by: pingID)
+        // The app gone (quit, crashed, or this connection closed) takes its word back: one closer for the connection.
+        let app = pingID
+        if lock.withLock({ defer { vouched = true }; return !vouched }) {
+            adopt { PacketTunnelProvider.wifiTrust.gone(app) }
+        } else if !isOpen {
+            PacketTunnelProvider.wifiTrust.gone(app)
+        }
+        let uid = self.uid
+        nonisolated(unsafe) let reply = reply
+        Self.queue.async { reply(holds && PacketTunnelProvider.goesByWifi(for: uid)) }
+    }
+
     func setTailscaleExitNode(_ endpointTag: String, stableID: String, reply: @escaping (Bool) -> Void) {
         let uid = self.uid
         change(reply) { engine, client in
@@ -399,6 +706,7 @@ private final class CommandSession: NSObject, CommandXPCProtocol, @unchecked Sen
         let engine = PacketTunnelProvider.engine
         Self.tailscale.async {
             guard self.isOpen, let client = LibboxNewStandaloneCommandClient() else { return reply(false) }
+            defer { try? client.disconnect() }
             if let answer = f(engine, client) { return reply(answer) }
             // Cut off: the app gets no answer (nil), never a refusal, as the change may still be made. The connection is
             // ended first, so the reply every call is owed goes nowhere.
@@ -424,12 +732,12 @@ private final class StatsRelay: NSObject, LibboxCommandClientHandlerProtocol, @u
     private weak var session: CommandSession?
     private let engine: Int
     /// The websites whose traffic statistics count apart (see `subscribeStats`).
-    private let sites: [String]
+    private let sites: Set<String>
     private let rules: EngineWire.StatsRules
     private let output: EngineOutput
 
     init(_ session: CommandSession, engine: Int, sites: [String], rules: EngineWire.StatsRules, output: EngineOutput) {
-        self.session = session; self.engine = engine; self.sites = sites; self.rules = rules; self.output = output
+        self.session = session; self.engine = engine; self.sites = Set(sites); self.rules = rules; self.output = output
     }
 
     func write(_ events: LibboxConnectionEvents?) {
@@ -453,7 +761,10 @@ private final class StatsRelay: NSObject, LibboxCommandClientHandlerProtocol, @u
                 #endif
                 return EngineWire.Connection(up: c.uplinkTotal, down: c.downlinkTotal, path: c.processInfo?.processPath ?? "",
                                              chain: Self.strings(c.chain()), inbound: c.inbound, createdAt: c.createdAt,
-                                             closedAt: c.closedAt, site: match.site, dnsRule: match.rule, trace: trace)
+                                             closedAt: c.closedAt, site: match.site, dnsRule: match.rule,
+                                             byAddress: c.rule.hasPrefix("ip_cidr") || c.inbound != "probe"
+                                                 && rules.tailnetOverlap(rule: c.rule, host: SiteMatch.name(domain: c.domain, destination: c.destination)) ? true : nil,
+                                             user: c.inbound == "probe" ? c.user : nil, trace: trace)
             }
             list.append(EngineWire.Event(kind: kind, id: e.id_, deltaUp: e.uplinkDelta, deltaDown: e.downlinkDelta, connection: connection))
         }
@@ -553,6 +864,17 @@ fileprivate final class TailscaleRelay: NSObject, LibboxTailscaleStatusHandlerPr
         guard let b = base else { return false }
         var update = b.status
         update.sealed = PacketTunnelProvider.runningEngine == engine ? Platform.sealedIdentity(for: uid, engine: engine, node: b.node) : nil
+        if let sealed = update.sealed, let node = InboundHost.node(uid, engine: engine) { InboundHost.noting(node, identity: sealed.id) }
+        if let sealed = update.sealed { TaildropHost.noting(uid, identity: sealed.id) }
+        if let sealed = update.sealed { ExitNodeHost.noting(uid, identity: sealed.id) }
+        if let sealed = update.sealed { NetworksHost.noting(uid, identity: sealed.id) }
+        if let sealed = update.sealed { ServeHost.noting(uid, identity: sealed.id) }
+        update.networks = NetworksHost.states(uid)
+        update.filesOn = TaildropHost.choices.isOn(uid)
+        update.exitNodeOn = ExitNodeHost.choices.isOn(uid)
+        let record = InboundHost.record(uid)
+        update.inboundOn = record != nil
+        update.inboundAddress = record?.address
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         guard let data = try? encoder.encode(update) else { return false }
@@ -601,7 +923,8 @@ fileprivate final class TailscaleRelay: NSObject, LibboxTailscaleStatusHandlerPr
         var addresses: [String] = []
         if let ips = p.tailscaleIPs() { while ips.hasNext() { addresses.append(ips.next()) } }
         return .init(id: p.stableID, host: p.hostName, dns: p.dnsName, os: p.os, ips: addresses, online: p.online,
-                     lastSeen: p.lastSeen, exitOption: p.exitNodeOption, exit: p.exitNode, sharee: p.shareeNode)
+                     lastSeen: p.lastSeen, exitOption: p.exitNodeOption, exit: p.exitNode, sharee: p.shareeNode,
+                     canReceiveFiles: p.canReceiveFiles, keyExpiry: p.keyExpiry, expired: p.expired)
     }
 
     func onStatusUpdate(_ status: LibboxTailscaleStatusUpdate?) {
@@ -618,10 +941,13 @@ fileprivate final class TailscaleRelay: NSObject, LibboxTailscaleStatusHandlerPr
         if let transition = Log.tailscaleBackendTransition(from: base?.status.backendState, to: ep.backendState) {
             Log.info("tailscale: backend state", facts: transition)
         }
+        var login: String?
         var groups: [EngineWire.DeviceGroup] = []
         if let owners = ep.userGroups() {
             while owners.hasNext() {
-                guard let owner = owners.next(), let peers = owner.peers() else { continue }
+                guard let owner = owners.next() else { continue }
+                if ep.selfUserID != 0, owner.userID == ep.selfUserID { login = owner.loginName }
+                guard let peers = owner.peers() else { continue }
                 var members: [EngineWire.DevicePeer] = []
                 while peers.hasNext() {
                     if let p = peers.next() { members.append(Self.peer(p)) }
@@ -629,11 +955,16 @@ fileprivate final class TailscaleRelay: NSObject, LibboxTailscaleStatusHandlerPr
                 groups.append(.init(login: owner.loginName, display: owner.displayName, peers: members))
             }
         }
-        let snapshot = EngineWire.DeviceSnapshot(state: ep.backendState, me: ep.self_.map(Self.peer), groups: groups, network: ep.networkName)
+        let snapshot = EngineWire.DeviceSnapshot(state: ep.backendState, me: ep.self_.map(Self.peer), groups: groups, network: ep.networkName, login: login)
         let exit = ep.exitNode?.stableID ?? ""
         let status = EngineWire.Tailscale(authURL: ep.authURL.isEmpty ? nil : ep.authURL, backendState: ep.backendState, suffix: ep.magicDNSSuffix,
-                                          nodes: snapshot.nodes, exitNode: exit.isEmpty ? nil : exit)
-        base = (status, snapshot.me?.id ?? "")
+                                          nodes: snapshot.nodes, exitNode: exit.isEmpty ? nil : exit,
+                                          canShareFiles: ep.backendState == "Running" ? ep.canShareFiles : nil,
+                                          exitNodeApproved: ep.backendState == "Running" ? snapshot.me?.exitOption : nil)
+        InboundHost.report(snapshot.me.map { InboundHost.Node(uid: uid, engine: engine, stableID: $0.id, userID: ep.selfUserID, addresses: $0.ips) })
+        var told = status
+        told.inbound = ep.inbound == 0 ? nil : Int(ep.inbound)
+        base = (told, snapshot.me?.id ?? "")
         if sendStatus() { sendDevices(snapshot.devices) }
     }
 }

@@ -2,9 +2,9 @@ import Foundation
 import Network
 
 /// The app's own connections out through one chosen exit: the engine's loopback `mixed` inbound (`Compiler.probeTag`)
-/// takes an HTTP CONNECT or a SOCKS5 login whose user name is the exit's tunnel tag and whose password is random per
-/// engine start (`Connection.probe`), then dials the target through that tunnel. TLS stays end to end, checked against
-/// the system's certificates and the host name. Probe.kt, ported.
+/// takes an HTTP CONNECT or a SOCKS5 login whose user name is the exit's tunnel tag (or tag/route for a leg on a shared
+/// tunnel) and whose password is random per engine start (`Connection.probe`), then dials the target through that
+/// tunnel. TLS stays end to end, checked against the system's certificates and the host name. Probe.kt, ported.
 nonisolated enum Probe {
     /// Loopback port and password of the engine's `probe` inbound.
     typealias Endpoint = (port: Int, password: String)

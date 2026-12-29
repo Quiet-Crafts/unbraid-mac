@@ -1011,6 +1011,23 @@ final class SnapshotTests: XCTestCase {
         XCTAssertEqual(ok(online: true, used: "n1", state: "Stopped"), false)
     }
 
+    /// Tailscale has told its devices and the exit isn't one of them: not working, as the route's page says.
+    func testAWithdrawnTailscaleExitIsNotWorking() {
+        func ok(_ ip: String, listed: Bool = true, state: String = "Running") -> Bool? {
+            let s = Setup(routes: [nl, Route(id: "ts", tsExit: ip, tsName: "exit")], defaultRoute: "nl", apps: ["com.a": "ts"])
+            let other = RouteHealth.ExitDevice(name: "other", ip: "100.64.0.8", online: true, id: "n2")
+            return Snapshot.make(phase: .on, since: nil, pausedUntil: nil, failed: false, edited: s, running: s, exits: 2, week: [],
+                                 answering: ["nl"], tsState: state, tsExit: ("n2", [other]), tsListed: listed).routes.first { $0.id == "ts" }?.ok
+        }
+        XCTAssertEqual(ok("100.64.0.9"), false)
+        XCTAssertEqual(ok("fd7a:115c:a1e0::9"), false)
+        // Not known: the devices not told yet, Tailscale starting, or an exit typed by name.
+        XCTAssertNil(ok("100.64.0.9", listed: false))
+        XCTAssertNil(ok("100.64.0.9", state: "Starting"))
+        XCTAssertNil(ok("exit-by-name"))
+        XCTAssertEqual(ok("100.64.0.8"), true)
+    }
+
     /// Settings that won't open ride in the snapshot; an older snapshot without the fields still reads.
     func testHeldSettingsInTheSnapshot() throws {
         let s = Setup(routes: [nl], defaultRoute: "nl")

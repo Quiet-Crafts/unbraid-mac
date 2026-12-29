@@ -12,6 +12,8 @@ struct LocalNamesEditSheet: View {
     var report: TsDns? = nil
     var useTailnetRules = false
     var hasDefaultTunnel = false
+    var netbirdStatus: NbStatus? = nil
+    var netbirdSupported = Setup.netbirdSupported
 
     @State private var confirmingDelete = false
     @State private var deleteError: String?
@@ -19,7 +21,7 @@ struct LocalNamesEditSheet: View {
     private var text: LocalNamesEditorText {
         LocalNamesEditorText(draft: draft, before: before, rules: rules, setup: setup, phase: phase,
                              tailscaleStatus: tailscaleStatus, report: report, useTailnetRules: useTailnetRules,
-                             hasDefaultTunnel: hasDefaultTunnel)
+                             hasDefaultTunnel: hasDefaultTunnel, netbirdStatus: netbirdStatus, netbirdSupported: netbirdSupported)
     }
 
     var body: some View {
@@ -69,10 +71,17 @@ struct LocalNamesEditSheet: View {
         .padding(.horizontal, 20).padding(.top, 20)
         .frame(width: 480)
         .alert("Delete your rule for \(before?.names ?? "")?", isPresented: $confirmingDelete) {
-            Button("Cancel", role: .cancel) {}
+            if netbirdSupported {
+                Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            } else {
+                Button("Cancel", role: .cancel) {}
+            }
             Button("Delete", role: .destructive, action: confirmDelete)
         } message: {
             if let warning = text.deleteWarning { Text(warning) }
+        }
+        .onChange(of: deleteError ?? text.saveError ?? text.serverError ?? text.nameError) { _, error in
+            if netbirdSupported, let error { AccessibilityNotification.Announcement(error).post() }
         }
     }
 
