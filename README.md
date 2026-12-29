@@ -10,6 +10,18 @@
   <a href="https://github.com/quiet-crafts/unbraid"><img src="https://img.shields.io/badge/also%20on-Android-8EE0A8?logo=android&logoColor=white" alt="Also on Android"></a>
 </p>
 
+<table align="center">
+  <tr>
+    <td align="center" width="732">
+      <h3>Support unbraid</h3>
+      <p>unbraid is free, with no ads and no paid features. If you find it useful, even a small amount really helps cover the costs we incur, such as signing certificates, test devices and the VPN subscriptions we test with. You can give once or every month.</p>
+      <p><a href="https://github.com/sponsors/giulioc84"><img src=".github/sponsor.png" alt="Sponsor unbraid on GitHub" height="48"></a></p>
+      <p><sub>Any amount helps. A donation doesn't unlock anything: everyone gets the same app.</sub></p>
+      <p></p>
+    </td>
+  </tr>
+</table>
+
 unbraid is a split tunneling VPN client for the Mac that lets every app take its own exit. Your banking app can skip
 the VPN while a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands,
 all at the same time. Tailscale runs inside it too, so you can reach your tailnet while those apps use their VPNs.
