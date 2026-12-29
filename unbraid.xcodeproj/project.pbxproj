@@ -129,6 +129,7 @@
 		347521B8FF84296132DBE97B /* SwiftUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 0222B649FF48487C26BEB0B5 /* SwiftUI.framework */; };
 		3478F3F258A7A8825684B5F9 /* ExitProbe.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5341561122D8DF8AA08C142D /* ExitProbe.swift */; };
 		350E1B062D44985979AE8835 /* FileWork.swift in Sources */ = {isa = PBXBuildFile; fileRef = B80896661F80629A5EEA1D81 /* FileWork.swift */; };
+		366E117F4AA428A698DFD99F /* NetbirdDiagnosticsTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E5CACC325D36A557807AE22 /* NetbirdDiagnosticsTests.swift */; };
 		367A93AC48549559746489FF /* NetworkMarkTool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FB54930CF2767BF341A3168 /* NetworkMarkTool.swift */; };
 		36AABF7292DF544BF43A7F94 /* Privacy.swift in Sources */ = {isa = PBXBuildFile; fileRef = 376782ABF6F20BB15AC667F9 /* Privacy.swift */; };
 		36C4244123E89E06CC7A6B97 /* FakePool.swift in Sources */ = {isa = PBXBuildFile; fileRef = 12F47B193FFE5584903923C3 /* FakePool.swift */; };
@@ -136,6 +137,7 @@
 		37719CDEFCC0C428ADA6265D /* PublicationLock.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA9C193395CDC706C2AAF229 /* PublicationLock.swift */; };
 		38615483D0B4D2D5640A060D /* ManualTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 749928C45FDE90DD1FC1AF69 /* ManualTests.swift */; };
 		38C8A807F70B8F30BA36123D /* Compiler.swift in Sources */ = {isa = PBXBuildFile; fileRef = 220CE28E2A1DD5D6B23E1A2A /* Compiler.swift */; };
+		38FAD2CB293E4FFCA4FFD0FC /* LocalNetworksReloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA6BC3C4D62DD3F2400A316D /* LocalNetworksReloadTests.swift */; };
 		391FD369E3BC117FE2B46F00 /* PublishedSlotTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = E0C3643044FC2BAE76DC50E3 /* PublishedSlotTests.swift */; };
 		3946097DF3257D9A3267B7DD /* SiteMatch.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4DC387308B24098059D49CBF /* SiteMatch.swift */; };
 		3951AA222A8A84D0B4281644 /* SupportCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C9257FE740B2FDE6E0B720FB /* SupportCard.swift */; };
@@ -534,6 +536,7 @@
 		E5CBCAB1FD95E969CDDC218D /* WifiNetwork.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2FD60393C7AAC6DB042726C5 /* WifiNetwork.swift */; };
 		E5CEECC4AD8E86B704CCBAC3 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 61C6CFF5C121FFF03192A0A3 /* AppModel.swift */; };
 		E6D0C4C570CC6948CAECC599 /* RouteRetry.swift in Sources */ = {isa = PBXBuildFile; fileRef = A6C4B7D37890D26B33115A06 /* RouteRetry.swift */; };
+		E6DEE349096F6C10A539A86E /* ProfileRenameCrashTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = BBE1D7C3FB96847FC2514775 /* ProfileRenameCrashTests.swift */; };
 		E6E723F97721D185C2C6564F /* IvpnTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B6CED99CF32DBDBD57D169F7 /* IvpnTests.swift */; };
 		E762C9CBD71FEB68C21B2ECB /* WgConf.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DBA46D96775F4CED61AE0E8 /* WgConf.swift */; };
 		E7D74BB568253E1EB1C7A508 /* Provider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 74E1A9850A23A9F05D2A74FD /* Provider.swift */; };
@@ -693,6 +696,7 @@
 		1C0514AECD553BC17B7DF530 /* SealedKeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SealedKeyTests.swift; sourceTree = "<group>"; };
 		1CFA81E63EEF97BFE1DCFFB8 /* Pia.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Pia.swift; sourceTree = "<group>"; };
 		1E37AACD21750DAF8D350AC2 /* AppsSortTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppsSortTests.swift; sourceTree = "<group>"; };
+		1E5CACC325D36A557807AE22 /* NetbirdDiagnosticsTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NetbirdDiagnosticsTests.swift; sourceTree = "<group>"; };
 		200DBB9CC2A1C7CA43F6E7C2 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		21F65DB16FC16B36303194F4 /* SetupImportTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupImportTests.swift; sourceTree = "<group>"; };
 		220CE28E2A1DD5D6B23E1A2A /* Compiler.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Compiler.swift; sourceTree = "<group>"; };
@@ -901,6 +905,7 @@
 		A95E74DF9BF4E64355F53499 /* TailscaleIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TailscaleIntents.swift; sourceTree = "<group>"; };
 		A973F37684ED03F1C1411B87 /* EffectiveKeyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = EffectiveKeyTests.swift; sourceTree = "<group>"; };
 		AA443DBF14C783612CF5B931 /* IconCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IconCache.swift; sourceTree = "<group>"; };
+		AA6BC3C4D62DD3F2400A316D /* LocalNetworksReloadTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalNetworksReloadTests.swift; sourceTree = "<group>"; };
 		AAD68A0A3A7C2A37D56B3C04 /* CatalogTrustTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CatalogTrustTests.swift; sourceTree = "<group>"; };
 		AD04A39FA2DCA7EE4F0D7977 /* libresolv.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = libresolv.tbd; path = usr/lib/libresolv.tbd; sourceTree = SDKROOT; };
 		AD43D974256D155EF2060AC2 /* Stats.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Stats.swift; sourceTree = "<group>"; };
@@ -926,6 +931,7 @@
 		BAAF07EDEF7018327CF6DE27 /* DeviceNameSheet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceNameSheet.swift; sourceTree = "<group>"; };
 		BAD53409AC867B8FADEE4349 /* Kyber.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = Kyber.xcframework; path = Frameworks/Kyber.xcframework; sourceTree = "<group>"; };
 		BAE2045B5F3FB8F071DA15C7 /* BackupFile.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BackupFile.swift; sourceTree = "<group>"; };
+		BBE1D7C3FB96847FC2514775 /* ProfileRenameCrashTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfileRenameCrashTests.swift; sourceTree = "<group>"; };
 		BD2ACFB5613385EB016CE9D6 /* Catalog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Catalog.swift; sourceTree = "<group>"; };
 		BD5E236C917BC0FFBBC2F9D9 /* ProtonAuthTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProtonAuthTests.swift; sourceTree = "<group>"; };
 		BD7B6154941CC2FAC4C16927 /* Units.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Units.swift; sourceTree = "<group>"; };
@@ -1161,6 +1167,7 @@
 				62B3978625E32B3E80D60480 /* LocalNamesPageTests.swift */,
 				D66AC60DD7D79B16DB052121 /* LocalNamesRowTests.swift */,
 				22B1013647AC52D0FC95C346 /* LocalNamesTailnetTextTests.swift */,
+				AA6BC3C4D62DD3F2400A316D /* LocalNetworksReloadTests.swift */,
 				B76773E1693159198244F444 /* LogCallTests.swift */,
 				7860F62224654E0A1A2571D9 /* MacNetworkTests.swift */,
 				749928C45FDE90DD1FC1AF69 /* ManualTests.swift */,
@@ -1170,6 +1177,7 @@
 				7DE76EAFAB05B12FE46B340B /* NbStatusTests.swift */,
 				2722D56AB491877724B6868B /* NbTextsTests.swift */,
 				46E4AF239415C7D2899745ED /* Ndt7Tests.swift */,
+				1E5CACC325D36A557807AE22 /* NetbirdDiagnosticsTests.swift */,
 				3C484B3CC7284297ED2136C5 /* NetbirdHostTests.swift */,
 				D657CBE0622BE02FC46B7097 /* NetbirdSavedTests.swift */,
 				D63F9C14312A652787F6AF8F /* NordTests.swift */,
@@ -1178,6 +1186,7 @@
 				C78D4837D330A2745D197E57 /* PauseWifiTests.swift */,
 				6BC45E3DFD0B6401D5DB1C22 /* PiaTests.swift */,
 				2CE42234FB0D15D8D344FEE7 /* PinnedServerTests.swift */,
+				BBE1D7C3FB96847FC2514775 /* ProfileRenameCrashTests.swift */,
 				99AE2D4A2B8B114C38C9FD3F /* ProfilesTests.swift */,
 				08BA309EF1508E4FD596090D /* PromisesTests.swift */,
 				E159BB31E02BA6941E4C4412 /* PromotionAuthorityTests.swift */,
@@ -2213,6 +2222,7 @@
 				8213FC7E25A56018E279E1E9 /* LocalNamesText.swift in Sources */,
 				4D6882FA8DF516F621FBF72C /* LocalNetworks.swift in Sources */,
 				0FBD9F926D81E550953A8499 /* LocalNetworksReach.swift in Sources */,
+				38FAD2CB293E4FFCA4FFD0FC /* LocalNetworksReloadTests.swift in Sources */,
 				DAA5DF9FA764468316AFE92D /* Log.swift in Sources */,
 				AFB64352A4D7AB8091603B0E /* LogCallTests.swift in Sources */,
 				A22430D1B619859BF1708495 /* MacNetwork.swift in Sources */,
@@ -2233,6 +2243,7 @@
 				8B245957347E0FB26CEC2EED /* NbTextsTests.swift in Sources */,
 				CBCA9AC7CD13024B1E70FE45 /* Ndt7.swift in Sources */,
 				E457953865E8212C38FF5984 /* Ndt7Tests.swift in Sources */,
+				366E117F4AA428A698DFD99F /* NetbirdDiagnosticsTests.swift in Sources */,
 				F3008F8DFFE9DE4CB2E81F73 /* NetbirdHostTests.swift in Sources */,
 				7E28ACBB1C05E3CB7B376520 /* NetbirdSavedTests.swift in Sources */,
 				E8CEE97113EF537EE5D99721 /* NetworkMark.swift in Sources */,
@@ -2254,6 +2265,7 @@
 				5072647D3FD8AA8166A8544D /* PiaTests.swift in Sources */,
 				055A7AB4DBF29656F0C40FDB /* PinnedServerTests.swift in Sources */,
 				5DB04ACFEA7D48A233122417 /* Probe.swift in Sources */,
+				E6DEE349096F6C10A539A86E /* ProfileRenameCrashTests.swift in Sources */,
 				B693AB576F94B99908D899D8 /* ProfilesTests.swift in Sources */,
 				2D5F0C0A2C4511AF0C38A203 /* PromisesTests.swift in Sources */,
 				802033B012FD4A07C3C48B9F /* PromotionAuthority.swift in Sources */,
@@ -2574,7 +2586,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.6.1;
+				MARKETING_VERSION = 1.6.2;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				NE_PROVIDER = "packet-tunnel-provider";
@@ -2730,7 +2742,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 26.0;
-				MARKETING_VERSION = 1.6.1;
+				MARKETING_VERSION = 1.6.2;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				NE_PROVIDER = "packet-tunnel-provider-systemextension";

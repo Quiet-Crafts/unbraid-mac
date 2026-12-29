@@ -135,6 +135,52 @@ final class ManualTests: XCTestCase {
         XCTAssertEqual(wrap["type"]?.str, "tls_crypt"); XCTAssertNil(wrap["direction"])
     }
 
+    /// A made-up key in the form OpenVPN writes it: base64 lines between BEGIN and END with that label.
+    private func pem(_ label: String, bytes: Int) -> String {
+        let text = Data((0..<bytes).map { UInt8(truncatingIfNeeded: $0 &* 7) }).base64EncodedString()
+        let rows = stride(from: 0, to: text.count, by: 64).map { String(text.dropFirst($0).prefix(64)) }
+        return (["-----BEGIN \(label)-----"] + rows + ["-----END \(label)-----"]).joined(separator: "\n")
+    }
+
+    /// The label OpenVPN gives this key has hyphens in it ("tls-crypt-v2").
+    func testTlsCryptV2ClientKeyIsImportedUnchanged() throws {
+        let key = pem("OpenVPN tls-crypt-v2 client key", bytes: 256 + 291)
+        let text = fixture("cyberghost.ovpn").replacing(try Regex("(?s)<tls-crypt>.*?</tls-crypt>"), with: "<tls-crypt-v2>\n\(key)\n</tls-crypt-v2>")
+        XCTAssertTrue(text.contains("<tls-crypt-v2>"))
+        for t in [text, text.replacingOccurrences(of: "\n", with: "\r\n")] {
+            let e = try ovpn("v2", t)
+            let wrap = try XCTUnwrap(e["tls"]?["control_wrap"])
+            XCTAssertEqual(wrap["type"]?.str, "tls_crypt_v2")
+            XCTAssertEqual(wrap["key"]?.str, key)
+            XCTAssertNil(wrap["direction"])
+        }
+    }
+
+    func testTlsCryptV2RefusesABrokenKey() throws {
+        let key = pem("OpenVPN tls-crypt-v2 client key", bytes: 547)
+        let base = fixture("cyberghost.ovpn").replacing(try Regex("(?s)<tls-crypt>.*?</tls-crypt>"), with: "")
+        func with(_ body: String) -> String { base + "\n<tls-crypt-v2>\n\(body)\n</tls-crypt-v2>" }
+        XCTAssertNoThrow(try parse(with(key)))
+        rejects("<tls-crypt-v2> block is empty or malformed") { try parse(with("")) }
+        rejects("<tls-crypt-v2> block is empty or malformed") { try parse(with(key.replacingOccurrences(of: "END OpenVPN tls-crypt-v2 client", with: "END OpenVPN tls-crypt-v2 server"))) }
+        rejects("<tls-crypt-v2> block is empty or malformed") { try parse(with(String(key.dropLast()))) }
+        // The server's own key and the older kind of key don't work here: say so at import, not when the tunnel starts.
+        for other in ["OpenVPN tls-crypt-v2 server key", "OpenVPN Static key V1"] {
+            rejects("<tls-crypt-v2> block is empty or malformed") { try parse(with(pem(other, bytes: 256))) }
+        }
+        rejects("Use only one of") { try parse(with(key) + "\n<tls-crypt>\n\(pem("OpenVPN Static key V1", bytes: 256))\n</tls-crypt>") }
+    }
+
+    /// Only that one block takes the label with hyphens: every other block reads its text as before.
+    func testOtherBlocksStillSkipALabelWithHyphens() throws {
+        let odd = pem("OpenVPN tls-crypt-v2 client key", bytes: 547)
+        let base = fixture("cyberghost.ovpn")
+        let block = try Regex("(?s)<tls-crypt>.*?</tls-crypt>")
+        rejects("<tls-crypt> block is empty or malformed") { try parse(base.replacing(block, with: "<tls-crypt>\n\(odd)\n</tls-crypt>")) }
+        let e = try ovpn("mixed", base.replacingOccurrences(of: "<tls-crypt>", with: "<tls-crypt>\n\(odd)"))
+        XCTAssertEqual(e["tls"]?["control_wrap"]?["key"]?.str, try ovpn("plain", base)["tls"]?["control_wrap"]?["key"]?.str)
+    }
+
     func testSelfHosted() throws {
         let e = try ovpn("selfhosted", fixture("selfhosted.ovpn"))
         XCTAssertNil(e["server"])

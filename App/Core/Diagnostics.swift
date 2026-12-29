@@ -276,7 +276,7 @@ nonisolated enum Diagnostics {
         "direct", "block", "local", "resolve", "reject", "hijack-dns", "predefined", "ignore", "sniff", "route", "logical",
         "udp", "tcp", "icmp", "dns", "tun", "mixed", "fake", "fakeip", "probe", "gvisor", "system", "warn", "info", "error",
         "wireguard", "tailscale", "openvpn", "openvpn-client", "shadowsocks", "client", "server", "subject", "tls_auth",
-        "tls_crypt", "ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6", "AAAA", "HTTPS", "SVCB", "NOERROR", "NXDOMAIN",
+        "tls_crypt", "tls_crypt_v2", "ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6", "AAAA", "HTTPS", "SVCB", "NOERROR", "NXDOMAIN",
         "home-ts", "home-wg", "dns-tailnet", "cache.db", "unbraid",
     ]
 

@@ -45,6 +45,24 @@ extension DiagnosticsReport {
             live.trouble[r.id] = RouteHealth.exitTrouble(ip: ip, name: r.tsName, status: TailscaleStatus(v.tsState), nodes: nodes,
                                                          listed: m.vpn.tsDevices != nil)
         }
+        var explainedNetbird: Set<String> = []
+        if live.on, Setup.netbirdSupported, let running = m.vpn.running {
+            for r in running.routes {
+                // Use the same fixed state words as for Tailscale. No name from NetBird goes into the report.
+                switch NbPicker.warning(r, home: running.home, status: v.runState.netbird) {
+                case .signedOut, .refused: live.trouble[r.id] = .signedOut
+                case .unreachable: live.trouble[r.id] = .offline("")
+                case .gone: live.trouble[r.id] = .gone("")
+                case nil: continue
+                }
+                explainedNetbird.insert(r.id)
+            }
+        }
+        // The known reason takes precedence over the generic route status. Keep the actual blocked count for the summary.
+        var routeLive = live
+        routeLive.blocked.subtract(explainedNetbird)
+        routeLive.silent.subtract(explainedNetbird)
+        routeLive.dropping.subtract(explainedNetbird)
         return DiagnosticsReport(
             app: "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))",
             system: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
@@ -55,7 +73,7 @@ extension DiagnosticsReport {
             runningDiffers: m.vpn.running.map { $0 != s },
             failure: Diagnostics.lastFailure, stop: Diagnostics.lastStop, rejection: rejection,
             sites: Diagnostics.Sites(s), localRules: Diagnostics.localRules(s),
-            settings: [Diagnostics.filterLine(shown), Diagnostics.tunnelLine(shown, live)], routes: Diagnostics.routeLines(shown, live),
+            settings: [Diagnostics.filterLine(shown), Diagnostics.tunnelLine(shown, live)], routes: Diagnostics.routeLines(shown, routeLive),
             restart: Diagnostics.lastRestart)
     }
 

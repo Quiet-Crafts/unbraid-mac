@@ -50,25 +50,16 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
     go mod verify
     go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 ./...
   )
-  echo "== Patched engine"
-  go mod download github.com/sagernet/sing-openvpn
-  go mod verify
-  OVPN_SRC=$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-openvpn)
-  [ -n "$OVPN_SRC" ] && [ -d "$OVPN_SRC" ] || { echo "no sing-openvpn module"; exit 1; }
-  cp -R "$OVPN_SRC" "$TMP/sing-openvpn" && chmod -R u+w "$TMP/sing-openvpn"
-  (cd "$TMP/sing-openvpn" && git init -q && git apply "${OVPN_PATCHES[@]}") || { echo "the sing-openvpn patches don't apply"; exit 1; }
-  # Relative, so the binary (whose build info names the replacement) doesn't depend on the temporary folder's name.
-  go mod edit -replace github.com/sagernet/sing-openvpn=../sing-openvpn
   scan() {
     go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -tags with_gvisor,with_wireguard,with_utls,with_tailscale,ts_omit_logtail,ts_omit_cachenetmap,ts_omit_ssh,ts_omit_drive,ts_omit_taildrop,ts_omit_webclient,ts_omit_doctor,ts_omit_capture,ts_omit_kube,ts_omit_aws,ts_omit_synology,ts_omit_bird,with_openvpn,grpcnotrace,badlinkname,tfogo_checklinkname0 ./experimental/libbox ./cmd/sing-box
   }
   # govulncheck matches advisories by module version, and a module replaced by a local folder has none: so the versions
   # pinned here are asked about first, by name, then the patched source is scanned below. Any advisory for one of them
   # fails the check, reachable or not. golang.org/x/net v0.1.0 has advisories: an answer without them is no answer.
-  echo "== sing-tun, gVisor, wireguard-go, tailscale and NetBird as pinned"
+  echo "== sing-openvpn, sing-tun, gVisor, wireguard-go, tailscale and NetBird as pinned"
   advisories() { go run golang.org/x/vuln/cmd/govulncheck@v1.1.4 -mode query -format json "$@" > "$TMP/query.json" && { grep -oE '"id": "GO-[0-9]+-[0-9]+"' "$TMP/query.json" || true; }; }
   PINNED=()
-  for m in sagernet/sing-tun sagernet/gvisor sagernet/wireguard-go sagernet/tailscale netbirdio/netbird netbirdio/wireguard-go; do
+  for m in sagernet/sing-openvpn sagernet/sing-tun sagernet/gvisor sagernet/wireguard-go sagernet/tailscale netbirdio/netbird netbirdio/wireguard-go; do
     v=$(go list -m -f '{{.Version}}' "github.com/$m")
     [ -n "$v" ] || { echo "no version of $m"; exit 1; }
     PINNED+=("github.com/$m@$v")
@@ -78,7 +69,15 @@ OVPN_PATCHES=("$TMP"/patches/sing-openvpn-*.patch)
   found=$(advisories "${PINNED[@]}")
   [ -z "$found" ] || { echo "advisories for the pinned modules:"; echo "$found"; exit 1; }
   echo "no advisories for ${PINNED[*]}"
-  echo "== with the sing-tun, gVisor, wireguard-go, tailscale and NetBird patches"
+  echo "== Patched engine"
+  go mod download github.com/sagernet/sing-openvpn
+  go mod verify
+  OVPN_SRC=$(go list -m -f '{{.Dir}}' github.com/sagernet/sing-openvpn)
+  [ -n "$OVPN_SRC" ] && [ -d "$OVPN_SRC" ] || { echo "no sing-openvpn module"; exit 1; }
+  cp -R "$OVPN_SRC" "$TMP/sing-openvpn" && chmod -R u+w "$TMP/sing-openvpn"
+  (cd "$TMP/sing-openvpn" && git init -q && git apply "${OVPN_PATCHES[@]}") || { echo "the sing-openvpn patches don't apply"; exit 1; }
+  # Relative, so the binary (whose build info names the replacement) doesn't depend on the temporary folder's name.
+  go mod edit -replace github.com/sagernet/sing-openvpn=../sing-openvpn
   for m in sing-tun gvisor wireguard-go tailscale; do
     P=("$TMP"/patches/"$m"-*.patch)
     [ -f "${P[0]}" ] || continue

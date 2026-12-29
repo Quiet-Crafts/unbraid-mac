@@ -279,8 +279,17 @@ final class Store {
               setup.profiles.contains(where: { $0.name == old }) else { return false }
         if let name, setup.profileName(name, except: old) != name { return false }
         if name == old { return true }
-        var accounts = tsAccounts
-        if accounts.editProfile(old, to: name), !saveTsAccounts(accounts) { return false }
+        if let name {
+            var accounts = tsAccounts
+            if accounts.stageProfileRename(old, to: name), !saveTsAccounts(accounts) { return false }
+        }
+        // The old name's parked choices go once the setup without it is on disk: a crash before that finds them under
+        // whichever name the saved setup has. Not when a profile took the name again meanwhile.
+        afterSave("setup") { [weak self] in
+            guard let self, !setup.profiles.contains(where: { $0.name == old }) else { return }
+            var accounts = tsAccounts
+            if accounts.editProfile(old, to: nil) { _ = saveTsAccounts(accounts) }
+        }
         update { s in
             if let name { s.rename(old, name) }
             else { s.forget(old) }

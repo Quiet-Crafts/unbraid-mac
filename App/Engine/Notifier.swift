@@ -7,7 +7,7 @@
 enum Notifier {
     static func post(title: String, body: String) {
         let c = UNUserNotificationCenter.current()
-        c.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+        c.requestAuthorization(options: [.alert]) { granted, _ in
             guard granted else { return }
             let content = UNMutableNotificationContent()
             content.title = title

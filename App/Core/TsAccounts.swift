@@ -56,6 +56,20 @@ nonisolated struct TsAccounts: Codable, Sendable {
         else { entries.append(account) }
     }
 
+    /// Keep both versions readable until the setup's rename reaches disk. `use` holds the live choices of `used`.
+    mutating func stageProfileRename(_ old: String, to name: String) -> Bool {
+        var changed = editProfile(name, to: nil)
+        for i in entries.indices {
+            let saved = entries[i].profiles[old]
+            let use = entries[i].used == old ? entries[i].use ?? saved : saved
+            if let use {
+                entries[i].profiles[name] = use
+                changed = true
+            }
+        }
+        return changed
+    }
+
     mutating func editProfile(_ old: String, to name: String?) -> Bool {
         var changed = false
         for i in entries.indices {

@@ -351,7 +351,8 @@ if (info.get('CFBundleIdentifier') != sys.argv[3] or info.get('CFBundleDisplayNa
     sys.exit('Wrong Share extension identifier, name, entry point or activation rule')
 with open(sys.argv[5], 'rb') as f:
     kinds = plistlib.load(f).get('CFBundleDocumentTypes', [])
-if not any(all(kind.get(k) == v for k, v in files.items()) for kind in kinds):
+if not any(isinstance(kind.get('CFBundleTypeName'), str) and kind['CFBundleTypeName'].strip()
+           and all(kind.get(k) == v for k, v in files.items()) for kind in kinds):
     sys.exit("The app doesn't claim the files its Share extension opens")
 for k in ('com.apple.application-identifier', 'com.apple.developer.team-identifier'):
     entitlements.pop(k, None)

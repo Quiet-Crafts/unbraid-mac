@@ -1,5 +1,5 @@
 <p align="center">
-  <img src=".github/banner.png" alt="unbraid: every app, its own exit. Per-app VPN routing for macOS, free and open source." width="760">
+  <img src=".github/banner.png" alt="unbraid: every app, its own exit. Per-app VPN routing for macOS, free and open source." width="560">
 </p>
 
 <p align="center">
@@ -9,6 +9,17 @@
   <a href="https://unbraid.app"><img src="https://img.shields.io/badge/website-unbraid.app-C9A7FF" alt="Website"></a>
   <a href="https://github.com/quiet-crafts/unbraid"><img src="https://img.shields.io/badge/also%20on-Android-8EE0A8?logo=android&logoColor=white" alt="Also on Android"></a>
 </p>
+
+<table align="center">
+  <tr>
+    <td align="center" width="560">
+      <h3>Support unbraid</h3>
+      <p>unbraid is free, with no ads or paid features. If you enjoy using it, a small donation, once or monthly, helps us pay for the VPN subscriptions and AI tools we use to build and test it. Thank you!</p>
+      <p><a href="https://github.com/sponsors/giulioc84"><img src=".github/sponsor.png" alt="Sponsor unbraid on GitHub" height="40"></a></p>
+      <p></p>
+    </td>
+  </tr>
+</table>
 
 unbraid is a split tunneling VPN client for the Mac that lets every app take its own exit. Your banking app can skip
 the VPN while a streaming app leaves from the US, a second app from Italy and everything else from the Netherlands,

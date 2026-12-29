@@ -13,6 +13,8 @@ nonisolated enum Manual {
     private static let maxHost = 253
 
     nonisolated(unsafe) private static let pem = /-----BEGIN ([A-Za-z0-9 ]+)-----[\s\S]*?-----END \1-----/
+    /// The only key a <tls-crypt-v2> block takes. Its label has hyphens, which `pem` doesn't match.
+    nonisolated(unsafe) private static let cryptV2 = /-----BEGIN (OpenVPN tls-crypt-v2 client key)-----[\s\S]*?-----END \1-----/
     nonisolated(unsafe) private static let cipher = /AES-(128|192|256)-(CBC|GCM)|CHACHA20-POLY1305|(CAMELLIA|ARIA)-(128|192|256)-CBC/
 
     private static func words(_ s: String) -> Set<String> { Set(s.split(separator: " ").map(String.init)) }
@@ -173,7 +175,7 @@ nonisolated enum Manual {
 
     private static func pems(_ name: String, _ block: String) throws -> String {
         try req(block.firstMatch(of: /ENCRYPTED|Proc-Type/) == nil, "Encrypted private keys aren't supported")
-        let found = block.matches(of: pem).map { lines(String($0.output.0)).map(trim).joined(separator: "\n") }
+        let found = block.matches(of: name == "tls-crypt-v2" ? cryptV2 : pem).map { lines(String($0.output.0)).map(trim).joined(separator: "\n") }
         try req(!found.isEmpty, "The <\(name)> block is empty or malformed")
         return found.joined(separator: "\n")
     }

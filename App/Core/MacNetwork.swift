@@ -57,6 +57,32 @@ nonisolated enum OtherVpn {
     }
 }
 
+/// The picker watches interface state even when the address and range stay the same.
+nonisolated enum LocalNetworkChanges {
+    private final class Callback: Sendable {
+        let changed: @MainActor ([String]) -> Void
+        init(_ changed: @escaping @MainActor ([String]) -> Void) { self.changed = changed }
+    }
+
+    static func watch(_ changed: @escaping @MainActor ([String]) -> Void) -> SCDynamicStore? {
+        let callback = Callback(changed)
+        var context = SCDynamicStoreContext(version: 0, info: Unmanaged.passUnretained(callback).toOpaque(), retain: {
+            _ = Unmanaged<Callback>.fromOpaque($0).retain()
+            return $0
+        }, release: {
+            Unmanaged<Callback>.fromOpaque($0).release()
+        }, copyDescription: nil)
+        let pattern = "State:/Network/Interface/en[0-9]+/(Link|IPv4|AirPort)$"
+        guard let store = SCDynamicStoreCreate(nil, "unbraid" as CFString, { _, keys, info in
+            guard let info, let changedKeys = keys as? [String] else { return }
+            let callback = Unmanaged<Callback>.fromOpaque(info).takeUnretainedValue()
+            MainActor.assumeIsolated { callback.changed(changedKeys) }
+        }, &context), SCDynamicStoreSetNotificationKeys(store, nil, [pattern] as CFArray),
+            SCDynamicStoreSetDispatchQueue(store, .main) else { return nil }
+        return store
+    }
+}
+
 /// Says when a Wi-Fi's sign-in page is done with (a hotel's, a train's). The connection starts to work then, with the same
 /// network as before, so nothing else tells. macOS looks for such pages itself and keeps what it finds in its own
 /// records; reading them sends nothing.

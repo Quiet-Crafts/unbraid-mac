@@ -14,7 +14,30 @@ nonisolated enum LocalNetworks {
     }
     struct State: Codable, Equatable { var range: String; var here, approved: Bool }
 
-    /// [rows] with every network [newer] has come to recognise on the same connection. Nothing else moves while the list is open.
+    /// A store restart has no keys. During a load (or with no connected rows), any eligible interface can affect the list.
+    static func shouldReload(changedKeys: [String], showing rows: [Row]?) -> Bool {
+        guard !changedKeys.isEmpty else { return true }
+        let shown = Set(rows?.compactMap { $0.here ? $0.interface : nil } ?? [])
+        return changedKeys.contains { key in
+            let parts = key.split(separator: "/", omittingEmptySubsequences: false)
+            guard parts.count == 5, parts[0] == "State:", parts[1] == "Network", parts[2] == "Interface",
+                  ["Link", "IPv4", "AirPort"].contains(parts[4]) else { return false }
+            let name = parts[3], number = name.dropFirst(2)
+            // These are the interfaces the extension can offer; in particular, ignore VPN tunnels (utun).
+            return name.hasPrefix("en") && !number.isEmpty && number.allSatisfy(\.isNumber)
+                && (shown.isEmpty || shown.contains(String(name)))
+        }
+    }
+
+    static func savedTicks(in rows: [Row], editing: Bool) -> [String: Kind] {
+        var ticks: [String: Kind] = [:]
+        if editing {
+            for row in rows where row.chosen { ticks[row.range] = row.kind ?? .other }
+        }
+        return ticks
+    }
+
+    /// [rows] with every network [newer] has come to recognise on the same connection. Nothing else moves on this retry.
     static func recognised(_ rows: [Row], in newer: [Row]) -> [Row] {
         rows.map { row in
             guard !row.recognisable, let now = newer.first(where: { $0.range == row.range && $0.interface == row.interface }),

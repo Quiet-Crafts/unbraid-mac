@@ -7,6 +7,8 @@ struct LocalNetworksSheet: View {
     @State private var rows: [LocalNetworks.Row]?
     @State private var selected: [String: LocalNetworks.Kind] = [:]
     @State private var failed = false
+    @State private var watcher: SCDynamicStore?
+    @State private var reloadID = 0
 
     var body: some View {
         SheetFrame(title: editing ? LocalNetworksText.selected : "Share local networks?") {
@@ -34,38 +36,71 @@ struct LocalNetworksSheet: View {
             .padding(.horizontal, Layout.gutter).padding(.bottom, 16)
         } actions: {
             Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.defaultAction)
-            Button(editing ? (selected.isEmpty ? "Turn Off" : "Save") : "Turn On") {
+            Button(editing ? (selected.isEmpty ? "Turn Off" : "Save") : "Turn On") { [reloadID] in
+                guard self.reloadID == reloadID, rows != nil, editing || !selected.isEmpty else { return }
                 let wanted = selected
-                dismiss()
-                Task { await LocalNetworksControl.shared.save(wanted) }
+                // Turning off names no network, so a connection change can't make it wrong: it never waits.
+                if wanted.isEmpty { dismiss(); _ = LocalNetworksControl.shared.turnOff(); return }
+                Task {
+                    guard self.reloadID == reloadID, rows != nil else { return }
+                    dismiss()
+                    await LocalNetworksControl.shared.save(wanted)
+                }
             }.disabled(rows == nil || (!editing && selected.isEmpty))
         }
         .onExitCommand { dismiss() }
-        .task {
-            guard var list = await LocalNetworksControl.shared.load() else { failed = true; return }
-            let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []
-            for i in list.indices {
-                if let name = list[i].interface, let device = interfaces.first(where: { SCNetworkInterfaceGetBSDName($0) as String? == name }) {
-                    let type = SCNetworkInterfaceGetInterfaceType(device)
-                    list[i].kind = type == kSCNetworkInterfaceTypeIEEE80211 ? .wifi : type == kSCNetworkInterfaceTypeEthernet ? .ethernet : .other
-                }
-                if editing && list[i].chosen { selected[list[i].range] = list[i].kind ?? .other }
+        .task(id: reloadID) { [reloadID] in await load(reloadID) }
+        .onDisappear {
+            if let watcher { SCDynamicStoreSetDispatchQueue(watcher, nil) }
+            watcher = nil
+            invalidate()
+        }
+    }
+
+    private func invalidate() {
+        rows = nil
+        selected = [:]
+        failed = false
+        reloadID += 1
+    }
+
+    private func load(_ id: Int) async {
+        guard reloadID == id, !Task.isCancelled else { return }
+        if watcher == nil {
+            watcher = LocalNetworkChanges.watch { keys in
+                if LocalNetworks.shouldReload(changedKeys: keys, showing: rows) { invalidate() }
             }
-            rows = list
-            // The first look only asks a second connection's router for its address; the answer is there at a later one.
-            for _ in 0..<5 {
-                guard let shown = rows, shown.contains(where: { $0.here && !$0.recognisable }) else { return }
-                do { try await Task.sleep(for: .seconds(2)) } catch { return }
-                guard let newer = await LocalNetworksControl.shared.load(), !Task.isCancelled else { return }
-                rows = LocalNetworks.recognised(shown, in: newer)
+        }
+        guard watcher != nil else { failed = true; return }
+        let result = await LocalNetworksControl.shared.load()
+        guard reloadID == id, !Task.isCancelled else { return }
+        guard var list = result else { failed = true; return }
+        let interfaces = SCNetworkInterfaceCopyAll() as? [SCNetworkInterface] ?? []
+        for i in list.indices {
+            if let name = list[i].interface, let device = interfaces.first(where: { SCNetworkInterfaceGetBSDName($0) as String? == name }) {
+                let type = SCNetworkInterfaceGetInterfaceType(device)
+                list[i].kind = type == kSCNetworkInterfaceTypeIEEE80211 ? .wifi : type == kSCNetworkInterfaceTypeEthernet ? .ethernet : .other
             }
+        }
+        selected = LocalNetworks.savedTicks(in: list, editing: editing)
+        rows = list
+        // The first look only asks a second connection's router for its address; the answer is there at a later one.
+        for _ in 0..<5 {
+            guard let shown = rows, shown.contains(where: { $0.here && !$0.recognisable }) else { return }
+            do { try await Task.sleep(for: .seconds(2)) } catch { return }
+            guard reloadID == id, !Task.isCancelled else { return }
+            guard let newer = await LocalNetworksControl.shared.load(), reloadID == id, !Task.isCancelled else { return }
+            rows = LocalNetworks.recognised(shown, in: newer)
         }
     }
 
     private func row(_ row: LocalNetworks.Row) -> some View {
         let checked = row.recognisable && selected[row.range] != nil
         let title = row.kind == .wifi ? "Wi-Fi network" : row.kind == .ethernet ? "Ethernet network" : "Network"
-        return Toggle(isOn: Binding(get: { checked }, set: { selected[row.range] = $0 ? (row.kind ?? .other) : nil })) {
+        return Toggle(isOn: Binding(get: { checked }, set: { [reloadID] in
+            guard self.reloadID == reloadID, rows != nil else { return }
+            selected[row.range] = $0 ? (row.kind ?? .other) : nil
+        })) {
             VStack(alignment: .leading) {
                 Text(title)
                 Text(row.range + " · " + (row.here ? "Connected" : "Not connected")).foregroundStyle(Ink.dim)
