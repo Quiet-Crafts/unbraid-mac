@@ -80,8 +80,8 @@ vouch for. While a server list is temporarily unavailable, the running tunnel ca
 ### Proton and Gluetun's list
 
 *Gluetun's list (third party)* is a copy of Proton's server addresses and public keys kept by a third party, not
-by Proton. It stays on for Proton accounts added before this version so their routes keep working, and starts off for
-accounts added now. Turning it off reconnects the VPN and stops routes whose server is only on that list until you
+by Proton. It stays on for Proton accounts added before unbraid for Mac had Proton sign-in, so their routes keep working,
+and starts off for accounts added since. Turning it off reconnects the VPN and stops routes whose server is only on that list until you
 choose a new location.
 
 ### Pauses and Connect on demand
