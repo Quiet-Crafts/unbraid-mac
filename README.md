@@ -96,7 +96,11 @@ You bring the VPN. unbraid has no servers of its own and works with the accounts
 You can sign in with NordVPN (NordLynx, OpenVPN, Double VPN and Onion over VPN), Mullvad, Private Internet Access,
 IVPN, ExpressVPN or AirVPN. For Proton VPN (Free included) and Surfshark you add your WireGuard key once, and for
 Windscribe you paste one WireGuard config from their website. After that you choose from the servers your plan
-includes; for Proton you also sign in to Proton, so the locations come from Proton's own server list (*Gluetun's list (third party)* can stay on beside it for routes made before). You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a SOCKS5 proxy server,
+includes. To see Proton's own server list, sign in under *Settings › Providers › Proton VPN*. To choose locations
+without signing in, turn on *Gluetun's list (third party)* there. You then rely on Gluetun, not Proton, for server
+addresses and public keys.
+
+You can also import your own WireGuard or OpenVPN config, paste a Shadowsocks key, add a SOCKS5 proxy server,
 or join a Tailscale or NetBird network (a self-hosted Headscale or NetBird server works as well).
 
 Routes can mix providers. One app can use Mullvad in Sweden while another uses NordVPN in Japan.
@@ -188,6 +192,7 @@ Yes. Tailscale is built in, so you don't need the Tailscale app. Turn the Tailsc
 connected, so the two don't compete for routes and DNS. Apps routed through unbraid can reach your tailnet devices and
 their MagicDNS names while their internet traffic uses a VPN exit, and a Tailscale exit node can be a route's exit.
 All active Tailscale exit routes in a profile share one exit node. Different profiles can use different ones.
+To check whether a device answers over Tailscale, open *Devices* from *All Apps*, select it and click *Ping*.
 
 On the Mac, remove the old server's exit routes, including any used by saved profiles, or sign out of Tailscale
 before changing the Tailscale or Headscale server. Check your default route before removing exits or signing out.
@@ -239,13 +244,17 @@ Encrypt. Turn NetBird's own app off while unbraid is connected, so the two don't
 Yes. With Tailscale (plus a subnet router for devices that aren't on your tailnet), with NetBird, or with your router's WireGuard
 config added as a home tunnel, apps can reach devices at home and still use their VPN route for everything else.
 
+If a device works by address but not by name, open *Settings › Home access › Local names* and choose the DNS server
+and the tunnel (Tailscale, NetBird or your home WireGuard) that answer for your domain. When unbraid handles a lookup,
+these rules come before its DNS filter, for apps set to *Direct* too.
+
 ### Does it have a kill switch?
 
 Yes. In Settings › Protection, *Block traffic outside the VPN* has three levels. *Off*: apps that pick Wi-Fi or
 Ethernet themselves can skip the VPN, and while a VPN reconnects any app may use your normal connection. *Internet*:
 apps only go out the way you chose for them, so while a VPN reconnects its apps wait instead of using your normal
 connection. *Internet and home network*: the same, and blocked apps can't reach devices on your home network either.
-Blocking an app turns it on. If unbraid can't apply a change, it may keep the previous setup running or hold VPN
+Blocking an app turns it on, and unblocking leaves it on until you change it. If unbraid can't apply a change, it may keep the previous setup running or hold VPN
 apps offline while it retries. If recovery leaves the VPN disconnected, app and website blocks stop applying.
 Apps can use your normal connection, including apps set to *Blocked*. If a proxy stops responding, connections
 assigned to the failed proxy stop. *Disconnect* takes you back online without the VPN. unbraid's own requests
@@ -339,10 +348,12 @@ apps -> utun -> sing-box -> rules: DNS, blocked, home, LAN, website routes, the 
 ```
 
 Each TCP and UDP connection is routed by the program that opened it, matched by its path, including helpers inside an
-app's bundle. A connection macOS opens on an app's behalf, such as Safari's pages through WebKit or a download
+app's bundle. Command line tools you start from Terminal or an editor, such as `curl`, `ssh` or `git`, are separate
+programs: they follow the default route unless you add the tool itself with *Add App…*. A connection macOS opens on an app's behalf, such as Safari's pages through WebKit or a download
 through nsurlsessiond, counts as that app's. DNS is answered with fake addresses and looked up again on the route the
 app really uses, so a site sees the country you picked for that app, or for that website when it has a route of its
-own. IPv6 follows an app's route or is refused. Only the default route and the routes your apps and websites use are
+own. unbraid answers HTTPS and SVCB lookups empty for websites with a rule of their own and, when *Direct* is the
+default and some apps are blocked or use a VPN, for most others; a browser may then start a site without HTTP/3. IPv6 follows an app's route or is refused. Only the default route, the routes your apps and websites use, and the routes those go *Via* are
 connected.
 
 A website rule matches the name unbraid itself answered with a fake address, never a name read from the connection,
@@ -395,7 +406,8 @@ We add no advertising or analytics. You don't need an unbraid account. Your prov
 kept in the Keychain and are only sent to the service they belong to. The list of installed apps is read on the Mac so
 you can assign routes, and it never leaves the Mac. Statistics are off until you turn them on and stay on the Mac;
 they count data per route and app, and for the websites you gave a route of their own, and record nothing else about
-where you browse. A backup is a file you save yourself, locked with your passphrase; it never holds your provider
+where you browse. A speed test runs only when you start one; it uses M-Lab's servers, and M-Lab publishes the result with the
+public IP address of the route you test. A backup is a file you save yourself, locked with your passphrase; it never holds your provider
 sign-ins. The
 update check is on unless you turn it off; while on, it asks unbraid.app for the newest version number and sends
 only the app's version with it, so the site sees that and your IP address, like any visit. unbraid's own requests to your providers and to

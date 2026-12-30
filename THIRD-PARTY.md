@@ -13,6 +13,8 @@ a libbox build.
 | [sing-openvpn](https://github.com/SagerNet/sing-openvpn), with the patch in `tools/` | OpenVPN inside the engine | GPL-3.0-or-later |
 | [sing-tun](https://github.com/SagerNet/sing-tun), with the patches in `tools/` | The engine's packet handling between apps and tunnels | GPL-3.0-or-later |
 | [wireguard-go](https://github.com/sagernet/wireguard-go) (SagerNet fork) | WireGuard inside the engine | MIT, Copyright WireGuard LLC |
+| [wireguard-go](https://github.com/netbirdio/wireguard-go) (NetBird fork), with the patches in `tools/` | WireGuard inside the NetBird client | MIT, Copyright WireGuard LLC |
+| [go-srp](https://github.com/ProtonMail/go-srp) | The sign-in proof for Proton sign-in, inside the engine | MIT, Copyright Proton Technologies AG |
 | [Tailscale](https://github.com/sagernet/tailscale) (SagerNet fork) | Tailscale and Headscale inside the engine | BSD-3-Clause |
 | [NetBird](https://github.com/netbirdio/netbird) 0.86.0, its client only, with the patches in `tools/` | The NetBird connection inside the engine | BSD-3-Clause |
 | [gVisor](https://github.com/sagernet/gvisor) (SagerNet fork), with the patches in `tools/` | The engine's network stack | Apache-2.0 |
