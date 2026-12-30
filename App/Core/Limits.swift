@@ -1,6 +1,13 @@
 import Foundation
 import Synchronization
 
+/// The profile a question or an edit was asked for: it goes when another is in use.
+nonisolated struct Asked {
+    private let profile: String?
+    init(_ s: Setup) { profile = s.profile }
+    func holds(_ s: Setup) -> Bool { s.profile == profile }
+}
+
 /// A newer edit supersedes an older one only where their targets overlap. Moves keep their remaining apps or websites.
 nonisolated struct RouteEdits {
     enum Target: Hashable, Sendable {
@@ -177,6 +184,8 @@ nonisolated struct Limit: Equatable, Sendable {
     var unit: String
     var perTunnel: Bool
     var value: Int?
+    /// The plan has no cap of its own: only the user's figure warns.
+    var noFixedCap = false
 }
 
 nonisolated enum Limits {
@@ -188,6 +197,7 @@ nonisolated enum Limits {
         var unit: String
         /// How many of `count` are other apps' connections, where the provider says.
         var others = 0
+        var noFixedCap = false
     }
 
     /// Connections a provider last counted for the account beyond unbraid's own (its other apps'), and when: trusted for
@@ -219,7 +229,8 @@ nonisolated enum Limits {
     static func units(_ n: Int, _ unit: String) -> String { "\(n) \(unit)\(n == 1 ? "" : "s")" }
 
     /// `all`: what the provider counts in use, never shown as fewer than unbraid's own (a count can lag a moment behind).
-    static func line(_ name: String, _ limit: Int?, _ unit: String, _ n: Int, all: Int? = nil) -> String {
+    static func line(_ name: String, _ limit: Int?, _ unit: String, _ n: Int, all: Int? = nil, noFixedCap: Bool = false) -> String {
+        if noFixedCap { return "unbraid is using \(n) \(name) \(unit)\(n == 1 ? "" : "s")." + (limit.map { " Your warning is set to \($0)." } ?? "") }
         let all = all.map { max($0, n) }
         if let limit, let all {
             return "\(name) allows \(units(limit, unit)). \(all == 1 ? "1 is" : "\(all) are") in use, \(all == n ? "" : "\(n) of them ")by unbraid."
@@ -228,16 +239,21 @@ nonisolated enum Limits {
         return "unbraid is using \(n) \(name) \(unit)\(n == 1 ? "" : "s"). Check how many your plan allows: over the limit, routes can stop working without an error."
     }
 
+    static func title(noFixedCap: Bool) -> String { noFixedCap ? "Over your connection warning" : "Over your plan's limit" }
+
     /// `others` of the `n` are other apps' connections, where the provider says.
-    static func warning(_ name: String, _ limit: Int, _ unit: String, _ n: Int, others: Int = 0) -> String {
+    static func warning(_ name: String, _ limit: Int, _ unit: String, _ n: Int, others: Int = 0, noFixedCap: Bool = false) -> String {
+        if noFixedCap { return "You set a warning at \(units(limit, unit)) for \(name). This would make it \(n)." }
         let share = others > 0 ? ", \(others == 1 ? "1 of them" : "\(others) of them") in your other apps" : ""
         return "\(name) allows \(units(limit, unit)). This would make it \(n)\(share). Over the limit, routes can stop working without an error."
     }
     static func full(_ name: String, _ limit: Int?, _ unit: String) -> String {
         "All \(limit.map { "\($0) " } ?? "")\(name) \(unit)s are in use. Sign out another device, then try again."
     }
-    static func dropping(_ route: String, _ name: String, _ unit: String) -> String {
-        "\(route) keeps dropping. \(name) may be over its \(unit) limit."
+    /// Providers whose plans name no number of connections.
+    static func noFixedCap(_ provider: String) -> Bool { ["pia", "surfshark", "windscribe"].contains(provider) }
+    static func dropping(_ route: String, _ name: String, _ unit: String, noFixedCap: Bool = false) -> String {
+        noFixedCap ? "\(route) keeps dropping." : "\(route) keeps dropping. \(name) may be over its \(unit) limit."
     }
     static func effective(_ limit: Limit, _ own: String?) -> Int? {
         if let own, let n = Int(own), (1...999).contains(n) { return n }
@@ -250,11 +266,11 @@ nonisolated enum Limits {
         if routes.allSatisfy({ links[$0.id] != nil }) {
             return Set(routes.compactMap { r in links[r.id].map { Compiler.linkKey(r, $0) } }).count
         }
-        struct Identity: Hashable { var server: String?; var proto: String?; var route: String? }
+        struct Identity: Hashable { var server: String?; var city: String?; var proto: String?; var route: String? }
         return Set(routes.map { r in
             // AirVPN by host and name: it gives every server of a country one host name.
             Identity(server: r.loc.pinned.map { $0.host.isEmpty ? $0.name.lowercased() : provider == "airvpn" ? "\($0.host.lowercased())|\($0.name.lowercased())" : $0.host.lowercased() },
-                     proto: r.loc.proto, route: r.loc.pinned == nil ? r.id : nil)
+                     city: r.loc.pinCity, proto: r.loc.proto, route: r.loc.pinned == nil ? r.id : nil)
         }).count
     }
 
@@ -306,7 +322,7 @@ nonisolated enum Limits {
             let p = route.loc.provider
             guard seen.insert(p).inserted, let l = limits(p), l.perTunnel, let max = effective(l, new.opt(p, "limit")) else { continue }
             let own = tunnels(new, p, links: newLinks), other = others(p)
-            if own + other > max && own > tunnels(old, p, links: oldLinks) { return Over(provider: p, limit: max, count: own + other, unit: l.unit, others: other) }
+            if own + other > max && own > tunnels(old, p, links: oldLinks) { return Over(provider: p, limit: max, count: own + other, unit: l.unit, others: other, noFixedCap: l.noFixedCap) }
         }
         return nil
     }
@@ -335,7 +351,12 @@ nonisolated enum TestingRoutes {
             guard let route = setup.route(id), !active.contains(id) else { continue }
             var old = setup; old.testing = result.routes
             var next = old; next.testing.insert(id)
-            if let node = route.tsExit, let used = old.tsExit, node != used {
+            if route.nbExit != nil, setup.viaProblem(route) != nil {
+                result.errors[id] = "The route can't be used for the test."
+            } else if let node = route.nbExit,
+                      let used = Compiler.netbirdExitChoice(old, old.activeRoutes)?.nbExit, node != used {
+                result.errors[id] = "NetBird uses one exit node at a time, and another route uses it."
+            } else if let node = route.tsExit, let used = old.tsExit, node != used {
                 result.errors[id] = "Tailscale has one exit node at a time, and another route uses it."
             } else if let over = Limits.over(old, next, others: others, limits: limits) {
                 let name = Providers.get(over.provider)?.name ?? over.provider

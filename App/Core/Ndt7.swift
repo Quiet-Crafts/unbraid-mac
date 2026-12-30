@@ -35,6 +35,12 @@ nonisolated enum Ndt7 {
         hasProbe ? nil : "Speed testing isn't available on this connection. Reconnect and try again."
     }
 
+    /// The connection turned metered during an unapproved combined transfer.
+    static let meteredStoppedText = "Test stopped because the connection became metered. Start again to use it."
+    static func meteredStops(approved: Bool, phase: Phase) -> Bool {
+        !approved && (phase == .download || phase == .upload)
+    }
+
     static func nodeTestLabel(exit: String, capturedName: String?) -> String? {
         guard exit.hasPrefix(StatsMath.tsNode) else { return nil }
         if let capturedName, !capturedName.isEmpty { return capturedName }
@@ -59,6 +65,7 @@ nonisolated enum Ndt7 {
     /// Try the remaining candidates only when a server refuses the test.
     static func anyOf<T>(_ server: Server, run: (Server) async throws -> T) async throws -> (Server, T) {
         for candidate in [server] + server.others {
+            try Task.checkCancellation() // stopped: never start on another server
             do { return (candidate, try await run(candidate)) }
             catch is Refused { continue }
         }
@@ -84,6 +91,15 @@ nonisolated enum Ndt7 {
         catch { return nil }
     }
 
+    /// After a test the engine still holds the memory its transfers used (hundreds of MB). It is asked to hand that back
+    /// once it has closed the test's connections, and again later in case one lingered.
+    static func giveBack(wait: (Duration) async throws -> Void = { try await Task.sleep(for: $0) }, _ release: () async -> Void) async {
+        for pause in [Duration.seconds(10), .seconds(20)] {
+            do { try await wait(pause) } catch { return }
+            await release()
+        }
+    }
+
     /// Ping in ms: the median of five, and the lowest and highest.
     struct Ping: Hashable, Sendable {
         var median: Int
@@ -106,6 +122,18 @@ nonisolated enum Ndt7 {
     /// A server that drops the socket near the end (no close frame) still counts: its clock started before ours.
     static func transportFailed(elapsedMs: Int64, normalClose: Bool) -> Bool {
         !normalClose && elapsedMs < Int64(seconds) * 800
+    }
+
+    /// Whether a download that ended is no measurement. The server's reports alone aren't a download, and a server that
+    /// says it stopped for another reason than being done didn't finish the test, however late. [code]: the close code
+    /// the server sent; 0 (none), 1005 (without a reason) and 1006 (dropped) say nothing, so the time decides.
+    /// [cutOff]: this Mac ended it, past the test's time: the time decides too (the first data may have come late).
+    static func downloadFailed(elapsedMs: Int64, code: Int, data: Bool, cutOff: Bool) -> Bool {
+        guard data else { return true }
+        return switch cutOff ? 0 : code {
+        case 0, 1005, 1006: transportFailed(elapsedMs: elapsedMs, normalClose: false)
+        default: code != 1000
+        }
     }
 
     static func userAgent(_ version: String) -> String { "unbraid/\(version)" }

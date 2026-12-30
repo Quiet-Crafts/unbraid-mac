@@ -33,10 +33,12 @@ nonisolated enum ConfigVet {
         "fakeip": fields("type", "tag", "inet4_range"),
         "local": fields("type", "tag"),
         "udp": fields("type", "tag", "server", "server_port", "detour"),
+        "tcp": fields("type", "tag", "server", "server_port", "detour"),
         "https": fields("type", "tag", "server", "server_port", "path", "detour", "domain_resolver").merging(["tls": .object(fields("enabled", "server_name"))]) { $1 },
         "tls": fields("type", "tag", "server", "server_port", "detour", "domain_resolver").merging(["tls": .object(fields("enabled", "server_name"))]) { $1 },
         "openvpn": fields("type", "tag", "endpoint", "accept_default_resolvers", "fallback_server"),
         "tailscale": fields("type", "tag", "endpoint", "accept_default_resolvers"),
+        "netbird": fields("type", "tag", "endpoint"),
     ]
 
     private static let inbounds: [String: [String: Field]] = [
@@ -45,8 +47,11 @@ nonisolated enum ConfigVet {
         "mixed": fields("type", "tag", "listen", "listen_port").merging(["users": .objects(fields("username", "password"))]) { $1 },
     ]
 
+    private static let serverResolver: Field = .object(fields("server", "strategy"))
+
     private static let endpoints: [String: [String: Field]] = [
         "wireguard": fields("type", "tag", "mtu", "address", "private_key", "junk", "detour").merging([
+            "domain_resolver": serverResolver,
             "peers": .objects(fields("address", "port", "public_key", "pre_shared_key", "allowed_ips", "persistent_keepalive_interval")),
         ]) { $1 },
         // Everything Manual's OpenVPN import writes.
@@ -57,6 +62,7 @@ nonisolated enum ConfigVet {
             "ping_interval", "ping_restart_disabled", "ping_restart", "tls_timeout", "handshake_window", "explicit_exit_notify",
             "block_ipv6", "replay_window", "replay_window_time", "route_no_pull"
         ).merging([
+            "domain_resolver": serverResolver,
             "servers": .objects(fields("server", "server_port", "network")),
             "pull_filters": .objects(fields("action", "text")),
             "tls": .object(fields(
@@ -65,15 +71,19 @@ nonisolated enum ConfigVet {
                 "version_max", "cipher", "certificate_profile"
             ).merging(["control_wrap": .object(fields("type", "key", "direction"))]) { $1 }),
         ]) { $1 },
-        // No relay, advertised routes or exit node, SSH server or interface of its own.
-        "tailscale": fields("type", "tag", "state_directory", "hostname", "accept_routes", "auth_key", "control_url", "exit_node",
-                            "exit_node_allow_lan_access"),
+        // No relay, SSH server or interface of its own; advertised routes and the exit node only as the
+        // compiler writes it (see below).
+        "netbird": fields("type", "tag", "management_url", "setup_key", "private_key", "hostname", "exit_node"),
+        "tailscale": fields("type", "tag", "state_directory", "hostname", "accept_routes", "auth_key", "control_url", "exit_node", "inbound",
+                            "exit_node_allow_lan_access", "taildrop_receive", "taildrop_min_free_bytes", "advertise_exit_node", "advertise_routes",
+                            "listen_port"),
     ]
 
     private static let outbounds: [String: [String: Field]] = [
         "direct": fields("type", "tag"),
         // `network` is only ever the UDP hop of a disguised WireGuard tunnel (`ssHop`): an imported server never has one.
-        "shadowsocks": fields("type", "tag", "server", "server_port", "method", "password", "plugin", "plugin_opts", "network"),
+        "shadowsocks": fields("type", "tag", "server", "server_port", "method", "password", "plugin", "plugin_opts", "network")
+            .merging(["domain_resolver": serverResolver]) { $1 },
         // A proxy server route: SOCKS version 5, its login when it has one. Never in a sealed copy (`sealable`).
         "socks": fields("type", "tag", "server", "server_port", "version", "username", "password"),
         // The V2Ray hop of a disguised WireGuard tunnel: VMess over TCP with an HTTP header, as the compiler writes it.
@@ -83,6 +93,10 @@ nonisolated enum ConfigVet {
             ]) { $1 }),
         ]) { $1 },
     ]
+
+    /// The largest configuration taken. `SiteMatch.max` websites make about 1 MB of rules, and 10 MB when every name is as
+    /// long as a name can be (measured 2026-12-23): past this it can't be a setup's.
+    static let maxSize = 16 << 20
 
     /// What a routing rule may match on, and in a logical rule each of its own rules (those may also be inverted).
     private static let routeMatch = fields("inbound", "auth_user", "process_path_regex", "ip_cidr", "domain", "domain_suffix", "port",
@@ -126,16 +140,74 @@ nonisolated enum ConfigVet {
     /// The caller supplies report presence from the same input that built the config.
     @discardableResult
     static func check(_ config: String, tailnetDNSEnabled: Bool, hasTailnetDNSCopy: Bool) throws -> String {
+        let refused = Fail("The configuration was refused")
+        guard config.utf8.count <= maxSize else { throw refused }
+        // "Pause on trusted Wi-Fi": the branches may only take private addresses out of the tunnel, the rest is checked
+        // without them, and they must be exactly the ones that rest gets. A Wi-Fi field anywhere else is refused.
+        guard PauseOnWifi.goesByWifi(config) else {
+            return try checkWhole(config, tailnetDNSEnabled: tailnetDNSEnabled, hasTailnetDNSCopy: hasTailnetDNSCopy)
+        }
+        guard let paused = PauseOnWifi.stripped(config), !PauseOnWifi.goesByWifi(paused.rest), pauseStaysHome(paused.whole) else { throw refused }
+        let rest = try checkWhole(paused.rest, tailnetDNSEnabled: tailnetDNSEnabled, hasTailnetDNSCopy: hasTailnetDNSCopy)
+        guard PauseOnWifi.wrap(rest, home: paused.home) == paused.whole else { throw refused }
+        return paused.whole
+    }
+
+    /// Every check but the pause's own; never calls back into `check`.
+    private static func checkWhole(_ config: String, tailnetDNSEnabled: Bool, hasTailnetDNSCopy: Bool) throws -> String {
         let allowsTailnetDNS = tailnetDNSEnabled && hasTailnetDNSCopy
         do { return try checkBase(config, allowProtectedLocalNames: true, allowsTailnetDNS: allowsTailnetDNS) }
         catch { return try checkLocalNames(config, production: true, allowsTailnetDNS: allowsTailnetDNS) }
     }
 
+    /// The pause's limit, held here by itself (not by how the branches are made): what a vouched-for Wi-Fi sends direct
+    /// names only a home network's addresses (never Tailscale's own range), and a resolver asked directly has one.
+    private static func pauseStaysHome(_ config: String) -> Bool {
+        let ranges: [(UInt32, Int)] = [(0x0A00_0000, 8), (0xAC10_0000, 12), (0xC0A8_0000, 16)]
+        func private_(_ text: String) -> Bool {
+            let parts = text.split(separator: "/", omittingEmptySubsequences: false)
+            guard (1...2).contains(parts.count), ipv4(String(parts[0])), let length = parts.count == 2 ? Int(parts[1]) : 32,
+                  (0...32).contains(length) else { return false }
+            let a = parts[0].split(separator: ".").reduce(UInt32(0)) { $0 << 8 | UInt32($1)! }
+            return ranges.contains { base, bits in length >= bits && (a ^ base) >> UInt32(32 - bits) == 0 }
+        }
+        guard let root = (try? JSONSerialization.jsonObject(with: Data(config.utf8))) as? [String: Any],
+              let route = root["route"] as? [String: Any], let dns = root["dns"] as? [String: Any],
+              let rules = route["rules"] as? [[String: Any]], let servers = dns["servers"] as? [[String: Any]] else { return false }
+        /// How often a key stands anywhere in `value`.
+        func count(_ keys: Set<String>, _ value: Any) -> Int {
+            if let a = value as? [Any] { return a.reduce(0) { $0 + count(keys, $1) } }
+            guard let o = value as? [String: Any] else { return 0 }
+            return o.reduce(0) { $0 + (keys.contains($1.key.lowercased()) ? 1 : 0) + count(keys, $1.value) }
+        }
+        // A direct rule that goes by the Wi-Fi has exactly one address condition, private addresses only, as one of the
+        // parts that must all hold: the engine dials only what that one covers.
+        for rule in rules where rule["outbound"] as? String == "direct" && count(["wifi_ssid"], rule) > 0 {
+            let parts = rule["rules"] as? [[String: Any]] ?? []
+            guard rule["type"] as? String == "logical", rule["mode"] as? String == "and", rule["invert"] == nil,
+                  count(["ip_cidr", "ip_is_private", "rule_set"], rule) == 1,
+                  parts.contains(where: { part in
+                      guard part["invert"] == nil, part["type"] == nil, count(["domain", "domain_suffix", "domain_keyword", "domain_regex"], part) == 0,
+                            let list = part["ip_cidr"] as? [String], !list.isEmpty else { return false }
+                      return list.allSatisfy(private_)
+                  }) else { return false }
+        }
+        let tunnelled = Set(servers.filter { $0["detour"] as? String == "home-wg" }.compactMap { $0["tag"] as? String })
+        return servers.allSatisfy { server in
+            guard let tag = server["tag"] as? String, tag.hasSuffix("-lan"), tunnelled.contains(String(tag.dropLast(4))) else { return true }
+            if let resolver = server["domain_resolver"] as? String {
+                // The exact filter twin is also checked when the branches are rebuilt.
+                return server["detour"] as? String == "home-wg" && resolver.hasSuffix("-lan")
+            }
+            return server["detour"] == nil && private_(server["server"] as? String ?? "")
+        }
+    }
+
     @discardableResult
     private static func checkBase(_ config: String, allowProtectedLocalNames: Bool = false,
-                                  allowsTailnetDNS: Bool = false) throws -> String {
+                                  allowsTailnetDNS: Bool = false, localNameBoot: [[String: Any]] = []) throws -> String {
         let refused = Fail("The configuration was refused")
-        guard config.utf8.count <= 4 << 20, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
+        guard config.utf8.count <= ConfigVet.maxSize, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
               walk(parsed, cachePathAllowed: false), let root = parsed as? [String: Any], let r = folded(root),
               fits(r, sections), ["dns", "inbounds", "outbounds", "route"].allSatisfy({ r[$0] != nil }) else { throw refused }
         func object(_ v: Any?) throws -> [String: Any] {
@@ -158,7 +230,16 @@ nonisolated enum ConfigVet {
         let dns = try object(r["dns"]), route = try object(r["route"])
         let servers = try objects(dns["servers"]), inbounds = try objects(r["inbounds"])
         let endpoints = try objects(r["endpoints"]), outbounds = try objects(r["outbounds"]), exits = endpoints + outbounds
-        try typed(servers, Self.servers)
+        let refusalTag = "dns-filter-refused"
+        let refusals = servers.filter { type($0) == "hosts" }
+        let refusedHost: String?
+        if let refusal = refusals.first {
+            guard refusals.count == 1, Set(refusal.keys) == ["type", "tag", "predefined"],
+                  refusal["tag"] as? String == refusalTag, let entries = refusal["predefined"] as? [String: [Any]],
+                  entries.count == 1, let entry = entries.first, plainName(entry.key), entry.value.isEmpty else { throw refused }
+            refusedHost = entry.key
+        } else { refusedHost = nil }
+        try typed(servers.filter { type($0) != "hosts" }, Self.servers)
         guard servers.allSatisfy({ server in
             guard let value = server["fallback_server"] else { return true }
             guard type(server) == "openvpn", let ip = value as? String else { return false }
@@ -169,7 +250,7 @@ nonisolated enum ConfigVet {
         try typed(outbounds, Self.outbounds)
 
         let tuns = inbounds.filter { type($0) == "tun" }, proxies = inbounds.filter { type($0) == "mixed" }
-        guard tuns.count == 1, let tun = tuns.first, tun["address"] as? [String] == tunAddress, isFlag(tun["auto_route"]), tun["auto_route"] as? Bool == true,
+        guard tuns.count == 1, let tun = tuns.first, tunAddressFits(tun, endpoints), isFlag(tun["auto_route"]), tun["auto_route"] as? Bool == true,
               tun["stack"] as? String == "gvisor", tun["udp_mapping"] as? String == "address_and_port_dependent",
               let routed = tun["route_address"] as? [String], Set(routed).isSuperset(of: tunRoutes),
               Set(tun["route_exclude_address"] as? [String] ?? []).isSubset(of: localNetworks),
@@ -193,8 +274,25 @@ nonisolated enum ConfigVet {
         // Mullvad's Shadowsocks hop is the same kind of detour: UDP only, named for the one WireGuard endpoint that owns it,
         // and that endpoint's peer is this Mac's own loopback (the engine carries its packets through the hop).
         let ssHops = outbounds.filter(isSsHop)
+        // Only named servers reached directly through the Mac's own resolver can opt into IPv6.
+        for exit in exits {
+            guard let value = exit["domain_resolver"] else { continue }
+            let resolver = try object(value)
+            guard resolver["server"] as? String == "local", resolver["strategy"] as? String == "prefer_ipv4",
+                  servers.contains(where: { type($0) == "local" && $0["tag"] as? String == "local" }),
+                  exit["detour"] == nil, !isSsHop(exit) else { throw refused }
+            if type(exit) == "wireguard" {
+                guard try objects(exit["peers"]).contains(where: { serverByName($0["address"]) }) else { throw refused }
+            } else {
+                let remotes = exit["servers"] == nil ? [exit] : try objects(exit["servers"])
+                guard remotes.contains(where: {
+                    $0["network"] as? String != "udp4" && $0["network"] as? String != "tcp4" && serverByName($0["server"])
+                }) else { throw refused }
+            }
+        }
         let hops = outbounds.filter { type($0) == "vmess" } + ssHops
-        guard outbounds.allSatisfy({ type($0) != "shadowsocks" || isSsHop($0) || $0["network"] == nil }),
+        // An imported server behind a plugin always says TCP only: a copy sealed by an older version without it is refused.
+        guard outbounds.allSatisfy({ type($0) != "shadowsocks" || isSsHop($0) || ($0["plugin"] == nil ? $0["network"] == nil : tcpOnly($0)) }),
               hops.allSatisfy({ type($0) == "vmess" ? vmessHop($0) : ssHop($0) }), let hopTags = tags(hops) else { throw refused }
         let detours = endpoints.compactMap { $0["detour"] }
         guard detours.allSatisfy({ $0 is String }), endpoints.allSatisfy({ $0["detour"] == nil || type($0) == "wireguard" }),
@@ -240,9 +338,37 @@ nonisolated enum ConfigVet {
             }
         }) else { throw refused }
         for item in exits {
+            // Files are taken only with the compiler's own two values together. The folder they land in is the
+            // extension's to name (`owned`), never the app's.
+            if item["taildrop_receive"] != nil || item["taildrop_min_free_bytes"] != nil {
+                guard type(item) == "tailscale", isFlag(item["taildrop_receive"]), item["taildrop_receive"] as? Bool == true,
+                      !isFlag(item["taildrop_min_free_bytes"]), item["taildrop_min_free_bytes"] as? Int == Int(Taildrop.floor) else { throw refused }
+            }
+            if let routes = item["advertise_routes"] {
+                guard type(item) == "tailscale", let ranges = routes as? [String], LocalNetworks.validList(ranges) else { throw refused }
+            }
+            // This Mac is offered as an exit node only as the compiler writes it: a flag with the value true, and never
+            // while the endpoint uses an exit node of its own.
+            if let offer = item["advertise_exit_node"] {
+                guard type(item) == "tailscale", isFlag(offer), offer as? Bool == true, item["exit_node"] == nil else { throw refused }
+            }
             // Tailscale writes its state as root: only into its own folder. Its control server only over HTTPS: over
             // plain HTTP a network attacker could hand it a fake control-server key.
-            if let dir = item["state_directory"], dir as? String != "tailscale" { throw refused }
+            if type(item) == "netbird" {
+                guard item["tag"] as? String == "home-nb", let address = item["management_url"] as? String,
+                      let url = URLComponents(string: address), url.scheme == "https", url.host?.isEmpty == false,
+                      url.user == nil, url.password == nil, url.path.isEmpty || url.path == "/",
+                      url.query == nil, url.fragment == nil,
+                      let key = item["private_key"] as? String, Data(base64Encoded: key)?.count == 32,
+                      let hostname = item["hostname"] as? String, !hostname.isEmpty,
+                      ["setup_key", "exit_node"].allSatisfy({ item[$0] == nil || (item[$0] as? String)?.isEmpty == false })
+                else { throw refused }
+            }
+            if type(item) == "tailscale", tailscaleID(item["state_directory"] as? String) == nil { throw refused }
+            // Its own port, from the range nothing else is given: as the compiler writes it.
+            if let port = item["listen_port"] {
+                guard type(item) == "tailscale", !isFlag(port), let n = port as? Int, (49_152...65_535).contains(n) else { throw refused }
+            }
             if let url = item["control_url"] {
                 guard let c = URLComponents(string: url as? String ?? ""), c.scheme == "https", !(c.host ?? "").isEmpty, c.user == nil,
                       c.password == nil else { throw refused }
@@ -253,20 +379,29 @@ nonisolated enum ConfigVet {
         }
         // What the compiler always writes, so nothing is left to the engine's defaults: a final route and resolvers, every
         // name pointing at something that exists.
-        // At most one Tailscale endpoint: each user's engine has one sealed Tailscale state, and two nodes would take
+        // At most one Tailscale endpoint: one engine has one state store, and two nodes would take
         // turns overwriting it.
-        guard exits.count(where: { type($0) == "tailscale" }) <= 1,
+        let netbirdServers = servers.filter { type($0) == "netbird" }
+        guard netbirdServers.count <= 1, netbirdServers.allSatisfy({
+                  $0["tag"] as? String == "dns-netbird" && $0["endpoint"] as? String == "home-nb"
+              }),
+              exits.count(where: { type($0) == "netbird" }) <= 1,
+              exits.count(where: { type($0) == "tailscale" }) <= 1,
               let exitTags = tags(exits), let serverTags = tags(servers), !serverTags.isEmpty,
+              let bootTags = tags(servers + localNameBoot),
               let final = route["final"] as? String, exitTags.contains(final), !hopTags.contains(final),
               servers.allSatisfy({ s in s["detour"] == nil || exitTags.contains(s["detour"] as? String ?? "") && !hopTags.contains(s["detour"] as? String ?? "") }),
-              servers.allSatisfy({ s in s["domain_resolver"] == nil || (serverTags.contains(s["domain_resolver"] as? String ?? "") && s["domain_resolver"] as? String != s["tag"] as? String) }),
+              servers.allSatisfy({ s in s["domain_resolver"] == nil || (bootTags.contains(s["domain_resolver"] as? String ?? "") && s["domain_resolver"] as? String != s["tag"] as? String) }),
               // A tunnel's own resolver asks through an endpoint of its kind.
               servers.allSatisfy({ s in
                   s["endpoint"] == nil || endpoints.contains { $0["tag"] as? String == s["endpoint"] as? String && type($0) == (type(s) == "openvpn" ? "openvpn-client" : type(s)) }
               }),
-              serverTags.contains(dns["final"] as? String ?? ""),
-              serverTags.contains(route["default_domain_resolver"] as? String ?? ""),
-              namesOnly(serverTags, in: dns["rules"]), namesOnly(serverTags, in: route["rules"]) else { throw refused }
+              serverTags.subtracting([refusalTag]).contains(dns["final"] as? String ?? ""),
+              serverTags.subtracting([refusalTag]).contains(route["default_domain_resolver"] as? String ?? ""),
+              namesOnly(serverTags.subtracting([refusalTag]), in: dns["rules"]),
+              namesOnly(serverTags.subtracting([refusalTag]), in: route["rules"]) else { throw refused }
+        // Plain lookups over TCP only through a tunnel that carries nothing else.
+        guard servers.allSatisfy({ s in type(s) != "tcp" || outbounds.contains { tcpOnly($0) && $0["tag"] as? String == s["detour"] as? String } }) else { throw refused }
         for server in servers where ["https", "tls"].contains(type(server)) {
             guard let address = server["server"] as? String, !address.isEmpty,
                   let port = server["server_port"] as? Int, !isFlag(server["server_port"]), (1...65535).contains(port),
@@ -275,16 +410,27 @@ nonisolated enum ConfigVet {
                   type(server) != "https" || ((server["path"] as? String)?.hasPrefix("/") == true) else { throw refused }
             guard ipv4(address) || server["domain_resolver"] is String else { throw refused }
             if let resolver = server["domain_resolver"] as? String {
+                if resolver == refusalTag {
+                    guard address == refusedHost else { throw refused }
+                    continue
+                }
                 // A tunnel's own resolver (an OpenVPN server's, the tailnet's) names a server reached through that tunnel.
-                guard let boot = servers.first(where: { $0["tag"] as? String == resolver }),
-                      ["udp", "openvpn", "tailscale", "local"].contains(type(boot)) else { throw refused }
+                guard let boot = (servers + localNameBoot).first(where: { $0["tag"] as? String == resolver }),
+                      ["udp", "tcp", "openvpn", "tailscale", "netbird", "local"].contains(type(boot)) else { throw refused }
+                // A network's rule asked through the default route looks the name up there; the filter stays on its own route.
+                if localNameBoot.contains(where: { $0["tag"] as? String == resolver }), boot["detour"] as? String == final,
+                   previewOutsideResolver(boot["server"] as? String ?? "") { continue }
                 if let detour = server["detour"] as? String {
-                    guard boot["detour"] as? String == detour || ["openvpn", "tailscale"].contains(type(boot)) && boot["endpoint"] as? String == detour else { throw refused }
+                    if (localNameBoot.contains { $0["tag"] as? String == resolver } || ["dns-tailnet", "dns-netbird"].contains(resolver)),
+                       outbounds.contains(where: { $0["tag"] as? String == detour && type($0) == "socks" }) { continue }
+                    guard boot["detour"] as? String == detour || ["openvpn", "tailscale", "netbird"].contains(type(boot)) && boot["endpoint"] as? String == detour else { throw refused }
                 } else if type(boot) != "local" { throw refused }
             }
         }
         let routeRules = try objects(route["rules"]), dnsRules = try objects(dns["rules"])
-        guard routeRules.allSatisfy({ routeRule($0, exits: exitTags.subtracting(hopTags)) }), dnsRules.allSatisfy(dnsRule) else { throw refused }
+        guard routeRules.allSatisfy({ routeRule($0, exits: exitTags.subtracting(hopTags)) }), dnsRules.allSatisfy({
+                  dnsRule($0) || !netbirdServers.isEmpty && netbirdResponseRule($0)
+              }) else { throw refused }
         let fake = servers.filter { type($0) == "fakeip" }
         guard fake.count == 1, let range = fake[0]["inet4_range"] as? String else { throw refused }
         let noDrop = routeRules.filter { $0["no_drop"] != nil }
@@ -302,7 +448,8 @@ nonisolated enum ConfigVet {
             let keys = Set(rule.keys)
             return rule["action"] as? String == "reject" && isFlag(rule["no_drop"]) && rule["no_drop"] as? Bool == true
                 && (keys == ["action", "no_drop"] || keys == ["process_path_regex", "action", "no_drop"] || keys == ["ip_cidr", "action", "no_drop"]
-                    || keys == ["domain", "domain_suffix", "action", "no_drop"])
+                    || keys == ["domain", "domain_suffix", "action", "no_drop"]
+                    || keys == ["domain", "domain_suffix", "network", "action", "no_drop"] && rule["network"] as? String == "udp")
         }) else { throw refused }
         let unspecified = Set(["0.0.0.0/32", "::/128"])
         let guards = routeRules.indices.filter { index in
@@ -545,11 +692,220 @@ nonisolated enum ConfigVet {
         return action == "route" ? rule["server"] != nil : ["REFUSED", "NXDOMAIN", "NOERROR"].contains(rule["rcode"] as? String ?? "")
     }
 
+    /// The flat name predicates used by the mesh DNS and TUN rules.
+    private static func meshNameMatch(_ match: [String: Any], inverted: Bool = false) -> Bool {
+        let name = match["domain_suffix"] ?? match["domain"]
+        let keys = Set(match.keys)
+        let siteKeys: Set<String> = inverted ? ["domain", "domain_suffix", "invert"] : ["domain", "domain_suffix"]
+        if keys == siteKeys, !inverted || trueFlag(match["invert"]),
+           let domains = match["domain"] as? [String], !domains.isEmpty, domains.allSatisfy(plainName) {
+            return match["domain_suffix"] as? [String] == domains.map { "." + $0 }
+        }
+        let validKeys: [Set<String>] = inverted ? [["domain_suffix", "invert"], ["domain", "invert"]]
+            : [["domain_suffix"], ["domain"]]
+        guard validKeys.contains(keys), (!inverted || trueFlag(match["invert"])), let names = name as? [String], !names.isEmpty else { return false }
+        return names.allSatisfy { plainName($0.hasPrefix(".") ? String($0.dropFirst()) : $0) }
+    }
+
+    /// Check a mesh rule with one name predicate or a conjunction of them.
+    private static func meshNamedRule(_ rule: [String: Any], action: Set<String>) -> Bool {
+        let match = rule.filter { !action.contains($0.key) }
+        if meshNameMatch(match) { return true }
+        guard Set(match.keys) == ["type", "mode", "rules"], match["type"] as? String == "logical",
+              match["mode"] as? String == "and", let own = match["rules"] as? [[String: Any]], (1...4).contains(own.count),
+              let first = own.first, meshNameMatch(first) else { return false }
+        return own.dropFirst().allSatisfy { meshNameMatch($0, inverted: true) || meshNameMatch($0) }
+    }
+
+    /// Check the peer-address lookup and its response tests as emitted by the compiler.
+    private static func netbirdResponseRule(_ rule: [String: Any]) -> Bool {
+        guard rule["type"] as? String == "logical", rule["mode"] as? String == "and",
+              let children = rule["rules"] as? [[String: Any]], (2...5).contains(children.count),
+              let first = children.first, Set(first.keys) == ["domain_suffix"],
+              let zone = nameList(first["domain_suffix"]), zone.count <= 2,
+              let ask = children.firstIndex(where: { Set($0.keys) == ["inbound", "query_type"] }), ask > 0,
+              children[ask]["inbound"] as? [String] == ["tun"], children[ask]["query_type"] as? [String] == ["A"],
+              children[1..<ask].allSatisfy({ child in
+                  trueFlag(child["invert"]) && (Set(child.keys) == ["domain", "invert"] && nameList(child["domain"]) != nil
+                      || Set(child.keys) == ["domain_suffix", "invert"] && nameList(child["domain_suffix"]) != nil)
+              }) else { return false }
+        let base: Set<String> = ["type", "mode", "rules", "action"]
+        let keys = Set(rule.keys)
+        if rule["action"] as? String == "evaluate" {
+            return ask == children.count - 1 && keys == base.union(["server", "disable_optimistic_cache"])
+                && ["dns-netbird", "dns-tailnet"].contains(rule["server"] as? String ?? "") && trueFlag(rule["disable_optimistic_cache"])
+        }
+        guard ask == children.count - 2, let match = children.last, trueFlag(match["match_response"]) else { return false }
+        let evidence = Set(match.keys)
+        let validMatch = evidence == ["match_response"]
+            || evidence == ["match_response", "ip_cidr"] && (match["ip_cidr"] as? [String])?.isEmpty == false
+            || evidence == ["match_response", "ip_accept_any"] && trueFlag(match["ip_accept_any"])
+        let fake = Set(rule.keys) == ["type", "mode", "rules", "server", "rewrite_ttl"]
+            && rule["server"] as? String == "fake" && !isFlag(rule["rewrite_ttl"]) && rule["rewrite_ttl"] as? Int == 1
+            && evidence == ["match_response", "ip_cidr"]
+        return validMatch && (fake || keys == base && rule["action"] as? String == "respond"
+            || keys == base.union(["rcode"]) && rule["action"] as? String == "predefined" && rule["rcode"] as? String == "REFUSED")
+    }
+
     /// tsnet's own folder for [uid]'s engine (tailnet lock state, certificates), beside the engine's working files.
-    static func tailscaleDirectory(_ uid: uid_t) -> String { "tailscale-\(uid)" }
+    static func tailscaleFolder(_ account: String?) -> String { "tailscale" + (account.map { "-" + $0 } ?? "") }
+
+    static func validAccount(_ id: String) -> Bool {
+        id.utf8.count == 8 && id.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+
+    private static func tailscaleID(_ folder: String?) -> String? {
+        if folder == "tailscale" { return "" }
+        guard let folder, folder.hasPrefix("tailscale-") else { return nil }
+        let id = String(folder.dropFirst("tailscale-".count))
+        return validAccount(id) ? id : nil
+    }
+
+    static func tailscaleDirectory(_ uid: uid_t, account: String = "") -> String {
+        "tailscale-\(uid)" + (account.isEmpty ? "" : "-" + account)
+    }
+
+    static func matchesState(_ name: String, uid: uid_t, account: String?) -> Bool {
+        if let account { return name == tailscaleDirectory(uid, account: account) }
+        let base = tailscaleDirectory(uid)
+        return name == base || name.hasPrefix(base + "-")
+    }
+
+    /// Read the checked configuration, including when it came from the unattended seal.
+    static func tailscaleAccount(_ checked: String) throws -> String? {
+        guard let root = try JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any] else { throw Fail("Invalid configuration") }
+        for (key, value) in root where ["endpoints", "outbounds"].contains(key.lowercased()) {
+            for item in value as? [[String: Any]] ?? [] {
+                guard (item.first { $0.key.lowercased() == "type" }?.value as? String)?.lowercased() == "tailscale" else { continue }
+                if let dir = item.first(where: { $0.key.lowercased() == "state_directory" }) {
+                    guard let id = tailscaleID(dir.value as? String) else { throw Fail("Invalid state folder") }
+                    return id
+                }
+                return ""
+            }
+        }
+        return nil
+    }
+
+    /// The tun's addresses: the compiler's two, and with `inbound` on the Tailscale endpoint a third, this node's own
+    /// tailnet IPv4 alone (`Inbound.isTailnetAddress`), with the smaller packet size that goes with it.
+    private static func tunAddressFits(_ tun: [String: Any], _ endpoints: [[String: Any]]) -> Bool {
+        guard let address = tun["address"] as? [String] else { return false }
+        guard let inbound = endpoints.first(where: { $0["inbound"] != nil }) else { return address == tunAddress }
+        guard (inbound["type"] as? String)?.lowercased() == "tailscale", isFlag(inbound["inbound"]), inbound["inbound"] as? Bool == true,
+              !isFlag(tun["mtu"]), tun["mtu"] as? Int == inboundMtu, address.count == tunAddress.count + 1,
+              Array(address.dropLast()) == tunAddress, let extra = address.last, extra.hasSuffix("/32") else { return false }
+        return Inbound.isTailnetAddress(String(extra.dropLast(3)))
+    }
+
+    static let inboundMtu = 1280
+
+    /// [run] (a checked config) with incoming connections only for [node], the address the extension has saved for this
+    /// user's node. Any other, or nil (switched off, or not known): the option and the address are taken out and the
+    /// packet size is the usual one, so a sealed copy made while the switch was on opens nothing.
+    static func inbound(_ run: String, node: String?) throws -> String {
+        let refused = Fail("The configuration was refused")
+        guard var root = try? JSONSerialization.jsonObject(with: Data(run.utf8)) as? [String: Any] else { throw refused }
+        // The compiler's spelling: a config that spells these another way was checked, and is treated as asking too.
+        func key(_ o: [String: Any], _ name: String) -> String? { o.keys.first { $0.lowercased() == name } }
+        guard let section = key(root, "endpoints"), var endpoints = root[section] as? [[String: Any]],
+              endpoints.contains(where: { key($0, "inbound") != nil }),
+              let list = key(root, "inbounds"), var inbounds = root[list] as? [[String: Any]],
+              let at = inbounds.firstIndex(where: { o in key(o, "type").flatMap { o[$0] as? String }?.lowercased() == "tun" }),
+              let addresses = key(inbounds[at], "address"), let extra = (inbounds[at][addresses] as? [String])?.last else { return run }
+        if let node, extra == "\(node)/32" { return run }
+        for i in endpoints.indices { if let k = key(endpoints[i], "inbound") { endpoints[i][k] = nil } }
+        inbounds[at][addresses] = tunAddress
+        inbounds[at][key(inbounds[at], "mtu") ?? "mtu"] = 9000
+        root[section] = endpoints
+        root[list] = inbounds
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { throw refused }
+        return text
+    }
+
+    /// Whether [run] (a checked config) has the engine take files.
+    static func receivesFiles(_ run: String) -> Bool {
+        tailscaleEndpoints(run).contains { o in o.contains { $0.key.lowercased() == "taildrop_receive" && $0.value as? Bool == true } }
+    }
+
+    /// Whether [run] (a checked config) has the engine offer this Mac as an exit node.
+    static func advertisesExitNode(_ run: String) -> Bool {
+        tailscaleEndpoints(run).contains { o in o.contains { $0.key.lowercased() == "advertise_exit_node" && $0.value as? Bool == true } }
+    }
+
+    /// "Reach your tailnet" is on: the tailnet's own addresses go to Tailscale. An exit route alone doesn't ask for that.
+    static func reachesTailnet(_ run: String) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(run.utf8)) as? [String: Any],
+              let route = root["route"] as? [String: Any], let rules = route["rules"] as? [[String: Any]] else { return false }
+        let tags = tailscaleEndpoints(run).compactMap { $0["tag"] as? String }
+        return rules.contains { rule in
+            guard let tag = rule["outbound"] as? String, tags.contains(tag) else { return false }
+            return (rule["ip_cidr"] as? [String])?.contains("100.64.0.0/10") == true
+        }
+    }
+
+    static func sharesNetworks(_ run: String) -> [String] {
+        tailscaleEndpoints(run).flatMap { item in
+            item.first { $0.key.lowercased() == "advertise_routes" }?.value as? [String] ?? []
+        }
+    }
+
+    /// A sealed copy can outlive both an edit and an Off.
+    static func sharedNetworks(_ checked: String, allowed: [String]) throws -> String {
+        guard !sharesNetworks(checked).allSatisfy(allowed.contains) else { return checked }
+        let refused = Fail("The configuration was refused")
+        guard var root = try JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any] else { throw refused }
+        for section in Array(root.keys) where section.lowercased() == "endpoints" {
+            guard var items = root[section] as? [[String: Any]] else { throw refused }
+            for i in items.indices {
+                for key in Array(items[i].keys) where key.lowercased() == "advertise_routes" {
+                    let kept = (items[i][key] as? [String] ?? []).filter(allowed.contains)
+                    items[i][key] = kept.isEmpty ? nil : kept
+                }
+            }
+            root[section] = items
+        }
+        return String(decoding: try JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes, .sortedKeys]), as: UTF8.self)
+    }
+
+    private static func tailscaleEndpoints(_ config: String) -> [[String: Any]] {
+        guard let root = try? JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any] else { return [] }
+        return root.filter { $0.key.lowercased() == "endpoints" }.flatMap { $0.value as? [[String: Any]] ?? [] }
+    }
+
+    /// [checked] with files taken only while this user's choice is on (`allowed`): a sealed copy made while it was takes
+    /// nothing once it is off.
+    static func taildrop(_ checked: String, allowed: Bool) throws -> String {
+        guard !allowed, tailscaleEndpoints(checked).contains(where: { $0.keys.contains { $0.lowercased().hasPrefix("taildrop_") } }) else { return checked }
+        let refused = Fail("The configuration was refused")
+        guard var root = try? JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any] else { throw refused }
+        for section in Array(root.keys) where section.lowercased() == "endpoints" {
+            guard let items = root[section] as? [[String: Any]] else { throw refused }
+            root[section] = items.map { $0.filter { !$0.key.lowercased().hasPrefix("taildrop_") } }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { throw refused }
+        return text
+    }
+
+    /// [checked] with this Mac offered as an exit node only while this user's choice is on (`allowed`): a sealed copy
+    /// made while it was offers nothing once it is off.
+    static func exitNode(_ checked: String, allowed: Bool) throws -> String {
+        guard !allowed, tailscaleEndpoints(checked).contains(where: { $0.keys.contains { $0.lowercased() == "advertise_exit_node" } }) else { return checked }
+        let refused = Fail("The configuration was refused")
+        guard var root = try? JSONSerialization.jsonObject(with: Data(checked.utf8)) as? [String: Any] else { throw refused }
+        for section in Array(root.keys) where section.lowercased() == "endpoints" {
+            guard let items = root[section] as? [[String: Any]] else { throw refused }
+            root[section] = items.map { $0.filter { $0.key.lowercased() != "advertise_exit_node" } }
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: root, options: [.withoutEscapingSlashes, .sortedKeys]),
+              let text = String(data: data, encoding: .utf8) else { throw refused }
+        return text
+    }
 
     /// What the engine runs for [uid]: the checked config with every Tailscale endpoint's folder that user's own, as its
-    /// node identity already is. The compiler writes (and `check` allows) only "tailscale"; the revision and the sealed copy
+    /// node identity already is. The revision and the sealed copy
     /// stay those of the checked config, so this is applied to what runs and nothing else.
     static func owned(_ checked: String, by uid: uid_t) throws -> String {
         let refused = Fail("The configuration was refused")
@@ -557,10 +913,17 @@ nonisolated enum ConfigVet {
         // Names were checked ASCII and unique regardless of case, which is how the engine reads them.
         for section in Array(root.keys) where ["endpoints", "outbounds"].contains(section.lowercased()) {
             guard let items = root[section] as? [Any] else { continue }
-            root[section] = items.map { item -> Any in
+            root[section] = try items.map { item -> Any in
                 guard var o = item as? [String: Any], (o.first { $0.key.lowercased() == "type" }?.value as? String)?.lowercased() == "tailscale" else { return item }
-                for key in Array(o.keys) where key.lowercased() == "state_directory" { o[key] = nil }
-                o["state_directory"] = tailscaleDirectory(uid)
+                var account = ""
+                for key in Array(o.keys) where key.lowercased() == "state_directory" {
+                    guard let id = tailscaleID(o.removeValue(forKey: key) as? String) else { throw refused }
+                    account = id
+                }
+                o["state_directory"] = tailscaleDirectory(uid, account: account)
+                // Each user's files land in their own folder; without the option there is none.
+                for key in Array(o.keys) where key.lowercased() == "taildrop_directory" { o[key] = nil }
+                if o.contains(where: { $0.key.lowercased() == "taildrop_receive" }) { o["taildrop_directory"] = Taildrop.directory(uid) }
                 return o
             }
         }
@@ -586,6 +949,11 @@ nonisolated enum ConfigVet {
     /// keeps the `r-` tag of its route, so no server starts with it.
     private static func isSsHop(_ o: [String: Any]) -> Bool {
         (o["type"] as? String)?.lowercased() == "shadowsocks" && (o["tag"] as? String)?.hasPrefix("ss-r-") == true
+    }
+
+    /// A Shadowsocks server behind a plugin, which carries TCP only.
+    private static func tcpOnly(_ o: [String: Any]) -> Bool {
+        (o["type"] as? String)?.lowercased() == "shadowsocks" && o["network"] as? String == "tcp" && o["plugin"] is String && !isSsHop(o)
     }
 
     /// The one address rule for a Shadowsocks server (Mullvad's catalogue, a saved hop, and this check): a plain dotted IPv4
@@ -615,6 +983,11 @@ nonisolated enum ConfigVet {
         return !(p[0] == 0 || p[0] == 10 || p[0] == 127 || p[0] >= 224 || (p[0] == 169 && p[1] == 254)
             || (p[0] == 172 && (16...31).contains(p[1])) || (p[0] == 192 && p[1] == 168) || (p[0] == 100 && (64...127).contains(p[1]))
             || (p[0] == 198 && (18...19).contains(p[1])))
+    }
+
+    private static func serverByName(_ value: Any?) -> Bool {
+        guard let host = value as? String else { return false }
+        return !host.contains(":") && !ipv4(host)
     }
 
     private static func ipv4(_ address: String) -> Bool {
@@ -807,7 +1180,7 @@ nonisolated extension ConfigVet {
 
     private static func checkLocalNames(_ config: String, production: Bool, allowsTailnetDNS: Bool) throws -> String {
         let refused = Fail("The configuration was refused")
-        guard config.utf8.count <= 4 << 20, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
+        guard config.utf8.count <= ConfigVet.maxSize, let parsed = try? JSONSerialization.jsonObject(with: Data(config.utf8)),
               walk(parsed, cachePathAllowed: false), let raw = parsed as? [String: Any], var root = folded(raw) else { throw refused }
         func section(_ key: String) throws -> [String: Any] {
             guard let v = root[key] else { return [:] }
@@ -833,7 +1206,7 @@ nonisolated extension ConfigVet {
         root["dns"] = dns
         root["route"] = route
         guard let rest = try? JSONSerialization.data(withJSONObject: root) else { throw refused }
-        try checkBase(String(decoding: rest, as: UTF8.self))
+        try checkBase(String(decoding: rest, as: UTF8.self), localNameBoot: manual.servers.compactMap { object(servers[$0]) })
         guard let data = try? JSONSerialization.data(withJSONObject: parsed, options: [.withoutEscapingSlashes, .sortedKeys]),
               let canonical = String(data: data, encoding: .utf8) else { throw refused }
         return canonical
@@ -910,15 +1283,19 @@ nonisolated extension ConfigVet {
             // The scope rules (process and website refusals, the ownerless refusal, the trusted names' refusal) and the
             // guard: before their section's groups.
             var scopes: [ManualScope] = [], protected = 0, ownerless = 0
+            // A website is an exact name and all under it, as a report's record and its wildcard can be: only the local
+            // names' own list tells the two apart.
+            let localNames = dnsEntries.map(\.name).sorted()
+            func ours(_ scope: ManualScope) -> Bool { !scope.names.contains(where: ConfigVet.manualRecordName) || scope.names == localNames }
             var dnsTaken = Set(dnsBlock), routeTaken = Set(routeBlock)
             for (i, rule) in d.enumerated() where !dnsBlock.contains(i) {
-                guard let scope = ConfigVet.manualDNSScope(rule) else { continue }
+                guard let scope = ConfigVet.manualDNSScope(rule), ours(scope) else { continue }
                 guard i < dnsBlock.lowerBound else { return nil }
                 scopes.append(scope)
                 dnsTaken.insert(i)
             }
             for (i, rule) in r.enumerated() where !routeBlock.contains(i) {
-                guard let (scope, kind) = ConfigVet.manualRouteScope(rule) else { continue }
+                guard let (scope, kind) = ConfigVet.manualRouteScope(rule), ours(scope) else { continue }
                 guard i < routeBlock.lowerBound else { return nil }
                 scopes.append(scope)
                 if kind == .protected { protected += 1 }
@@ -936,10 +1313,10 @@ nonisolated extension ConfigVet {
                 guard dnsTaken.isEmpty, routeTaken.isEmpty, resolvers.isEmpty else { return nil }
                 return
             }
+            let hasNetbird = s.contains { $0["type"] as? String == "netbird" && $0["tag"] as? String == "dns-netbird" }
             let reverseNames = names.filter(ConfigVet.previewReverse)
-            // The two report lists each have a cap of 64, in addition to the 32 saved rules.
-            guard reverseNames.count <= 64, names.count - reverseNames.count <= 96, Set(names).count == names.count,
-                  zip(names, names.dropFirst()).allSatisfy({ a, b in (-a.utf8.count, a) < (-b.utf8.count, b) }) else { return nil }
+            guard ConfigVet.fitsLocalNames(total: names.count, reverse: reverseNames.count, reports: hasNetbird ? 2 : 1), Set(names).count == names.count,
+                  zip(names, names.dropFirst()).allSatisfy({ a, b in (-ConfigVet.manualNameRank(a), a) < (-ConfigVet.manualNameRank(b), b) }) else { return nil }
 
             var pins: [String: ManualPin] = [:]
             let full = ["0.0.0.0/0"]
@@ -953,11 +1330,14 @@ nonisolated extension ConfigVet {
             }
             let tailnetRanges = tailnet?["exit_node"] == nil ? ConfigVet.previewPrivateRanges : full
             let allowsReportRules = allowsTailnetDNS && hasTailnetAccess
-            if production, !allowsReportRules {
+            if production, !allowsReportRules && !hasNetbird {
                 guard names.count <= 32, names.allSatisfy(ConfigVet.storedPreviewName),
                       dnsEntries.allSatisfy({ $0.excluding == nil }) else { return nil }
             }
+            let nb = e.first { $0["tag"] as? String == "home-nb" && $0["type"] as? String == "netbird" }
             for (k, (lookup, connection)) in zip(dnsEntries, routeEntries).enumerated() {
+                let record = ConfigVet.manualRecordName(lookup.name)
+                if record && (!hasNetbird || lookup.excluding != nil) { return nil }
                 guard lookup.tag == connection.tag, lookup.excluding == connection.excluding,
                       lookup.excluding.map({ $0.hasSuffix("." + lookup.name) && !ConfigVet.previewReverse(lookup.name) }) ?? true
                 else { return nil }
@@ -965,8 +1345,12 @@ nonisolated extension ConfigVet {
                 guard let pin = connection.pin, !ConfigVet.previewReverse(lookup.name) else { return nil }
                 if pin.endpoint == "home-wg", lookup.excluding != nil { return nil }
                 if tag == "dns-tailnet" {
-                    guard pin.endpoint == "home-ts", allowsReportRules, pin.ranges == tailnetRanges else { return nil }
+                    guard !record, pin.endpoint == "home-ts", allowsReportRules, pin.ranges == tailnetRanges else { return nil }
+                } else if tag == "dns-netbird" {
+                    guard record, hasNetbird, let nb, pin.endpoint == "home-nb",
+                          pin.ranges == (nb["exit_node"] == nil ? ConfigVet.previewPrivateRanges : full) else { return nil }
                 } else {
+                    guard !record else { return nil }
                     guard tag == "dns-rule-\(k)", ConfigVet.storedPreviewName(lookup.name) else { return nil }
                     pins[tag] = pin
                 }
@@ -974,7 +1358,7 @@ nonisolated extension ConfigVet {
             guard resolvers.count == pins.count, Set(resolvers.compactMap { s[$0]["tag"] as? String }) == Set(pins.keys),
                   resolvers.allSatisfy({ i in
                       let server = s[i]
-                      guard Set(server.keys) == ["type", "tag", "server", "detour"], server["type"] as? String == "udp",
+                      guard Set(server.keys) == ["type", "tag", "server", "detour"], let kind = server["type"] as? String, ["udp", "tcp"].contains(kind),
                             let address = server["server"] as? String, ConfigVet.localNameServer(address),
                             let tag = server["tag"] as? String, let pin = pins[tag], server["detour"] as? String == pin.endpoint
                       else { return false }
@@ -982,13 +1366,24 @@ nonisolated extension ConfigVet {
                       case "home-wg":
                           return e.contains { $0["tag"] as? String == pin.endpoint && $0["type"] as? String == "wireguard" }
                       case "home-ts":
+                          // A public resolver through its exit needs no access to the tailnet itself.
                           return hasTailnetAccess && pin.ranges == tailnetRanges
+                              || hasNetbird && pin.endpoint == final && tailnet?["exit_node"] is String && pin.ranges == full
+                                  && ConfigVet.previewOutsideResolver(address)
+                      case "home-nb":
+                          let outside = ConfigVet.previewOutsideResolver(address)
+                          // A public resolver through NetBird's exit needs no access to its own network.
+                          guard let nb = e.first(where: { $0["tag"] as? String == "home-nb" && $0["type"] as? String == "netbird" }),
+                                outside || s.contains(where: { $0["type"] as? String == "netbird" && $0["endpoint"] as? String == "home-nb" })
+                          else { return false }
+                          return (!outside || pin.endpoint == final && nb["exit_node"] is String)
+                              && pin.ranges == (nb["exit_node"] == nil ? ConfigVet.previewPrivateRanges : full)
                       default:
-                          guard allowsReportRules, pin.endpoint == final, pin.ranges == full,
+                          guard allowsReportRules || hasNetbird, pin.endpoint == final, pin.ranges == full,
                                 ConfigVet.previewOutsideResolver(address) else { return false }
-                          return e.contains { $0["tag"] as? String == pin.endpoint && ["wireguard", "openvpn"].contains($0["type"] as? String ?? "") }
+                          return e.contains { $0["tag"] as? String == pin.endpoint && ["wireguard", "openvpn-client"].contains($0["type"] as? String ?? "") }
                               || outbounds.compactMap(ConfigVet.object).contains {
-                                  $0["tag"] as? String == pin.endpoint && $0["type"] as? String == "shadowsocks" && $0["network"] == nil
+                                  $0["tag"] as? String == pin.endpoint && $0["type"] as? String == "shadowsocks" && (kind == "tcp" ? ConfigVet.tcpOnly($0) : $0["network"] == nil)
                               }
                       }
                   }),
@@ -1048,6 +1443,17 @@ nonisolated extension ConfigVet {
             for (i, rule) in d.enumerated() where !dnsTaken.contains(i) {
                 guard !ConfigVet.manualUses(rule, own) else { return nil }
                 guard i < dnsBlock.lowerBound else { continue }
+                if hasNetbird {
+                    if ConfigVet.netbirdResponseRule(rule) { continue }
+                    if rule["server"] as? String == "dns-netbird", ConfigVet.meshNamedRule(rule, action: ["server"]) { continue }
+                    if rule["action"] as? String == "predefined", rule["rcode"] as? String == "REFUSED",
+                       ConfigVet.meshNamedRule(rule, action: ["action", "rcode"]) { continue }
+                    if rule["action"] as? String == "predefined", rule["rcode"] as? String == "REFUSED",
+                       let own = rule["rules"] as? [[String: Any]], let last = own.last,
+                       Set(last.keys) == ["inbound", "query_type"], last["inbound"] as? [String] == ["tun"],
+                       last["query_type"] as? [String] == ["A"],
+                       ConfigVet.meshNamedRule(rule.merging(["rules": Array(own.dropLast())]) { $1 }, action: ["action", "rcode"]) { continue }
+                }
                 // The tailnet's own rule may name a local name: one that is the tailnet's suffix (its names are exactly
                 // the trusted names, and the scope leaves that name to the tailnet, its connections refused in routing).
                 guard let kind = Self.dnsBefore(rule, trusted: earlyTrusted), kind == .tailnet || !ConfigVet.manualMentions(rule, mentioned)
@@ -1061,6 +1467,14 @@ nonisolated extension ConfigVet {
             for (i, rule) in r.enumerated() where !routeTaken.contains(i) {
                 guard !ConfigVet.manualUses(rule, own) else { return nil }
                 guard i < routeBlock.lowerBound else { continue }
+                if hasNetbird {
+                    if rule["action"] as? String == "reject", ConfigVet.meshNamedRule(rule, action: ["action"]) { continue }
+                    if rule["action"] as? String == "resolve", rule["server"] as? String == "dns-tailnet",
+                       ConfigVet.meshNamedRule(rule, action: ["action", "server"]) { continue }
+                    if Set(rule.keys) == ["type", "mode", "rules", "outbound"], rule["outbound"] as? String == "home-ts",
+                       let own = rule["rules"] as? [[String: Any]], own.count == 2,
+                       ConfigVet.meshNameMatch(own[0]), Set(own[1].keys) == ["ip_cidr"], own[1]["ip_cidr"] is [String] { continue }
+                }
                 guard !ConfigVet.manualMentions(rule, mentioned), Self.routeBefore(rule) else { return nil }
             }
             // The tailnet's names once (the trusted names themselves), its reverse zones once.
@@ -1128,7 +1542,12 @@ nonisolated extension ConfigVet {
             case ["port", "network", "action"]:
                 return action == "hijack-dns" && !ConfigVet.isFlag(rule["port"]) && rule["port"] as? Int == 53 && rule["network"] as? String == "udp"
             case ["inbound", "auth_user", "action", "server"], ["inbound", "auth_user", "outbound"]:
-                guard let inbound = rule["inbound"] as? String, inbound != "tun", strings("auth_user")?.count == 1 else { return false }
+                guard let inbound = rule["inbound"] as? String, inbound != "tun", let users = strings("auth_user"), let tag = users.first else { return false }
+                // A tunnel two routes share: its own name first, then "<tunnel>/<route>" for each of them, never another tunnel's.
+                if users.count > 1 {
+                    guard Set(users).count == users.count, users.dropFirst().allSatisfy({ $0.hasPrefix(tag + "/") && $0.count > tag.count + 1 }),
+                          keys.contains("server") || rule["outbound"] as? String == tag else { return false }
+                }
                 return keys.contains("server") ? action == "resolve" && rule["server"] is String : rule["outbound"] is String
             default: return false
             }
@@ -1190,10 +1609,35 @@ nonisolated extension ConfigVet {
 
     private static let addressQueries = ["A", "AAAA"]
 
-    private static func manualName(_ v: Any?) -> String? {
-        guard let names = v as? [String], names.count == 1, let name = names.first, plainName(name),
-              name != "ts.net", !name.hasSuffix(".ts.net") else { return nil }
+    /// Encode exact and wildcard predicates distinctly when checking order and paired rule groups.
+    private static func manualRecordName(_ name: String) -> Bool { name.hasPrefix("=") || name.hasPrefix(".") }
+
+    private static func manualNameRank(_ name: String) -> Int {
+        name.utf8.count * 2 - (manualRecordName(name) ? 1 : 0)
+    }
+
+    private static func manualNames(_ rule: [String: Any]) -> [String]? {
+        let exact = rule["domain"] == nil ? [] : nameList(rule["domain"])
+        let suffixes = rule["domain_suffix"] == nil ? [] : rule["domain_suffix"] as? [String]
+        guard let exact, let suffixes, !exact.isEmpty || !suffixes.isEmpty,
+              !suffixes.isEmpty || rule["domain_suffix"] == nil,
+              zip(suffixes, suffixes.dropFirst()).allSatisfy({ $0 < $1 }),
+              suffixes.allSatisfy({ plainName($0.hasPrefix(".") ? String($0.dropFirst()) : $0) }) else { return nil }
+        return (exact.map { "=" + $0 } + suffixes).sorted()
+    }
+
+    private static func manualName(_ rule: [String: Any]) -> String? {
+        guard let names = manualNames(rule), names.count == 1, let name = names.first else { return nil }
+        let base = manualRecordName(name) ? String(name.dropFirst()) : name
+        guard base != "ts.net", !base.hasSuffix(".ts.net"),
+              !manualRecordName(name) || storedPreviewName(base) else { return nil }
         return name
+    }
+
+    /// A group admits exactly one name predicate and the specified action or match fields.
+    private static func manualKeys(_ rule: [String: Any], _ fields: Set<String>) -> Bool {
+        let keys = Set(rule.keys)
+        return keys == fields.union(["domain_suffix"]) || keys == fields.union(["domain"])
     }
 
     private static func storedPreviewName(_ name: String) -> Bool {
@@ -1220,23 +1664,23 @@ nonisolated extension ConfigVet {
 
     /// The name a DNS group starts with: its HTTPS/SVCB rule, or the refusal of a name no tunnel carries.
     private static func manualDNSStart(_ rule: [String: Any]) -> String? {
-        if manualDNSUnplaced(rule) { return manualName(rule["domain_suffix"]) }
-        guard Set(rule.keys) == ["domain_suffix", "query_type", "action", "rcode"], rule["query_type"] as? [String] == ["HTTPS", "SVCB"],
+        if manualDNSUnplaced(rule) { return manualName(rule) }
+        guard manualKeys(rule, ["query_type", "action", "rcode"]), rule["query_type"] as? [String] == ["HTTPS", "SVCB"],
               rule["action"] as? String == "predefined", rule["rcode"] as? String == "NOERROR" else { return nil }
-        return manualName(rule["domain_suffix"])
+        return manualName(rule)
     }
 
     private static func manualDNSUnplaced(_ rule: [String: Any]) -> Bool {
-        Set(rule.keys) == ["domain_suffix", "action"] && rule["action"] as? String == "reject" && manualName(rule["domain_suffix"]) != nil
+        manualKeys(rule, ["action"]) && rule["action"] as? String == "reject" && manualName(rule) != nil
     }
 
     private static func manualAddressMatch(_ rule: [String: Any], _ name: String) -> Bool {
-        manualName(rule["domain_suffix"]) == name && rule["query_type"] as? [String] == addressQueries
+        manualName(rule) == name && rule["query_type"] as? [String] == addressQueries
     }
 
     /// The resolver an evaluation asks.
     private static func manualEvaluate(_ rule: [String: Any], _ name: String) -> String? {
-        guard Set(rule.keys) == ["domain_suffix", "query_type", "action", "server", "disable_optimistic_cache"],
+        guard manualKeys(rule, ["query_type", "action", "server", "disable_optimistic_cache"]),
               manualAddressMatch(rule, name), rule["action"] as? String == "evaluate", trueFlag(rule["disable_optimistic_cache"]) else { return nil }
         return rule["server"] as? String
     }
@@ -1245,22 +1689,22 @@ nonisolated extension ConfigVet {
         guard Set(rule.keys) == ["type", "mode", "rules", "server", "rewrite_ttl"], rule["type"] as? String == "logical",
               rule["mode"] as? String == "and", rule["server"] as? String == "fake", !isFlag(rule["rewrite_ttl"]), rule["rewrite_ttl"] as? Int == 1,
               let own = rule["rules"] as? [Any], own.count == 2, let match = object(own[0]), let evidence = object(own[1]) else { return false }
-        return Set(match.keys) == ["domain_suffix", "query_type"] && manualAddressMatch(match, name)
+        return manualKeys(match, ["query_type"]) && manualAddressMatch(match, name)
             && Set(evidence.keys) == ["match_response", "ip_accept_any"] && trueFlag(evidence["match_response"]) && trueFlag(evidence["ip_accept_any"])
     }
 
     private static func manualRespond(_ rule: [String: Any], _ name: String) -> Bool {
-        Set(rule.keys) == ["domain_suffix", "query_type", "match_response", "action"] && manualAddressMatch(rule, name)
+        manualKeys(rule, ["query_type", "match_response", "action"]) && manualAddressMatch(rule, name)
             && trueFlag(rule["match_response"]) && rule["action"] as? String == "respond"
     }
 
     private static func manualAddressRefusal(_ rule: [String: Any], _ name: String) -> Bool {
-        Set(rule.keys) == ["domain_suffix", "query_type", "action"] && manualAddressMatch(rule, name) && rule["action"] as? String == "reject"
+        manualKeys(rule, ["query_type", "action"]) && manualAddressMatch(rule, name) && rule["action"] as? String == "reject"
     }
 
     /// The resolver the other types are asked at.
     private static func manualTerminal(_ rule: [String: Any], _ name: String) -> String? {
-        guard Set(rule.keys) == ["domain_suffix", "server", "disable_cache"], manualName(rule["domain_suffix"]) == name,
+        guard manualKeys(rule, ["server", "disable_cache"]), manualName(rule) == name,
               trueFlag(rule["disable_cache"]) else { return nil }
         return rule["server"] as? String
     }
@@ -1269,17 +1713,17 @@ nonisolated extension ConfigVet {
     // connected through that tunnel only to the ranges it carries, else refused. A name no tunnel carries: refused.
 
     private static func manualTun(_ rule: [String: Any], _ name: String) -> Bool {
-        rule["inbound"] as? String == "tun" && manualName(rule["domain_suffix"]) == name
+        rule["inbound"] as? String == "tun" && manualName(rule) == name
     }
 
     /// The name a routing group starts with: its resolution, or the refusal of a name no tunnel carries.
     private static func manualRouteStart(_ rule: [String: Any]) -> String? {
-        guard let name = manualName(rule["domain_suffix"]) else { return nil }
+        guard let name = manualName(rule) else { return nil }
         return manualResolve(rule, name) != nil || manualNameRefusal(rule, name) ? name : nil
     }
 
     private static func manualResolve(_ rule: [String: Any], _ name: String) -> String? {
-        guard Set(rule.keys) == ["inbound", "domain_suffix", "action", "server", "strategy", "disable_optimistic_cache"],
+        guard manualKeys(rule, ["inbound", "action", "server", "strategy", "disable_optimistic_cache"]),
               manualTun(rule, name), rule["action"] as? String == "resolve", rule["strategy"] as? String == "ipv4_only",
               trueFlag(rule["disable_optimistic_cache"]) else { return nil }
         return rule["server"] as? String
@@ -1294,14 +1738,14 @@ nonisolated extension ConfigVet {
     private static func manualPin(_ rule: [String: Any], _ name: String) -> ManualPin? {
         guard Set(rule.keys) == ["type", "mode", "rules", "outbound"], rule["type"] as? String == "logical", rule["mode"] as? String == "and",
               let own = rule["rules"] as? [Any], own.count == 2, let match = object(own[0]), let ranges = object(own[1]),
-              Set(match.keys) == ["inbound", "domain_suffix"], manualTun(match, name),
+              manualKeys(match, ["inbound"]), manualTun(match, name),
               Set(ranges.keys) == ["ip_cidr"], let cidrs = ranges["ip_cidr"] as? [String], !cidrs.isEmpty,
               let outbound = rule["outbound"] as? String else { return nil }
         return ManualPin(endpoint: outbound, ranges: cidrs)
     }
 
     private static func manualNameRefusal(_ rule: [String: Any], _ name: String) -> Bool {
-        Set(rule.keys) == ["inbound", "domain_suffix", "action", "no_drop"] && manualTun(rule, name)
+        manualKeys(rule, ["inbound", "action", "no_drop"]) && manualTun(rule, name)
             && rule["action"] as? String == "reject" && trueFlag(rule["no_drop"])
     }
 
@@ -1320,8 +1764,11 @@ nonisolated extension ConfigVet {
     }
 
     private static func protectedScope(_ rule: [String: Any], excluding: String?) -> ProtectedScope? {
-        guard let names = rule["domain_suffix"] as? [String], !names.isEmpty,
-              names.allSatisfy(plainName),
+        let scope = rule.filter { ["domain", "domain_suffix"].contains($0.key) }
+        // Protected suffixes retain the order the earlier compiler used.
+        let names = scope.keys.contains("domain") || (scope["domain_suffix"] as? [String])?.contains(where: { $0.hasPrefix(".") }) == true
+            ? manualNames(scope) : (scope["domain_suffix"] as? [String]).flatMap { $0.allSatisfy(plainName) ? $0 : nil }
+        guard let names, !names.isEmpty,
               excluding.map({ names.count == 1 && $0.hasSuffix("." + names[0]) }) ?? true
         else { return nil }
         return .init(names: names, excluding: excluding)
@@ -1329,7 +1776,7 @@ nonisolated extension ConfigVet {
 
     private static func protectedRouteScope(_ original: [String: Any]) -> ProtectedScope? {
         let (rule, excluding) = previewCarve(original)
-        guard Set(rule.keys) == ["domain_suffix", "inbound", "action", "no_drop"],
+        guard Set(rule.keys).subtracting(["domain", "domain_suffix"]) == ["inbound", "action", "no_drop"],
               rule["inbound"] as? String == "tun", rule["action"] as? String == "reject", trueFlag(rule["no_drop"])
         else { return nil }
         return protectedScope(rule, excluding: excluding)
@@ -1337,7 +1784,7 @@ nonisolated extension ConfigVet {
 
     private static func protectedDNSScope(_ original: [String: Any]) -> ProtectedScope? {
         let (rule, excluding) = previewCarve(original)
-        guard Set(rule.keys) == ["domain_suffix", "action", "rcode"],
+        guard Set(rule.keys).subtracting(["domain", "domain_suffix"]) == ["action", "rcode"],
               rule["action"] as? String == "predefined", rule["rcode"] as? String == "REFUSED"
         else { return nil }
         return protectedScope(rule, excluding: excluding)
@@ -1346,15 +1793,24 @@ nonisolated extension ConfigVet {
     /// A pause, deny-all or fallback has no home resolver to route through. Its DNS and TUN refusals
     /// cover the same suffixes, including any carve-outs supplied by a tailnet report.
     private static func protectedLocalNames(dns: [[String: Any]], route: [[String: Any]], allowsTailnetDNS: Bool) -> Bool {
-        let routes = route.compactMap(protectedRouteScope)
+        // A blocked website's lookups look like a record's: a record always has its connections refused as well.
+        func record(_ scope: ProtectedScope) -> Bool { scope.names.contains(where: manualRecordName) }
+        let routes = route.compactMap(protectedRouteScope).filter { allowsTailnetDNS || !record($0) }
         guard !routes.isEmpty else { return false }
-        let lookups = dns.compactMap(protectedDNSScope)
+        let lookups = dns.compactMap(protectedDNSScope).filter { !record($0) || routes.contains($0) }
         let names = routes.flatMap(\.names)
         guard lookups == routes, Set(names).count == names.count else { return false }
         if !allowsTailnetDNS {
             return routes.count == 1 && routes[0].excluding == nil && names.count <= 32 && names.allSatisfy(storedPreviewName)
         }
-        return names.filter(previewReverse).count <= 64 && names.filter { !previewReverse($0) }.count <= 96
+        return fitsLocalNames(total: names.count, reverse: names.filter(previewReverse).count, reports: 2)
+    }
+
+    /// The most names of each sort (ordinary and reverse) taken from one network's report, besides the 32 saved rules.
+    static let maxTailnetNames = 256
+    /// `reports`: how many networks report names, Tailscale alone or NetBird as well.
+    private static func fitsLocalNames(total: Int, reverse: Int, reports: Int) -> Bool {
+        reverse <= maxTailnetNames * reports && total - reverse <= maxTailnetNames * reports + 32
     }
 
     // The scope (`ManualPolicy.scope`): the local names, but those under a trusted name of the tailnet's.
@@ -1366,8 +1822,8 @@ nonisolated extension ConfigVet {
     }
 
     private static func manualCoverage(_ o: [String: Any], trusted: [String]? = nil) -> ManualScope? {
-        if Set(o.keys) == ["domain_suffix"] {
-            return nameList(o["domain_suffix"]).map { ManualScope(names: $0, exclusions: [], trusted: trusted) }
+        if Set(o.keys).isSubset(of: ["domain", "domain_suffix"]) {
+            return manualNames(o).map { ManualScope(names: $0, exclusions: [], trusted: trusted) }
         }
         guard Set(o.keys) == ["type", "mode", "rules"], o["type"] as? String == "logical", o["mode"] as? String == "or",
               let own = o["rules"] as? [Any], !own.isEmpty else { return nil }
@@ -1375,7 +1831,7 @@ nonisolated extension ConfigVet {
         for (i, child) in own.enumerated() {
             guard let predicate = object(child) else { return nil }
             let (match, excluding) = previewCarve(predicate)
-            guard Set(match.keys) == ["domain_suffix"], let list = nameList(match["domain_suffix"]) else { return nil }
+            guard Set(match.keys).isSubset(of: ["domain", "domain_suffix"]), let list = manualNames(match) else { return nil }
             if let excluding {
                 guard list.count == 1, exclusions.last.map({ $0[0] < list[0] }) ?? true else { return nil }
                 exclusions.append([list[0], excluding])

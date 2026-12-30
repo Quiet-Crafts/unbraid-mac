@@ -183,12 +183,24 @@ final class LocalNamesDraftTests: XCTestCase {
     }
 
     func testTheFieldsTakeAPastedValueWhole() {
-        // One label's own length of name, 40 of address: nothing is cut into a shape that happens to be valid. What
-        // arrives is refused by the field's own check, never shortened.
-        XCTAssertEqual(LocalNamesDraft.nameTyped, 64)
+        // Two more characters than a name can have, 40 of address: nothing is cut into a shape that happens to be valid.
+        // What arrives is refused by the field's own check, never shortened.
+        XCTAssertEqual(LocalNamesDraft.nameTyped, 255)
         XCTAssertEqual(LocalNamesDraft.serverTyped, 40)
         XCTAssertEqual(LocalNamesDraft.name(String(repeating: "a", count: 64), in: saved([])), .refused(.spelling))
         XCTAssertEqual(LocalNamesDraft.server(String(repeating: "1", count: 40), name: "lan", via: .tailscale, in: tailnet),
                        .refused(.spelling))
+    }
+
+    func testALongNameIsNeverCutToAnotherName() {
+        let label = { (c: String, n: Int) in String(repeating: c, count: n) }
+        let longest = [label("a", 63), label("b", 63), label("c", 63), label("d", 61)].joined(separator: ".")
+        let cut = { (s: String) in String(s.prefix(LocalNamesDraft.nameTyped)) }
+        // Two labels, longer together than one may be: kept whole.
+        let two = label("a", 40) + "." + label("b", 40)
+        XCTAssertEqual(LocalNamesDraft.name(cut(two), in: saved([])), .usable(two))
+        XCTAssertEqual(LocalNamesDraft.name(cut(longest + "."), in: saved([])), .usable(longest))
+        // Cut right after a dot, what is left is still too long to be a name.
+        XCTAssertEqual(LocalNamesDraft.name(cut(longest + ".example"), in: saved([])), .refused(.spelling))
     }
 }

@@ -376,6 +376,10 @@ final class AutoSwitchRunTests: XCTestCase {
             return XCTFail("The retry must select Home")
         }
         XCTAssertTrue(run.wantsSwitch("Home", on: mark, generation: run.generation, storedRules: stored, setup: setup, now: at(7)))
+        // Trusting a Wi-Fi for the pause meanwhile is no reason to put the switch off.
+        var trusting = stored
+        trusting.trust(wifi: "Home Wi-Fi", peer: "peer")
+        XCTAssertTrue(run.wantsSwitch("Home", on: mark, generation: run.generation, storedRules: trusting, setup: setup, now: at(7)))
     }
 
     func testForgettingASharedNetworkRejectsTheReplyBeforeReconciliation() {

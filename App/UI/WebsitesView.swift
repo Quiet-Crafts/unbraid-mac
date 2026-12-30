@@ -22,9 +22,12 @@ struct WebsitesView: View {
                 ContentUnavailableView {
                     Label("No websites yet", systemImage: "globe")
                 } description: {
-                    Text("Give a website its own route, Direct or Block. It applies whatever app opens it.")
+                    Text("Give a website its own route, Direct or Block, in apps that pass through unbraid.")
                 } actions: {
-                    Button("Add Website…") { Presentation.shared.addSite = SiteTarget() }
+                    HStack(spacing: 8) {
+                        Button("Add Website…") { Presentation.shared.addSite = SiteTarget() }
+                        Button("Import List…") { Presentation.shared.addSite = SiteTarget(list: true) }
+                    }
                 }
                 .frame(maxHeight: .infinity)
             } else if rows.isEmpty {
@@ -33,7 +36,9 @@ struct WebsitesView: View {
                 SitesTable(rows: rows, selection: $selection, sort: $sort).layoutPriority(1)
                 // Said only while a rule here isn't applied, so the page never promises a route a name doesn't take.
                 let unapplied = s.sites.count != Sites.applied(s).count
-                Text("A rule covers the address and every address under it. It applies in every app that looks names up through macOS, Direct apps included, while unbraid is connected; a blocked website stays blocked during a pause. A browser that uses its own secure DNS keeps its app's route." + (unapplied ? " A rule for a device on your own network or a Tailscale name is not applied: the settings for those look after them." : ""))
+                let report = model.netbirdPresentationStatus
+                let names = Sites.statusNote(in: s, hasUnapplied: unapplied, nbReport: report?.running == true ? report?.dnsRoutes : nil)
+                Text("A rule covers the address and every address under it. It applies in every app that looks names up through macOS, Direct apps included, while unbraid is connected; a blocked website stays blocked during a pause. A browser that uses its own secure DNS keeps its app's route." + names)
                     .font(.system(size: 12)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
                     .padding(Layout.inset).frame(maxWidth: .infinity, alignment: .leading)
                     .background(Ink.surface, in: RoundedRectangle(cornerRadius: Corner.card, style: .continuous))
@@ -50,6 +55,11 @@ struct WebsitesView: View {
                 let full = s.sites.count >= Sites.max
                 Button { Presentation.shared.addSite = SiteTarget() } label: { Label("Add Website…", systemImage: "plus") }
                     .help(full ? SiteEdits.full : "Add a website").disabled(full)
+            }
+            ToolbarItem(placement: .primaryAction) {
+                let full = s.sites.count >= Sites.max
+                Button { Presentation.shared.addSite = SiteTarget(list: true) } label: { Label("Import List…", systemImage: "square.and.arrow.down") }
+                    .help(full ? SiteEdits.full : "Import a list of websites to block").disabled(full)
             }
         }
         // ⌥⌘1…9 and Find act on this page's websites; Follow Default has no meaning for one.
@@ -112,8 +122,11 @@ struct SitesTable: View {
 
     var body: some View {
         let week = Self.week(WeekBytes.shared.bytes)
+        let model = AppModel.shared
+        let status = model.netbirdPresentationStatus
+        let report = status?.running == true ? status?.dnsRoutes : Setup.netbirdSupported ? model.setup.home.nbDns : nil
         AppsTable(rows: rows, week: week, peak: week.values.max() ?? 0, page: "sites", viaMarks: AppModel.shared.setup.viaMarks,
-                  selection: $selection, sort: $sort, sites: true)
+                  selection: $selection, sort: $sort, sites: true, nbReport: report)
             .frame(maxHeight: Self.height(rows.count)).pageWidth()
     }
 }
@@ -175,7 +188,7 @@ struct AddWebsiteSheet: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, Layout.gutter).padding(.bottom, Layout.inset)
         } status: {
-            Text("\(s.sites.count) of \(Sites.max) websites")
+            Text("\(Units.number(s.sites.count)) of \(Units.number(Sites.max)) websites")
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
             Button("Add Website", action: add).keyboardShortcut(.defaultAction).contentButton(prominent: true)

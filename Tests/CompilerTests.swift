@@ -5,6 +5,21 @@ import XCTest
 private typealias O = [String: Any]
 
 final class CompilerTests: XCTestCase {
+    func testSealedConfigurationSelectsTheSameAccountAtStart() throws {
+        var s = Setup(routes: [], defaultRoute: DIRECT)
+        s.home.tailscale = true
+        for id in [nil, "abcd1234"] {
+            s.home.tsAccount = id
+            let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+            let checked = try ConfigVet.check(Compiler.compile(input))
+            let data = try XCTUnwrap(SealedPolicy.encode(checked, owner: 501))
+            XCTAssertTrue(SealedPolicy.accepts(data, appStarted: false))
+            let sealed = try XCTUnwrap(SealedPolicy.decode(data))
+            XCTAssertEqual(try ConfigVet.tailscaleAccount(sealed.config), id ?? "")
+            XCTAssertTrue(try ConfigVet.owned(checked, by: 501).contains(ConfigVet.tailscaleDirectory(501, account: id ?? "")))
+        }
+    }
+
     func testProtonListsAreOnInThisBuild() {
         XCTAssertTrue(ProtonSetup.production)
     }
@@ -328,6 +343,7 @@ final class CompilerTests: XCTestCase {
         }
         XCTAssertEqual(FilterServer.own("https://x.org/a%2Fb")?.path, "/a%2Fb")
         XCTAssertEqual(FilterServer.own("tls://dns.example.org")?.port, 853)
+        XCTAssertEqual(FilterServer.own("HTTPS://x.org/q")?.path, "/q")
         let old = Data(#"{"prefs":{"customDns":["1.1.1.1"]}}"#.utf8)
         let setup = try JSONDecoder().decode(Setup.self, from: old)
         XCTAssertEqual(setup.prefs.filter, Filter(id: "own", value: "1.1.1.1", routes: true))
@@ -382,6 +398,99 @@ final class CompilerTests: XCTestCase {
         dns["servers"] = servers; bad["dns"] = dns
         let bytes = try JSONSerialization.data(withJSONObject: bad)
         XCTAssertThrowsError(try ConfigVet.check(String(decoding: bytes, as: UTF8.self)))
+    }
+
+    func testNamedFilterUsesMostSpecificLocalRuleOrRefuses() throws {
+        var input = manualPreviewInput()
+        input.setup.prefs.filter = Filter(id: "own", value: "tls://dns.lab.example.org", routes: true, direct: true)
+        input.setup.defaultRoute = DIRECT
+        input.setup.apps["com.x"] = "nl"
+        input.apps = patterns(input.setup)
+        input.setup.home.tailscale = false
+        input.setup.prefs.dnsRules = [
+            DnsRule(names: "example.org", server: "192.168.178.53", via: .wireGuard),
+            DnsRule(names: "lab.example.org", server: "100.64.0.53", via: .tailscale),
+        ]
+        let tags = ["dns-filter", "dns-r-nl"]
+        let unavailable = try parse(checkedRaw(input))
+        for tag in tags {
+            XCTAssertEqual(dnsServer(unavailable, tag)?["domain_resolver"] as? String, "dns-filter-refused")
+        }
+        let refusal = try XCTUnwrap(dnsServer(unavailable, "dns-filter-refused"))
+        XCTAssertEqual(refusal["type"] as? String, "hosts")
+        XCTAssertEqual(refusal["predefined"] as? [String: [String]], ["dns.lab.example.org": []])
+        XCTAssertFalse(dnsServers(unavailable).contains { ($0["tag"] as? String)?.hasPrefix("boot-") == true })
+
+        input.setup.home.tailscale = true
+        let placed = try parse(checkedRaw(input))
+        for tag in tags {
+            let resolver = try XCTUnwrap(dnsServer(placed, tag)?["domain_resolver"] as? String)
+            XCTAssertEqual(dnsServer(placed, resolver)?["detour"] as? String, "home-ts")
+            XCTAssertEqual(dnsServer(placed, resolver)?["server"] as? String, "100.64.0.53")
+        }
+
+        input.setup.prefs.dnsRules.removeLast()
+        let parent = try parse(checkedRaw(input))
+        for tag in tags {
+            let resolver = try XCTUnwrap(dnsServer(parent, tag)?["domain_resolver"] as? String)
+            XCTAssertEqual(dnsServer(parent, resolver)?["detour"] as? String, "home-wg")
+            XCTAssertEqual(dnsServer(parent, resolver)?["server"] as? String, "192.168.178.53")
+        }
+        input.setup.home.pauseOnWifi = true
+        let trusted = try parse(checkedRaw(input))
+        for tag in tags {
+            let twin = try XCTUnwrap(dnsServer(trusted, tag + "-lan"))
+            let resolver = try XCTUnwrap(twin["domain_resolver"] as? String)
+            XCTAssertEqual(twin["detour"] as? String, "home-wg")
+            XCTAssertNil(dnsServer(trusted, resolver)?["detour"])
+            XCTAssertEqual(dnsServer(trusted, resolver)?["server"] as? String, "192.168.178.53")
+        }
+    }
+
+    /// A filter on this network has a name only this network knows: it is asked here, never of a VPN's resolver, where a
+    /// stranger could answer it.
+    func testFilterWithALocalNameIsNeverLookedUpThroughAVpn() throws {
+        var input = manualPreviewInput()
+        input.setup.defaultRoute = DIRECT
+        input.setup.apps["com.x"] = "nl"
+        input.apps = patterns(input.setup)
+        for host in ["dns.fritz.box", "nas.lan", "pihole.local", "dns.home.arpa", "dns.internal"] {
+            input.setup.prefs.filter = Filter(id: "own", value: "tls://" + host, routes: true, direct: true)
+            let config = try parse(checkedRaw(input))
+            XCTAssertEqual(dnsServer(config, "dns-r-nl")?["domain_resolver"] as? String, "dns-filter-refused", host)
+            XCTAssertEqual(dnsServer(config, "dns-filter")?["domain_resolver"] as? String, "local", host)
+            XCTAssertEqual(dnsServer(config, "dns-filter-refused")?["predefined"] as? [String: [String]], [host: []])
+            XCTAssertFalse(dnsServers(config).contains { ($0["tag"] as? String)?.hasPrefix("boot-") == true }, host)
+        }
+    }
+
+    /// An own server can lead into the network that knows a `.internal` name: its route still asks there, a provider's doesn't.
+    func testFilterWithACompanysNameIsLookedUpThroughAnOwnServerOnly() throws {
+        var s = example
+        s.routes.append(Route(id: "own", wg: WgPeer(name: "Own", privateKey: key, address: ["10.9.0.2/32"], publicKey: key, endpoint: "203.0.113.50:51820", allowedIps: ["0.0.0.0/0"]), hue: 4))
+        s.apps["com.x"] = "own"; s.apps["com.n"] = "nl"
+        for (host, own) in [("filter.corp.internal", true), ("filter.lan", false)] {
+            s.prefs.filter = Filter(id: "own", value: "tls://" + host, routes: true)
+            let config = try compile(s)
+            XCTAssertEqual((dnsServer(config, "dns-r-own")?["domain_resolver"] as? String)?.hasPrefix("boot-"), own, host)
+            XCTAssertEqual(dnsServer(config, "dns-r-nl")?["domain_resolver"] as? String, "dns-filter-refused", host)
+        }
+    }
+
+    func testFilterWithAPublicNameIsLookedUpOnEachRoute() throws {
+        var input = manualPreviewInput()
+        input.setup.defaultRoute = DIRECT
+        input.setup.apps["com.x"] = "nl"
+        input.apps = patterns(input.setup)
+        for host in ["dns.example.org", "fritz.box.example.org"] {
+            input.setup.prefs.filter = Filter(id: "own", value: "tls://" + host, routes: true, direct: true)
+            let config = try parse(checkedRaw(input))
+            let boot = try XCTUnwrap(dnsServer(config, "dns-r-nl")?["domain_resolver"] as? String)
+            XCTAssertTrue(boot.hasPrefix("boot-"), host)
+            XCTAssertEqual(dnsServer(config, boot)?["detour"] as? String, "r-nl", host)
+            XCTAssertEqual(dnsServer(config, "dns-filter")?["domain_resolver"] as? String, "local", host)
+            XCTAssertNil(dnsServer(config, "dns-filter-refused"), host)
+        }
     }
 
     func testManualDnsPreviewKeepsLegacyNamespaceOrderWithoutRules() throws {
@@ -1605,6 +1714,21 @@ final class CompilerTests: XCTestCase {
         XCTAssertThrowsError(try Compiler.manualProtectionPreview(input, rules: [], mode: .plainFallback, tailnet: tailnet))
     }
 
+    func testTheCheckerTakesAsManyTailnetNamesAsTheReportKeeps() throws {
+        var input = effectivePreviewInput()
+        let list = (0..<300).map { #"{"domain":"n\#($0).example","resolvers":[]}"# }
+            + (0..<300).map { #"{"domain":"\#($0 % 250).\#(16 + $0 / 250).172.in-addr.arpa","resolvers":[{"addr":"100.64.0.53","tailnet":true}]}"# }
+        let report = #"{"available":true,"controlURL":"https://control.example","tailnet":"corp.example","selfUser":"userid:42","magicDNS":true,"#
+            + #""magicDNSSuffix":"magic.corp.example","routes":[\#(list.joined(separator: ","))]}"#
+        let copy = try XCTUnwrap(TsDns.parse(report))
+        XCTAssertEqual(copy.routes.count, 512)
+        input.setup.home.tsDns = try XCTUnwrap(TsDns.publish(copy, copy, configured: "https://control.example", backendState: "Running", live: true))
+        for json in [try Compiler.compile(input), try Compiler.compile(Compiler.pausedInput(input)), try Compiler.denyAll(input)] {
+            XCTAssertEqual((0..<300).filter { json.contains("\"n\($0).example\"") }.count, 256)
+            XCTAssertNoThrow(try ConfigVet.check(json, tailnetDNSEnabled: true, hasTailnetDNSCopy: true))
+        }
+    }
+
     func testProductionTailnetDNSUsesEffectivePolicy() throws {
         var input = effectivePreviewInput()
         let legacy = try EngineWalk(Compiler.compile(input))
@@ -2312,6 +2436,84 @@ final class CompilerTests: XCTestCase {
         XCTAssertEqual(Running.recorded(s).home.tsAuthKey, "tskey-auth-secret")
         // Older setups have no enrolment: none.
         XCTAssertNil(try JSONDecoder().decode(Home.self, from: Data(#"{"tailscale":true,"tsAuthKey":"k"}"#.utf8)).tsEnrolled)
+    }
+
+    // MARK: "Let devices reach this Mac"
+
+    private func inbound(_ s: Setup, _ address: String?, apps: [String: [String]]? = nil) -> Compiler.Input {
+        var input = Compiler.Input(setup: s, links: links(s), apps: apps ?? patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: "tail123.ts.net")
+        input.inbound = address
+        return input
+    }
+
+    private func canonical(_ c: O) throws -> Data { try JSONSerialization.data(withJSONObject: c, options: .sortedKeys) }
+
+    private var inboundSetups: [Setup] {
+        var out = [example]
+        for change in 0..<6 {
+            var s = example
+            switch change {
+            case 0: s.defaultRoute = DIRECT
+            case 1: s.apps["com.a"] = DIRECT
+            case 2: s.apps = [:]
+            case 3: s.home.subnets = []
+            case 4: s.apps["com.x"] = BLOCK; s.sites["example.org"] = "us"
+            default: s.home.tailscale = false
+            }
+            out.append(s)
+        }
+        return out
+    }
+
+    /// Off leaves the option out and the tunnel as it was; on differs in three places only. The extension takes a saved
+    /// copy made while on back to the very off config when the switch is off.
+    func testIncomingConnectionsChangeTheTunnelAndTheEndpointOnly() throws {
+        for s in inboundSetups {
+            let off = try checkedRaw(inbound(s, nil)), on = try checkedRaw(inbound(s, "100.64.0.7"))
+            XCTAssertFalse(try endpoints(parse(off)).contains { $0["inbound"] != nil })
+            XCTAssertEqual(tun(try parse(off))["address"] as? [String], ["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
+            XCTAssertEqual(tun(try parse(off))["mtu"] as? Int, 9000)
+            guard s.home.tailscale else {
+                XCTAssertEqual(on, off, "Reach your tailnet off: no way in, whatever is saved")
+                continue
+            }
+            XCTAssertEqual(tun(try parse(on))["address"] as? [String], ["172.19.0.1/30", "fdfe:dcba:9876::1/126", "100.64.0.7/32"])
+            XCTAssertEqual(tun(try parse(on))["mtu"] as? Int, 1280)
+            XCTAssertEqual(try endpoints(parse(on)).filter { $0["inbound"] as? Bool == true }.map { $0["type"] as? String }, ["tailscale"])
+            XCTAssertEqual(try canonical(parse(ConfigVet.inbound(on, node: nil))), try canonical(parse(off)))
+            XCTAssertEqual(try canonical(parse(ConfigVet.inbound(on, node: "100.64.0.8"))), try canonical(parse(off)), "Another address than the node's")
+            XCTAssertEqual(try ConfigVet.inbound(on, node: "100.64.0.7"), on)
+            XCTAssertEqual(try ConfigVet.inbound(off, node: nil), off)
+        }
+    }
+
+    func testOnlyTheNodesOwnKindOfAddressIsCompiled() throws {
+        for other in ["192.0.2.1", "fd7a::1", "100.64.0.1/32", "example.org"] {
+            XCTAssertEqual(try checkedRaw(inbound(example, other)), try checkedRaw(inbound(example, nil)), other)
+        }
+    }
+
+    func testTheExtensionRefusesEveryOtherShape() throws {
+        let on = try parse(checkedRaw(inbound(example, "100.64.0.7")))
+        func refused(_ why: String, tun change: ((inout O) -> Void)? = nil, endpoint: ((inout O) -> Void)? = nil) throws {
+            var c = on
+            var inbounds = try XCTUnwrap(c["inbounds"] as? [O]), ends = try XCTUnwrap(c["endpoints"] as? [O])
+            change?(&inbounds[0])
+            let at = try XCTUnwrap(ends.firstIndex { $0["type"] as? String == "tailscale" })
+            endpoint?(&ends[at])
+            c["inbounds"] = inbounds; c["endpoints"] = ends
+            XCTAssertThrowsError(try ConfigVet.check(String(decoding: canonical(c), as: UTF8.self)), why)
+        }
+        let own = ["172.19.0.1/30", "fdfe:dcba:9876::1/126"]
+        try refused("an address without the option", endpoint: { $0["inbound"] = nil })
+        try refused("the option without the address", tun: { $0["address"] = own })
+        try refused("the option false", endpoint: { $0["inbound"] = false })
+        try refused("the option as a number", endpoint: { $0["inbound"] = 1 })
+        try refused("outside the tailnet's range", tun: { $0["address"] = own + ["192.0.2.1/32"] })
+        try refused("a whole range", tun: { $0["address"] = own + ["100.64.0.0/10"] })
+        try refused("two addresses", tun: { $0["address"] = own + ["100.64.0.7/32", "100.64.0.8/32"] })
+        try refused("another first address", tun: { $0["address"] = ["100.64.0.7/32"] + own })
+        try refused("the large packet size", tun: { $0["mtu"] = 9000 })
     }
 
     private func on(_ r: O, _ app: String) -> Bool { (r["process_path_regex"] as? [String])?.contains(pat(app)) == true }
@@ -3112,6 +3314,81 @@ final class CompilerTests: XCTestCase {
         XCTAssertLessThan(at, resolve)
     }
 
+    private func waiting(_ s: Setup, browser: String? = "com.browser", login: Bool = true) -> Compiler.Input {
+        var i = Compiler.Input(setup: s, links: links(s), apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil, tsLoginPending: login)
+        i.signInBrowser = browser.map { .init(app: $0, patterns: [pat($0)]) }
+        return i
+    }
+    private func program(_ app: String) -> String { "/Applications/\(app).app/Contents/MacOS/main" }
+
+    /// The browser that signs in goes Direct as if it had been set to Direct; every other app keeps its route.
+    func testTheSignInBrowserGoesDirectWhileTheSignInWaits() throws {
+        var s = example
+        s.routes.append(Route(id: "ts", tsExit: "100.101.102.103", hue: 4))
+        s.apps["com.browser"] = "ts"; s.apps["com.n"] = "ts"
+        var direct = s; direct.apps["com.browser"] = DIRECT
+        let out = try EngineWalk(checkedRaw(waiting(s))), asDirect = try EngineWalk(checkedRaw(waiting(direct, browser: nil)))
+        let before = try EngineWalk(checkedRaw(waiting(s, browser: nil)))
+        for name in ["accounts.google.com", "github.com", "login.tailscale.com"] {
+            XCTAssertEqual(out.connect(program("com.browser"), name: name, ip: EngineWalk.fake), "exit:direct via local")
+            XCTAssertEqual(out.connect(program("com.browser"), name: name, ip: EngineWalk.fake), asDirect.connect(program("com.browser"), name: name, ip: EngineWalk.fake))
+            for app in ["com.n", "com.x", "com.other"] {
+                XCTAssertEqual(out.connect(program(app), name: name, ip: EngineWalk.fake), before.connect(program(app), name: name, ip: EngineWalk.fake), app)
+            }
+        }
+        XCTAssertNotEqual(before.connect(program("com.browser"), name: "accounts.google.com", ip: EngineWalk.fake), "exit:direct via local")
+    }
+
+    /// On the default route it has no rule of its own, and nobody else leaves with it.
+    func testTheSignInBrowserOnADefaultExitGoesDirectAlone() throws {
+        var s = example
+        s.routes.append(Route(id: "ts", tsExit: "100.101.102.103", hue: 4))
+        s.defaultRoute = "ts"; s.apps = [:]
+        let out = try EngineWalk(checkedRaw(waiting(s))), before = try EngineWalk(checkedRaw(waiting(s, browser: nil)))
+        XCTAssertEqual(out.connect(program("com.browser"), name: "accounts.google.com", ip: EngineWalk.fake), "exit:direct via local")
+        XCTAssertEqual(out.connect(program("com.other"), name: "accounts.google.com", ip: EngineWalk.fake),
+                       before.connect(program("com.other"), name: "accounts.google.com", ip: EngineWalk.fake))
+        XCTAssertNotEqual(out.connect(program("com.other"), name: "accounts.google.com", ip: EngineWalk.fake), "exit:direct via local")
+    }
+
+    /// Alone on the exit, the browser must not take the exit away: it is the exit that waits for the sign-in.
+    func testTheExitKeepsRunningWithoutItsOnlyBrowser() throws {
+        var s = example
+        s.home = Home()
+        s.routes.append(Route(id: "ts", tsExit: "100.101.102.103", hue: 4))
+        s.apps = ["com.browser": "ts"]; s.defaultRoute = DIRECT
+        let c = try parse(checkedRaw(waiting(s)))
+        XCTAssertEqual((c["endpoints"] as? [O])?.first { $0["type"] as? String == "tailscale" }?["exit_node"] as? String, "100.101.102.103")
+        // With nobody left on an exit, a connection whose program isn't known goes as when the browser is set to Direct:
+        // only it or a Direct app can own it. A blocked app is still refused, and with it what isn't known.
+        var direct = s; direct.apps["com.browser"] = DIRECT
+        func unknown(_ s: Setup, _ browser: String?) throws -> String { try EngineWalk(checkedRaw(waiting(s, browser: browser))).connect(nil, name: "news.example", ip: EngineWalk.fake) }
+        XCTAssertEqual(try unknown(s, "com.browser"), try unknown(direct, nil))
+        s.apps["com.blocked"] = BLOCK; direct.apps["com.blocked"] = BLOCK
+        XCTAssertEqual(try unknown(s, "com.browser"), try unknown(direct, nil))
+        XCTAssertFalse(try unknown(s, "com.browser").hasPrefix("exit:"))
+        let blocked = try EngineWalk(checkedRaw(waiting(s)))
+        XCTAssertFalse(blocked.connect(program("com.blocked"), name: "news.example", ip: EngineWalk.fake).hasPrefix("exit:"))
+        XCTAssertEqual(blocked.connect(program("com.browser"), name: "news.example", ip: EngineWalk.fake), "exit:direct via local")
+        XCTAssertEqual(try Compiler.routing(waiting(s)).tsExit, "100.101.102.103")
+    }
+
+    /// Never without a sign-in that waits, for a browser on another way out, or in what runs with no app open, in a pause
+    /// or while everything is blocked.
+    func testTheSignInBrowserIsLetOutOfNothingElse() throws {
+        var s = example
+        s.routes.append(Route(id: "ts", tsExit: "100.101.102.103", hue: 4))
+        s.apps["com.n"] = "ts"; s.apps["com.browser"] = "ts"
+        XCTAssertEqual(try checkedRaw(waiting(s, login: false)), try checkedRaw(waiting(s, browser: nil, login: false)))
+        XCTAssertEqual(try Compiler.compile(XCTUnwrap(Compiler.unattended(waiting(s)))), try checkedRaw(waiting(s, browser: nil, login: false)))
+        XCTAssertEqual(try Compiler.denyAll(waiting(s)), try Compiler.denyAll(waiting(s, browser: nil)))
+        XCTAssertEqual(try Compiler.compile(Compiler.pausedInput(waiting(s))), try Compiler.compile(Compiler.pausedInput(waiting(s, browser: nil))))
+        for route in ["nl", BLOCK, DIRECT] {
+            s.apps["com.browser"] = route
+            XCTAssertEqual(try checkedRaw(waiting(s)), try checkedRaw(waiting(s, browser: nil)), route)
+        }
+    }
+
     /// Ping has no owner to route by: with Direct as the default it would leave a VPN app from the Mac's address.
     func testPingIsRefusedWhenItWouldBypassAnAppsVpn() throws {
         func icmp(_ s: Setup) throws -> [O] { rules(try compile(s)).filter { $0["network"] as? String == "icmp" } }
@@ -3300,6 +3577,30 @@ final class CompilerTests: XCTestCase {
         XCTAssertTrue(((try compile(s)["outbounds"] as? [O]) ?? []).contains { $0["type"] as? String == "shadowsocks" })
     }
 
+    func testAWebsiteOnAShadowsocksPluginRouteRefusesUdp() throws {
+        let plugin = try Manual.parseSs("ss://\(Data("chacha20-ietf-poly1305:secret".utf8).base64EncodedString())@ss.example.net:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#Mine")
+        let plain = SsProfile(name: "s", server: "ss.example.net", port: 8388, method: "chacha20-ietf-poly1305", password: "secret")
+        func siteRules(_ profile: SsProfile) throws -> [O] {
+            let s = Setup(routes: [Route(id: "s", ss: profile)], defaultRoute: DIRECT, sites: ["example.com": "s"])
+            let input = Compiler.Input(setup: s, links: ["s": .ss(sv("s"), profile)], apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+            let json = try Compiler.compile(input)
+            XCTAssertNoThrow(try ConfigVet.check(json))
+            return rules(try parse(json)).filter { names($0) == ["example.com"] }
+        }
+        let pluginRules = try siteRules(plugin)
+        let reject = try XCTUnwrap(pluginRules.first { $0["network"] as? String == "udp" })
+        XCTAssertEqual(action(reject), "reject")
+        XCTAssertEqual(reject["no_drop"] as? Bool, true)
+        XCTAssertEqual(names(reject), ["example.com"])
+        XCTAssertEqual(strings(reject["domain_suffix"]), [".example.com"])
+        let rejectIndex = try XCTUnwrap(pluginRules.firstIndex { $0["network"] as? String == "udp" })
+        let resolveIndex = try XCTUnwrap(pluginRules.firstIndex { action($0) == "resolve" && $0["server"] as? String == "dns-r-s" })
+        let outboundIndex = try XCTUnwrap(pluginRules.firstIndex { outbound($0) == "r-s" })
+        XCTAssertLessThan(resolveIndex, rejectIndex)
+        XCTAssertLessThan(rejectIndex, outboundIndex)
+        XCTAssertTrue(try siteRules(plain).allSatisfy { $0["network"] as? String != "udp" })
+    }
+
     func testTwoImportsDifferingOnlyInRequestedMtuShareOneTunnel() throws {
         // Both emit MTU 1280, so they are one tunnel: two endpoints with one key would fight over it.
         var a = try WgConf.parse(Self.fritz, name: "A"), b = a
@@ -3331,6 +3632,145 @@ final class CompilerTests: XCTestCase {
         let p = try XCTUnwrap((ep["peers"] as? [O])?.first)
         XCTAssertEqual(p["address"] as? String, "abc.myfritz.net")
         XCTAssertEqual(p["port"] as? Int, 51820)
+        XCTAssertEqual(ep["domain_resolver"] as? [String: String], ["server": "local", "strategy": "prefer_ipv4"])
+        for literal in ["192.0.2.1:51820", "[2001:db8::1]:51820"] {
+            var literalPeer = peer
+            literalPeer.endpoint = literal
+            s.routes[s.routes.count - 1].wg = literalPeer
+            let ep = try XCTUnwrap(endpoints(try compile(s)).first { $0["tag"] as? String == "r-w1" })
+            XCTAssertNil(ep["domain_resolver"], literal)
+        }
+    }
+
+    func testNamedHomeServerKeepsWebsiteAndLocalNameRules() throws {
+        var input = manualPreviewInput()
+        input.setup.sites = ["blocked.example.org": BLOCK, "ok.blocked.example.org": DIRECT]
+        input.setup.prefs.dnsRules = [DnsRule(names: "lab.example.org", server: "192.168.178.53", via: .wireGuard)]
+        input.setup.defaultRoute = DIRECT
+        for server in ["home.example.org", "192.0.2.1"] {
+            input.setup.home.wg?.endpoint = "\(server):51820"
+            let config = try checkedRaw(input)
+            let c = try parse(config)
+            let endpoint = try XCTUnwrap(endpoints(c).first { $0["tag"] as? String == "home-wg" })
+            let resolver = endpoint["domain_resolver"] as? [String: String]
+            XCTAssertEqual(resolver, server == "home.example.org" ? ["server": "local", "strategy": "prefer_ipv4"] : nil)
+            XCTAssertEqual((c["dns"] as? O)?["strategy"] as? String, "ipv4_only")
+            XCTAssertEqual((c["route"] as? O)?["default_domain_resolver"] as? String, "local")
+            let walk = try EngineWalk(config)
+            XCTAssertEqual(walk.lookup("blocked.example.org", "TXT"), "rcode:REFUSED")
+            XCTAssertEqual(walk.lookup("ok.blocked.example.org", "TXT"), "server:local")
+            XCTAssertEqual(walk.lookup("host.lab.example.org", "TXT"), "server:dns-rule-0")
+            XCTAssertEqual(walk.dial("/other", name: "blocked.example.org", answer: ["192.0.2.10"]), "reject")
+            XCTAssertTrue(walk.dial("/other", name: "ok.blocked.example.org", answer: ["192.0.2.10"]).hasPrefix("exit:direct "))
+            XCTAssertEqual(walk.dial("/other", name: "host.lab.example.org", answer: ["192.168.178.10"]), "exit:home-wg 192.168.178.10")
+        }
+    }
+
+    func testTunnelVetRequiresTheExactLocalServerResolver() throws {
+        let resolver = #""domain_resolver":{"server":"local","strategy":"prefer_ipv4"}"#
+        let config = try checkedRaw(manualPreviewInput())
+        XCTAssertTrue(config.contains(resolver))
+        for replacement in [#""domain_resolver":"local""#,
+                            #""domain_resolver":{"server":"fake","strategy":"prefer_ipv4"}"#,
+                            #""domain_resolver":{"server":"local","strategy":"prefer_ipv6"}"#,
+                            #""domain_resolver":{"server":"local","strategy":"prefer_ipv4","disable_cache":true}"#] {
+            XCTAssertThrowsError(try ConfigVet.check(config.replacingOccurrences(of: resolver, with: replacement)), replacement)
+        }
+    }
+
+    func testShadowsocksServerResolverDependsOnAddress() throws {
+        for host in ["ss.example.org", "192.0.2.1", "2001:db8::1"] {
+            let profile = SsProfile(name: "Fixture", server: host, port: 8388, method: "chacha20-ietf-poly1305", password: "fixture")
+            let s = Setup(routes: [Route(id: "s", ss: profile)], defaultRoute: "s")
+            let c = try compile(s, links: ["s": .ss(sv("s"), profile)])
+            let out = try XCTUnwrap((c["outbounds"] as? [O])?.first { $0["tag"] as? String == "r-s" })
+            let resolver = out["domain_resolver"] as? [String: String]
+            XCTAssertEqual(resolver, host == "ss.example.org" ? ["server": "local", "strategy": "prefer_ipv4"] : nil, host)
+        }
+    }
+
+    /// A plugin carries TCP only: the engine must not send UDP past it, whichever way traffic gets to the route, and the
+    /// route's own lookups go over TCP.
+    func testAShadowsocksPluginCarriesNoUdpAndLooksNamesUpOverTcp() throws {
+        let user = Data("chacha20-ietf-poly1305:secret".utf8).base64EncodedString()
+        for (plugin, link) in [(true, "ss://\(user)@ss.example.net:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#Mine"), (false, "ss://\(user)@ss.example.net:8388#Mine")] {
+            let profile = try Manual.parseSs(link)
+            for filtered in [false, true] {
+                for isDefault in [false, true] {
+                    var s = Setup(routes: [Route(id: "s", ss: profile)], defaultRoute: isDefault ? "s" : DIRECT)
+                    s.apps["com.a"] = "s"
+                    if filtered { s.prefs.filter = Filter(id: "own", value: "tls://dns.example.org", routes: true) }
+                    let input = Compiler.Input(setup: s, links: ["s": .ss(sv("s"), profile)], apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+                    let json = try Compiler.compile(input)
+                    XCTAssertNoThrow(try ConfigVet.check(json))
+                    let c = try parse(json)
+                    let out = try XCTUnwrap((c["outbounds"] as? [O])?.first { $0["tag"] as? String == "r-s" })
+                    XCTAssertEqual(out["network"] as? String, plugin ? "tcp" : nil)
+                    XCTAssertEqual(out["domain_resolver"] as? [String: String], ["server": "local", "strategy": "prefer_ipv4"])
+                    let lookups = ((c["dns"] as? O)?["servers"] as? [O] ?? []).filter { $0["detour"] as? String == "r-s" }
+                    XCTAssertFalse(lookups.isEmpty)
+                    XCTAssertTrue(lookups.allSatisfy { ["https", "tls", plugin ? "tcp" : "udp"].contains($0["type"] as? String) }, "\(lookups.map { $0["type"] as? String ?? "" })")
+                }
+            }
+        }
+    }
+    func testASecondTailscaleExitRouteIsBlockedNotTheWholeVPN() throws {
+        let a = Route(id: "ts-a", tsExit: "100.64.0.8", tsName: "a")
+        let b = Route(id: "ts-b", tsExit: "100.64.0.9", tsName: "b")
+        let s = Setup(routes: [b, a], defaultRoute: a.id, apps: ["com.a": a.id, "com.b": b.id])
+        var input = Compiler.Input(setup: s, links: links(s), apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+        let json = try Compiler.compile(input)
+        XCTAssertNoThrow(try ConfigVet.check(json))
+        let c = try parse(json)
+        XCTAssertEqual(exitNodeEndpoint(c)?["exit_node"] as? String, a.tsExit)
+        XCTAssertEqual(try Compiler.routing(input).tags, [a.id: Compiler.tsTag])
+        XCTAssertEqual(final(c), Compiler.tsTag)
+        XCTAssertTrue(rules(c).contains { on($0, "com.b") && action($0) == "reject" })
+        XCTAssertTrue(dnsRules(c).contains { on($0, "com.b") && $0["rcode"] as? String == "REFUSED" })
+        XCTAssertFalse(json.contains(b.tsExit!))
+        input.blocked = []
+        XCTAssertEqual(try Compiler.routing(input).tsExit, a.tsExit)
+    }
+
+    /// The exit in use is chosen among the routes the compiler runs: a website the saved domain would claim, but the
+    /// engine's doesn't, still counts for its route.
+    func testTheTailscaleExitIsChosenAmongTheRoutesThatRun() throws {
+        let a = Route(id: "ts-a", tsExit: "100.64.0.8", tsName: "a"), b = Route(id: "ts-b", tsExit: "100.64.0.9", tsName: "b")
+        var s = Setup(routes: [a, b], defaultRoute: DIRECT, apps: ["com.b": b.id])
+        s.sites = ["www.corp.example": a.id]
+        s.home.tailscale = true; s.home.tsSuffix = "corp.example"; s.home.tsSuffixConfirmed = true
+        XCTAssertEqual(Sites.tailnet(of: s), "corp.example")
+        var input = Compiler.Input(setup: s, links: [:], apps: patterns(s), selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+        for (domain, used, other) in [(nil, a, b), ("corp.example", b, a)] as [(String?, Route, Route)] {
+            input.siteDomain = .given(domain)
+            XCTAssertEqual(try Compiler.routing(input).tags, [used.id: Compiler.tsTag])
+            let json = try Compiler.compile(input)
+            XCTAssertNoThrow(try ConfigVet.check(json))
+            XCTAssertEqual(exitNodeEndpoint(try parse(json))?["exit_node"] as? String, used.tsExit)
+            XCTAssertFalse(json.contains(other.tsExit!))
+        }
+    }
+
+    func testTailscaleKeepsItsPortFromOneEngineToTheNext() throws {
+        func port(_ lan: Bool) throws -> Int {
+            var s = Setup(routes: [], defaultRoute: DIRECT, home: Home(tailscale: true))
+            s.prefs.lan = lan
+            let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+            let json = try Compiler.compile(input)
+            XCTAssertNoThrow(try ConfigVet.check(json))
+            let ep = try XCTUnwrap(endpoints(try parse(json)).first { $0["type"] as? String == "tailscale" })
+            return try XCTUnwrap(ep["listen_port"] as? Int)
+        }
+        let ports = try [port(true), port(false)]
+        XCTAssertEqual(ports[0], ports[1])
+        XCTAssertTrue((49_152...65_535).contains(ports[0]))
+        // An engine started by the app before a restart: its port, not this process's.
+        var taken = Compiler.Input(setup: Setup(routes: [], defaultRoute: DIRECT, home: Home(tailscale: true)), links: [:], apps: [:],
+                                   selfPattern: Compiler.pattern(forPath: selfApp), tsSuffix: nil)
+        let other = ports[0] == 50_000 ? 50_001 : 50_000
+        taken.tsPort = other
+        let ep = try XCTUnwrap(endpoints(try parse(ConfigVet.check(Compiler.compile(taken)))).first { $0["type"] as? String == "tailscale" })
+        XCTAssertEqual(ep["listen_port"] as? Int, other)
     }
 
     func testBlockedExitCannotChooseAnotherRoutesNode() throws {
@@ -3353,7 +3793,12 @@ final class CompilerTests: XCTestCase {
             XCTAssertTrue(dnsRules(c).contains { on($0, "com.a") && $0["rcode"] as? String == "REFUSED" })
             XCTAssertNotNil(try Compiler.probeDNS(input)[Compiler.tsTag])
             input.blocked = []
-            XCTAssertThrowsError(try Compiler.compile(input))
+            let unblocked = try parse(try Compiler.compile(input))
+            let used = routes[0]
+            XCTAssertEqual(exitNodeEndpoint(unblocked)?["exit_node"] as? String, used.tsExit)
+            XCTAssertEqual(try Compiler.routing(input).tags, [used.id: Compiler.tsTag])
+            let blockedApp = used.id == blocked.id ? "com.b" : "com.a"
+            XCTAssertTrue(rules(unblocked).contains { on($0, blockedApp) && action($0) == "reject" })
             input.setup.routes[0].tsExit = input.setup.routes[1].tsExit
             XCTAssertNoThrow(try Compiler.compile(input))
         }
@@ -3675,7 +4120,7 @@ final class CompilerTests: XCTestCase {
                 let firstAccept = try XCTUnwrap(filters.firstIndex { $0["action"] as? String == "accept" })
                 let routeIgnore = try XCTUnwrap(filters.firstIndex { $0["action"] as? String == "ignore" && $0["text"] as? String == "route " })
                 XCTAssertLessThan(routeIgnore, firstAccept)
-                let probeRule = try XCTUnwrap(rules(c).first { $0["inbound"] as? String == "probe" && ($0["auth_user"] as? [String]) == [tag] && $0["action"] as? String == "resolve" })
+                let probeRule = try XCTUnwrap(rules(c).first { $0["inbound"] as? String == "probe" && Set($0["auth_user"] as? [String] ?? []) == [tag, "\(tag)/a", "\(tag)/b"] && $0["action"] as? String == "resolve" })
                 let expected = rs[0].id == "b" && second.loc.provider == "nord" && !second.imported ? "dns-r-b" : "dns-ovpn-\(tag)"
                 XCTAssertEqual(probeRule["server"] as? String, expected)
             }
@@ -3896,7 +4341,7 @@ final class CompilerTests: XCTestCase {
         XCTAssertNoThrow(try WgConf.parse("\u{FEFF}" + Self.fritz, name: "x"))
         for bad in ["010.0.0.0/8", "300.0.0.0/8", "10.0.0.1/33", "garbage::/64", "::/129"] {
             let input = Self.fritz.replacingOccurrences(of: "192.168.178.0/24, 0.0.0.0/0, ::/0", with: "0.0.0.0/0, \(bad)")
-            XCTAssertThrowsError(try WgConf.parse(input, name: "x")) { XCTAssertTrue($0.localizedDescription.contains("AllowedIPs has an invalid range")) }
+            XCTAssertThrowsError(try WgConf.parse(input, name: "x")) { XCTAssertTrue($0.localizedDescription.contains("Invalid AllowedIPs range")) }
         }
         XCTAssertEqual(Compiler.canonical("192.168.1.0/16"), "192.168.0.0/16")
         XCTAssertEqual(Compiler.canonical("10.1.2.3/0"), "0.0.0.0/0")
@@ -3955,6 +4400,25 @@ final class CompilerTests: XCTestCase {
         XCTAssertEqual(dnsServers(shared).filter { $0["type"] as? String == "tls" }.count, 1)
     }
 
+    func testOpenVpnServerResolverUsesEachRemoteAndRespectsIPv4OnlyProtocols() throws {
+        func endpoint(_ remotes: String) throws -> O {
+            var s = try ovpnSetup()
+            var profile = try XCTUnwrap(s.routes[0].ovpn)
+            profile.config = profile.config.replacingOccurrences(of: #"(?m)^remote .*"#, with: remotes, options: .regularExpression)
+                .replacingOccurrences(of: #"(?m)^fragment .*"#, with: "", options: .regularExpression)
+            s.routes[0].ovpn = profile
+            return try XCTUnwrap(endpoints(try compile(s, links: ["x": .ovpn(sv("x"), profile)])).first)
+        }
+        let resolver = ["server": "local", "strategy": "prefer_ipv4"]
+        let mixed = try endpoint("remote 192.0.2.1 1194 udp\nremote vpn.example.org 1194 tcp")
+        XCTAssertEqual(mixed["domain_resolver"] as? [String: String], resolver)
+        XCTAssertTrue(try XCTUnwrap(mixed["servers"] as? [O]).allSatisfy { $0["domain_resolver"] == nil })
+        XCTAssertEqual(try endpoint("remote vpn.example.org 1194 udp")["domain_resolver"] as? [String: String], resolver)
+        for remote in ["192.0.2.1 1194 udp", "2001:db8::1 1194 udp6", "vpn.example.org 1194 udp4", "vpn.example.org 1194 tcp4"] {
+            XCTAssertNil(try endpoint("remote " + remote)["domain_resolver"], remote)
+        }
+    }
+
     func testOpenVpnRoutesUseThePushedDnsButIgnorePushedRoutes() throws {
         let s = try ovpnSetup()
         let c = try compile(s, links: ["x": .ovpn(sv("x"), s.routes[0].ovpn!)])
@@ -3973,6 +4437,37 @@ final class CompilerTests: XCTestCase {
         let c = try compile(s, links: ["x": .ovpn(sv("x"), s.routes[0].ovpn!)])
         XCTAssertEqual(dnsServer(c, "dns-r-x")?["type"] as? String, "udp")
         XCTAssertEqual(endpoints(c)[0]["route_no_pull"] as? Bool, true)
+    }
+
+    func testOpenVpnUsesTheProfileDnsAsItsFallback() throws {
+        func config(_ lines: String, _ prefs: Prefs = Prefs()) throws -> O {
+            var s = try ovpnSetup(prefs)
+            let r = s.routes[0]
+            var p = try XCTUnwrap(r.ovpn)
+            p.config += "\n" + lines
+            s.routes[0].ovpn = p
+            return try compile(s, links: [r.id: .ovpn(sv(r.id), p)])
+        }
+        let dhcp = "dhcp-option DNS 10.8.0.1"
+        let plain = try config(dhcp)
+        XCTAssertEqual(dnsServer(plain, "dns-ovpn-r-x")?["fallback_server"] as? String, "10.8.0.1")
+        XCTAssertNil(endpoints(plain)[0]["route_no_pull"])
+        let numbered = "\(dhcp)\ndns server 2 address 10.8.0.2\ndns server 1 address fd00::1 10.8.0.3"
+        func fallback(_ option: String) throws -> String? {
+            let c = try config("\(numbered)\ndns server 1 \(option)")
+            return dnsServer(c, "dns-ovpn-r-x")?["fallback_server"] as? String
+        }
+        for mode in ["no", "optional", "NO"] { XCTAssertEqual(try fallback("dnssec \(mode)"), "10.8.0.3") }
+        for option in ["dnssec yes", "transport DoT", "resolve-domains corp.example"] { XCTAssertEqual(try fallback(option), "10.8.0.2") }
+        let named = try config("\(numbered)\nroute-nopull", Prefs(filter: Filter(id: "own", value: "tls://dns.internal.example", routes: true)))
+        XCTAssertEqual(dnsServer(named, "boot-r-x")?["fallback_server"] as? String, "10.8.0.3")
+        XCTAssertEqual(endpoints(named)[0]["route_no_pull"] as? Bool, true)
+        XCTAssertEqual(dnsServer(named, "dns-r-x")?["type"] as? String, "tls")
+        let nopull = try config("\(numbered)\nroute-nopull")
+        XCTAssertEqual(endpoints(nopull)[0]["route_no_pull"] as? Bool, true)
+        XCTAssertEqual(dnsServer(nopull, "dns-ovpn-r-x")?["fallback_server"] as? String, "10.8.0.3")
+        let chosen = try config(dhcp, Prefs(filter: Filter(id: "own", value: "1.1.1.1", routes: true)))
+        XCTAssertEqual(dnsServer(chosen, "dns-r-x")?["server"] as? String, "1.1.1.1")
     }
 
     // MARK: Tailnet DNS
@@ -4397,6 +4892,43 @@ final class CompilerTests: XCTestCase {
         let ping = try XCTUnwrap(rs.firstIndex { $0["network"] as? String == "icmp" && action($0) == "reject" })
         let firstExit = try XCTUnwrap(rs.firstIndex { $0["outbound"] != nil || $0["action"] as? String == "resolve" })
         XCTAssertLessThan(ping, firstExit)
+    }
+
+    /// An app that kept a stand-in address for a tailnet name (learned as one later) never reaches it through its route:
+    /// refused, so it looks the name up again. Real addresses, other names and a Mac without Reach your tailnet go on
+    /// as before.
+    func testAStaleTailnetStandInIsRefusedWithoutNetbird() throws {
+        var s = example
+        s.home = Home(tailscale: true)
+        s.home.tsControlUrl = "https://hs.example"
+        s.home.tsSuffix = "tail.example.org"
+        s.home.tsSuffixConfirmed = true
+        var ruled = s
+        ruled.home.wg = manualPreviewInput().setup.home.wg
+        ruled.prefs.dnsRules = [DnsRule(names: "corp.example", server: "192.168.178.53", via: .wireGuard)]
+        for setup in [s, ruled] {
+            let walk = try EngineWalk(raw(setup, tsSuffix: "tail.example.org"))
+            for app in ["com.a", "com.x", "com.other"] {
+                for network in ["tcp", "udp"] {
+                    XCTAssertEqual(walk.connect(path(app), name: "nas.tail.example.org", ip: EngineWalk.fake, network: network), "reject", "\(app) \(network)")
+                }
+            }
+        }
+    }
+
+    func testTheStandInRefusalLeavesTheRestAlone() throws {
+        var s = example
+        s.home = Home(tailscale: true)
+        s.home.tsControlUrl = "https://hs.example"
+        s.home.tsSuffix = "tail.example.org"
+        s.home.tsSuffixConfirmed = true
+        let walk = try EngineWalk(raw(s, tsSuffix: "tail.example.org"))
+        XCTAssertEqual(walk.connect(path("com.a"), name: nil, ip: "100.64.0.7"), "exit:home-ts via -")
+        XCTAssertTrue(walk.connect(path("com.a"), name: "www.example.org", ip: EngineWalk.fake).hasPrefix("exit:r-us"))
+        XCTAssertTrue(walk.connect(path("com.x"), name: "www.example.org", ip: EngineWalk.fake).hasPrefix("exit:direct"))
+        s.home.tailscale = false
+        let off = try EngineWalk(raw(s))
+        XCTAssertTrue(off.connect(path("com.a"), name: "nas.tail.example.org", ip: EngineWalk.fake).hasPrefix("exit:r-us"))
     }
 
     func testWithdrawingPingProtectsReloadAndPausedCopies() throws {
@@ -5356,8 +5888,13 @@ extension CompilerTests {
 extension CompilerTests {
     private var goldenDir: URL { URL(fileURLWithPath: #filePath).deletingLastPathComponent().appending(path: "Fixtures/golden") }
 
+    /// Tailscale's own UDP port is drawn once per run of the app; the fixtures don't freeze it.
+    private func withoutTSListenPort(_ config: String) -> String {
+        config.replacingOccurrences(of: #""listen_port":\d+,"state_directory""#, with: #""state_directory""#, options: .regularExpression)
+    }
+
     private func goldenCases() throws -> [(String, String)] {
-        try goldenInputs().map { name, input in (name, try checkedRaw(input)) }
+        try goldenInputs().map { name, input in (name, withoutTSListenPort(try checkedRaw(input))) }
     }
 
     private func goldenInputs() throws -> [(String, Compiler.Input)] {
@@ -5488,6 +6025,19 @@ extension CompilerTests {
         XCTAssertTrue(text.contains("+//go:build !windows && !(darwin && cgo)"), "the network's resolvers come from dnsinfo on macOS")
     }
 
+    /// Each change to the engine is named, with its date, in the notices the app carries.
+    func testEveryEnginePatchIsInTheNotices() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        let source = try String(contentsOf: root.appending(path: "tools/notices/changes-sing-box.txt"), encoding: .utf8)
+        let shipped = try String(contentsOf: root.appending(path: "Resources/notices.txt"), encoding: .utf8)
+        let patches = try XCTUnwrap(ProviderFixtures.enginePatches())
+        XCTAssertFalse(patches.isEmpty)
+        for patch in patches {
+            XCTAssertTrue(source.contains(patch.name), "\(patch.name) has no line in tools/notices/changes-sing-box.txt")
+            XCTAssertTrue(shipped.contains(patch.name), "\(patch.name): run tools/notices.sh")
+        }
+    }
+
     /// The CLI's stamp (tools/build-cli.sh) names the source commit and the patches it was built with: another commit, a
     /// patch added, dropped, renamed or changed since, or a stamp left beside another binary, and the CLI is refused. Same
     /// format as the script writes.
@@ -5564,7 +6114,7 @@ extension CompilerTests {
         defer { try? FileManager.default.removeItem(at: copy) }
         try FileManager.default.createDirectory(at: copy.appending(path: "Frameworks"), withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: copy.appending(path: "tools"), withIntermediateDirectories: true)
-        for n in all + ["build-libbox.sh", "engine-manifest.sh"] {
+        for n in all + ["build-libbox.sh", "engine-manifest.sh", "netbird-source.sh"] {
             try FileManager.default.copyItem(at: tools.appending(path: n), to: copy.appending(path: "tools/\(n)"))
         }
         let added = ["gvisor-zz-provenance.patch", "sing-tun-zz-provenance.patch"]
@@ -5572,6 +6122,16 @@ extension CompilerTests {
         let listed = try provenance(copy)
         XCTAssertEqual(listed.sorted(), (all + added).sorted())
         XCTAssertEqual(Set(listed).count, listed.count, "each patch once")
+        // Without one of NetBird's patches there is no record at all.
+        try FileManager.default.removeItem(at: copy.appending(path: "tools/netbird-wireguard-go-wake.patch"))
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/bash")
+        process.arguments = [copy.appending(path: "tools/engine-manifest.sh").path, "--provenance"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        process.waitUntilExit()
+        XCTAssertNotEqual(process.terminationStatus, 0)
     }
 
     func testTagCheckFindsWhatTheEngineWouldMiss() throws {
@@ -5645,7 +6205,7 @@ extension CompilerTests {
             let url = goldenDir.appending(path: "\(name).json")
             let compiled = try Compiler.compile(input)
             let bytes = try Data(contentsOf: url)
-            XCTAssertEqual(Data(compiled.utf8), bytes, name)
+            XCTAssertEqual(Data(withoutTSListenPort(compiled).utf8), bytes, name)
             let golden = String(decoding: bytes, as: UTF8.self)
             let dns = try Compiler.manualDNSPreview(input, rules: [])
             let connect = try Compiler.manualConnectPreview(input, rules: [])
@@ -5710,7 +6270,7 @@ extension CompilerTests {
             input.setup.prefs.tailnetDns = false
             input.setup.home.tsDns = try Self.previewTailnet(controlURL: input.setup.home.tsControlUrl ?? "https://controlplane.tailscale.com")
             let url = goldenDir.appending(path: "\(name).json")
-            XCTAssertEqual(try Data(contentsOf: url), try Data(Compiler.compile(input).utf8), name)
+            XCTAssertEqual(try Data(contentsOf: url), Data(withoutTSListenPort(try Compiler.compile(input)).utf8), name)
         }
     }
 }
@@ -6138,6 +6698,7 @@ extension CompilerTests {
         let c = try compile(s, links: LinkPicker.ported(s, links(s), step: [:]))
         let us = try XCTUnwrap(endpoints(c).first { $0["tag"] as? String == "r-us" })
         XCTAssertEqual(us["detour"] as? String, "r-it")
+        XCTAssertNil(us["domain_resolver"])
         XCTAssertEqual(us["mtu"] as? Int, 1200, "a tunnel inside another one has less room")
         let entry = try XCTUnwrap(endpoints(c).first { $0["tag"] as? String == "r-it" })
         XCTAssertNil(entry["detour"])
@@ -6787,5 +7348,827 @@ extension CompilerTests {
         u.routes[u.routes.firstIndex { $0.id == "m1" }!].via = "m2"
         u.routes[u.routes.firstIndex { $0.id == "m1" }!].viaNative = true
         XCTAssertFalse(compiles(u, hopped))
+    }
+
+    /// Tailscale may run for an exit route alone: what this Mac shares needs Reach your tailnet.
+    func testOnlyReachYourTailnetLetsTheMacShare() throws {
+        let exit = Route(id: "test", tsExit: "100.64.0.7")
+        var input = Compiler.Input(setup: Setup(routes: [exit], defaultRoute: exit.id), links: [:], apps: [:], selfPattern: "")
+        XCTAssertFalse(ConfigVet.reachesTailnet(try Compiler.compile(input)))
+        input.setup.home.tailscale = true
+        XCTAssertTrue(ConfigVet.reachesTailnet(try ConfigVet.check(Compiler.compile(input))))
+        XCTAssertFalse(ConfigVet.reachesTailnet(try Compiler.compile(Compiler.pausedInput(input))))
+        XCTAssertFalse(ConfigVet.reachesTailnet("{}"))
+    }
+
+    func testSharedNetworks() throws {
+        let exit = Route(id: "test", tsExit: "100.64.0.7")
+        var input = Compiler.Input(setup: Setup(routes: [exit], defaultRoute: exit.id), links: [:], apps: [:], selfPattern: "")
+        input.networks = ["192.168.21.0/24", "10.42.0.0/24"]
+        XCTAssertFalse(try Compiler.compile(input).contains("advertise_routes"))
+        input.setup.home.tailscale = true
+        let run = try ConfigVet.check(Compiler.compile(input))
+        XCTAssertEqual(ConfigVet.sharesNetworks(run), input.networks.sorted())
+        XCTAssertNotNil(exitNodeEndpoint(try parse(run))?["exit_node"])
+        XCTAssertFalse(try Compiler.compile(Compiler.pausedInput(input)).contains("advertise_routes"))
+    }
+
+    /// "Offer this Mac as an exit node" reaches the engine only where the plan says: with Reach your tailnet on and no
+    /// exit node in use, and never in a pause, a deny-all or the fallback.
+    func testThisMacIsOfferedAsAnExitNodeOnlyByThePlan() throws {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.home.tailscale = true
+        func offers(_ make: (inout Compiler.Input) -> Void = { _ in }) throws -> Bool {
+            var input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "")
+            input.exitNode = true
+            make(&input)
+            return try Compiler.compile(input).contains("advertise_exit_node")
+        }
+        XCTAssertTrue(try offers())
+        // One key of the endpoint, and nothing about where anything goes.
+        var input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "")
+        let without = try Compiler.compile(input)
+        input.exitNode = true
+        let key = try XCTUnwrap(try Compiler.compile(input).range(of: #""advertise_exit_node"\s*:\s*true,?\s*"#, options: .regularExpression))
+        XCTAssertEqual(try Compiler.compile(input).replacingCharacters(in: key, with: "").filter { !$0.isWhitespace }, without.filter { !$0.isWhitespace })
+        var deny = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "")
+        deny.exitNode = true
+        XCTAssertFalse(try Compiler.denyAll(deny).contains("advertise_exit_node"), "A deny-all")
+        XCTAssertFalse(try Compiler.compile(Compiler.pausedInput(deny)).contains("advertise_exit_node"), "Paused")
+        setup.home.tailscale = false
+        XCTAssertFalse(try offers(), "Reach your tailnet off: an exit node alone offers nothing")
+        setup.home.tailscale = true
+        let exit = Route(id: "ts-exit", tsExit: "100.64.0.5")
+        setup.routes.append(exit)
+        setup.defaultRoute = exit.id
+        XCTAssertFalse(try offers(), "An exit node in use")
+        XCTAssertFalse(try Compiler.fallback(prefs: Prefs(), selfPattern: "").contains("advertise_exit_node"), "The fallback")
+    }
+}
+
+extension CompilerTests {
+    private func netbirdSetup() -> Setup {
+        var s = Setup(routes: [], defaultRoute: DIRECT)
+        s.home.netbird = true
+        s.home.nbManagementUrl = "https://management.mesh.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        s.home.nbSuffixAllowed = "mesh.example.org"
+        return s
+    }
+
+    func testNetbirdReportedRulesUseAndroidSpecificity() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.prefs.dnsRules = [.init(names: "a.example", server: "192.168.1.1", via: .netbird)]
+        func report(_ name: String, _ address: String? = nil) -> TsDns.Route {
+            .init(names: name, servers: address.map { [.init(addr: $0, tailnet: true, useWithExitNode: false)] } ?? [], applies: true)
+        }
+        s.home.nbDns = [report("*.example"), report("b.example"), report("b.example", "100.101.0.53"),
+                        report("*.c.example"), report("c.example", "100.101.0.54")]
+        let raw = try Compiler.compile(.init(setup: s, links: [:], apps: [:], selfPattern: "unbraid"))
+        let walk = try EngineWalk(ConfigVet.check(raw))
+        for name in ["b.example", "x.c.example", "z.example"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:dns-netbird", name)
+        }
+        for name in ["x.a.example", "x.b.example", "c.example"] {
+            XCTAssertTrue(walk.lookup(name, "TXT").hasPrefix("server:dns-rule-"), name)
+        }
+    }
+
+    func testNetbirdRefusedRecordsKeepTheirExactScope() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "app.example", servers: [], applies: true),
+                        .init(names: "*.dev.example", servers: [], applies: true)]
+        var input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        var walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        for name in ["app.example", "x.y.dev.example"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:dns-netbird", name)
+        }
+        input.setup.home.nbRefused = true
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        for name in ["app.example", "x.y.dev.example"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", name)
+            XCTAssertEqual(walk.dial(path("Other"), name: name, answer: ["192.0.2.10"]), "reject", name)
+        }
+        for name in ["x.app.example", "dev.example"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:local", name)
+        }
+        for config in [try Compiler.compile(Compiler.pausedInput(input)), try Compiler.denyAll(input),
+                       try Compiler.staleFallback(s, selfPattern: input.selfPattern, apps: [:])] {
+            let held = try EngineWalk(ConfigVet.check(config))
+            XCTAssertEqual(held.lookup("app.example", "TXT"), "rcode:REFUSED")
+            XCTAssertEqual(held.lookup("x.dev.example", "TXT"), "rcode:REFUSED")
+            XCTAssertEqual(held.lookup("x.app.example", "TXT"), "server:local")
+            XCTAssertEqual(held.lookup("dev.example", "TXT"), "server:local")
+        }
+    }
+
+    func testNetbirdPeerWaitsForItsNetwork() throws {
+        for tailnet in [false, true] {
+            var s = netbirdSetup()
+            s.home.tailscale = tailnet
+            var input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+            for own in [nil, "100.102.0.0/16", "100.101.0.0/16"] {
+                input.nbNets = .init(own: own)
+                let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+                let ready = own == "100.101.0.0/16"
+                XCTAssertEqual(walk.lookup("nas.netbird.cloud", "A") { _, _, _ in
+                    .init(rcode: "NOERROR", addresses: ["100.101.0.7"])
+                }, ready ? "rcode:NOERROR" : "rcode:REFUSED")
+                XCTAssertEqual(walk.lookup("gone.netbird.cloud", "A") { _, _, _ in
+                    .init(rcode: "NXDOMAIN", addresses: [])
+                }, "rcode:NXDOMAIN")
+            }
+        }
+    }
+
+    func testNetbirdPeerDomainRecordsCanPointToOtherNetworks() throws {
+        var s = netbirdSetup()
+        s.routes = example.routes
+        s.defaultRoute = example.defaultRoute
+        s.prefs.lan = true
+        s.prefs.netbirdDns = true
+        s.home.wg = WgPeer(name: "Home", privateKey: key, address: ["10.6.0.2/32"], publicKey: otherKey,
+                          endpoint: "192.0.2.1:51820", allowedIps: ["10.6.0.0/24"], dns: [])
+        s.home.nbDns = [.init(names: "web.mesh.example.org", servers: [], applies: true),
+                        .init(names: "*.dev.mesh.example.org", servers: [], applies: true)]
+        let input = Compiler.Input(setup: s, links: links(s), apps: [:], selfPattern: "unbraid")
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        for name in ["web.mesh.example.org", "x.dev.mesh.example.org"] {
+            XCTAssertEqual(walk.lookup(name, "A"), "server:dns-netbird", name)
+        }
+        for (ip, exit) in [("192.0.2.3", "r-nl"), ("10.6.0.3", "home-wg"), ("192.168.1.3", "direct")] {
+            XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: ip).hasPrefix("exit:\(exit) "), ip)
+        }
+        XCTAssertEqual(walk.lookup("nas.mesh.example.org", "A") { _, _, _ in
+            .init(rcode: "NOERROR", addresses: ["10.20.0.7"])
+        }, "rcode:REFUSED")
+    }
+
+    func testSavedDeviceAddressesFollowTheCurrentAnsweringNetwork() throws {
+        var s = netbirdSetup()
+        s.home.netbird = false
+        s.home.tailscale = true
+        s.routes = [.init(id: "nb", nbExit: "peer-1")]
+        s.defaultRoute = "nb"
+        let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        XCTAssertEqual(walk.dial(path("Other"), name: "nas.tail.ts.net", answer: ["100.101.0.7"]), "reject")
+        XCTAssertTrue(walk.dial(path("Other"), name: "www.example.org", answer: ["192.0.2.3"]).hasPrefix("exit:home-nb "))
+    }
+
+    func testNetbirdReportsLeaveTailnetRulesAndFillTheirCarve() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.prefs.tailnetDns = true
+        s.home.tailscale = true
+        s.home.tsControlUrl = "https://control.example.org"
+        s.home.tsDns = try XCTUnwrap(TsDns.parse("""
+        {"available":true,"controlURL":"https://control.example.org","tailnet":"corp.example","selfUser":"userid:42",
+         "magicDNS":true,"magicDNSSuffix":"magic.corp.example","routes":[
+           {"domain":"corp.example","resolvers":[{"addr":"100.64.0.53","tailnet":true}]}]}
+        """))
+        let inside = TsDns.Server(addr: "100.101.0.53", tailnet: true, useWithExitNode: false)
+        s.home.nbDns = [.init(names: "example", servers: [inside], applies: true),
+                        .init(names: "corp.example", servers: [inside], applies: true),
+                        .init(names: "x.corp.example", servers: [inside], applies: true),
+                        .init(names: "y.corp.example", servers: [], applies: true)]
+        var input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        func resolver(_ name: String, _ input: Compiler.Input) throws -> String? {
+            let raw = try ConfigVet.check(Compiler.compile(input))
+            let tag = try EngineWalk(raw).lookup(name, "TXT").replacingOccurrences(of: "server:", with: "")
+            let dns = try XCTUnwrap(try parse(raw)["dns"] as? O)
+            return (dns["servers"] as? [O])?.first { $0["tag"] as? String == tag }?["server"] as? String
+        }
+        for name in ["corp.example", "x.corp.example", "y.corp.example", "z.corp.example"] {
+            XCTAssertEqual(try resolver(name, input), "100.64.0.53", name)
+        }
+        XCTAssertEqual(try resolver("other.example", input), "100.101.0.53")
+        XCTAssertEqual(try resolver("db.magic.corp.example", input), "100.101.0.53")
+        for raw in [try Compiler.compile(Compiler.pausedInput(input)), try Compiler.denyAll(input),
+                    try Compiler.staleFallback(input.setup, selfPattern: input.selfPattern, apps: [:])] {
+            let held = try EngineWalk(ConfigVet.check(raw))
+            for name in ["other.example", "db.magic.corp.example"] { XCTAssertEqual(held.lookup(name, "TXT"), "rcode:REFUSED", name) }
+        }
+        input.setup.home.nbDns = [.init(names: "*.corp.example", servers: [], applies: true)]
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        XCTAssertEqual(walk.lookup("db.magic.corp.example", "TXT"), "rcode:REFUSED")
+        input.setup.home.tailscale = false
+        XCTAssertEqual(try EngineWalk(ConfigVet.check(Compiler.compile(input))).lookup("x.corp.example", "TXT"), "server:dns-netbird")
+    }
+
+    func testNetbirdReportStopsAtAnUnusablePrivateResolver() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.routes = example.routes
+        s.defaultRoute = example.defaultRoute
+        let outside = TsDns.Server(addr: "192.0.2.53:53", tailnet: false, useWithExitNode: false)
+        var input = Compiler.Input(setup: s, links: links(s), apps: [:], selfPattern: "unbraid")
+        for bad in ["192.168.1.1:53", "", "[fd00::53]:53", "192.168.1.1:5353"] {
+            input.setup.home.nbDns = [.init(names: "corp.example", servers: [
+                .init(addr: bad, tailnet: false, useWithExitNode: false), outside
+            ], applies: true)]
+            let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+            XCTAssertEqual(walk.lookup("db.corp.example", "TXT"), "rcode:REFUSED", bad)
+        }
+        input.setup.home.nbDns = [.init(names: "corp.example", servers: [outside], applies: true)]
+        let raw = try ConfigVet.check(Compiler.compile(input))
+        XCTAssertTrue(try EngineWalk(raw).lookup("db.corp.example", "TXT").hasPrefix("server:dns-rule-"))
+    }
+
+    func testNetbirdRecordsCannotOverrideAWebsiteBlock() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.routes = [.init(id: "nb", nbExit: "peer-1")]
+        s.sites = ["corp.example": BLOCK, "nas.corp.example": "nb"]
+        var input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        for name in ["x.nas.corp.example", "*.nas.corp.example"] {
+            for servers in [[], [.init(addr: "100.101.0.53", tailnet: true, useWithExitNode: false)] as [TsDns.Server]] {
+                if name.hasPrefix("*."), !servers.isEmpty { continue }
+                input.setup.home.nbDns = [.init(names: name, servers: servers, applies: true)]
+                input.blocked = []
+                var walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+                XCTAssertNotEqual(walk.lookup("x.nas.corp.example", "TXT"), "rcode:REFUSED", name)
+                input.blocked = ["nb"]
+                walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+                XCTAssertEqual(walk.lookup("x.nas.corp.example", "TXT"), "rcode:REFUSED", name)
+                XCTAssertEqual(walk.dial(path("Other"), name: "x.nas.corp.example", answer: ["100.101.0.7"]), "reject", name)
+            }
+        }
+    }
+
+    /// The networks behind NetBird are its server's to name: with no tunnel up, a blocked app reaches none of them on this
+    /// network, nor does an app the fallback holds, printer or not.
+    func testNetbirdNetworksAreHeldWhenTheTunnelIsPausedOrDenied() throws {
+        var s = netbirdSetup()
+        s.prefs.killLevel = .internet
+        s.prefs.lan = true
+        s.routes = [.init(id: "vpn", loc: Location())]
+        s.apps = ["blocked": BLOCK, "held": "vpn"]
+        var i = Compiler.Input(setup: s, links: [:], apps: ["blocked": ["^/blocked$"], "held": ["^/held$"]], selfPattern: "unbraid")
+        i.nbNets = .init(own: "100.101.0.0/16", routed: ["10.20.0.0/16"])
+        func modes(_ i: Compiler.Input) throws -> [String] {
+            [try Compiler.compile(Compiler.pausedInput(i)), try Compiler.denyAll(i),
+             try Compiler.staleFallback(i.setup, selfPattern: i.selfPattern, apps: i.apps)]
+        }
+        for (n, raw) in try modes(i).enumerated() {
+            let walk = try EngineWalk(ConfigVet.check(raw))
+            for ip in ["100.101.0.7", "10.20.7.1"] {
+                XCTAssertEqual(walk.connect("/blocked", name: nil, ip: ip), "reject", "\(ip) in mode \(n)")
+                if n == 2 { XCTAssertEqual(walk.connect("/held", name: nil, ip: ip), "reject", ip) }
+            }
+        }
+        var without = i
+        without.setup.home.netbird = false
+        let kept = try EngineWalk(ConfigVet.check(modes(without)[2]))
+        for app in ["/blocked", "/held"] {
+            XCTAssertNotEqual(kept.connect(app, name: nil, ip: "10.20.7.1"), "reject", "\(app) keeps the local network without NetBird")
+        }
+        // Not set up yet: nothing changes.
+        i.setup.home.nbPrivateKey = nil
+        var off = i
+        off.setup.home.netbird = false
+        XCTAssertEqual(try modes(i), try modes(off))
+    }
+
+    /// A tailnet's public resolver asked through NetBird's exit, with the access to NetBird's own network off.
+    func testAPublicResolverThroughNetbirdsExitNeedsNoHomeAccess() throws {
+        var input = effectivePreviewInput()
+        let netbird = netbirdSetup().home
+        input.setup.home.nbManagementUrl = netbird.nbManagementUrl
+        input.setup.home.nbPrivateKey = netbird.nbPrivateKey
+        input.setup.home.tsDns = try Self.previewTailnet()
+        input.setup.routes.append(.init(id: "nb", nbExit: "peer-1"))
+        input.setup.defaultRoute = "nb"
+        let raw = try Compiler.compile(input)
+        let servers = try XCTUnwrap((parse(raw)["dns"] as? O)?["servers"] as? [O])
+        XCTAssertTrue(servers.contains { $0["detour"] as? String == "home-nb" })
+        XCTAssertFalse(servers.contains { $0["type"] as? String == "netbird" })
+        XCTAssertNoThrow(try ConfigVet.check(raw, tailnetDNSEnabled: true, hasTailnetDNSCopy: true))
+    }
+
+    /// Tailscale at home, a NetBird exit without NetBird at home, and one local name: refused, so it couldn't connect.
+    func testNetbirdForItsExitOnlyBesideTailscaleAndALocalName() throws {
+        var s = netbirdSetup()
+        s.home.netbird = false
+        s.home.nbManagementUrl = "https://api.netbird.io"
+        s.home.nbSuffixAllowed = nil
+        s.home.tailscale = true
+        s.routes = [.init(id: "nb", nbExit: "peer-1")]
+        s.defaultRoute = "nb"
+        s.prefs.dnsRules = [.init(names: "lab.example", server: "100.64.0.53", via: .tailscale)]
+        let raw = try Compiler.compile(.init(setup: s, links: [:], apps: [:], selfPattern: "unbraid"))
+        let walk = try EngineWalk(ConfigVet.check(raw))
+        XCTAssertEqual(walk.dial(path("Other"), name: "nas.tail1234.ts.net", answer: ["192.0.2.10"]), "reject")
+    }
+
+    /// With "Use your NetBird network's rules" off, a record of the network's own answers only with an address in it.
+    func testNetbirdRecordsNeedItsRulesOn() throws {
+        var s = netbirdSetup()
+        s.home.nbDns = [.init(names: "web.mesh.example.org", servers: [], applies: true)]
+        func answer(_ on: Bool) throws -> String {
+            s.prefs.netbirdDns = on
+            var i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+            i.nbNets = .init(own: "100.101.0.0/16")
+            return try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+                .lookup("web.mesh.example.org", "A") { _, _, _ in .init(rcode: "NOERROR", addresses: ["192.168.1.3"]) }
+        }
+        XCTAssertEqual(try answer(true), "server:dns-netbird")
+        XCTAssertEqual(try answer(false), "rcode:REFUSED")
+    }
+
+    /// The same where one of the user's DNS rules answers the names.
+    func testAnUnusedWebsiteUnderABlockedDnsRuleOpensNothing() throws {
+        var s = netbirdSetup()
+        s.prefs.dnsRules = [.init(names: "example.org", server: "100.101.0.53", via: .netbird)]
+        s.sites = ["example.org": BLOCK, "nas.mesh.example.org": DIRECT]
+        let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        for name in ["files.example.org", "nas.mesh.example.org", "x.nas.mesh.example.org"] {
+            XCTAssertEqual(walk.dial(path("Other"), name: name, answer: ["192.0.2.10"]), "reject", name)
+        }
+    }
+
+    /// A website whose rule isn't in use opens nothing under a blocked one, on NetBird as elsewhere.
+    func testAnUnusedWebsiteOpensNothingUnderABlockedOneOnNetbird() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.routes = [.init(id: "nb", nbExit: "peer-1")]
+        s.sites = ["mesh.example.org": BLOCK, "nas.mesh.example.org": "nb"]
+        let input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+        for name in ["mesh.example.org", "nas.mesh.example.org", "x.nas.mesh.example.org"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", name)
+            XCTAssertEqual(walk.dial(path("Other"), name: name, answer: ["100.101.0.7"]), "reject", name)
+        }
+    }
+
+    func testCoveredRoutedNetbirdNetworksDoNotChangeTheRules() throws {
+        var input = Compiler.Input(setup: netbirdSetup(), links: [:], apps: [:], selfPattern: "unbraid")
+        input.setup.prefs.lan = false
+        input.nbNets = .init(own: "100.101.0.0/16", routed: ["10.20.0.0/16", "10.21.0.0/16"])
+        var overlapping = input
+        overlapping.nbNets.routed.insert("10.20.7.0/24", at: 0)
+        XCTAssertEqual(Compiler.nbHome(input.setup, overlapping.nbNets), input.nbNets)
+        XCTAssertEqual(try Compiler.compile(overlapping), try Compiler.compile(input))
+        overlapping.setup.prefs.lan = true
+        XCTAssertEqual(Compiler.nbHome(overlapping.setup, overlapping.nbNets), overlapping.nbNets)
+        overlapping.setup.prefs.lan = false
+        overlapping.nbNets.routed = ["10.20.7.0/24"]
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(overlapping)))
+        XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: "10.20.7.1").hasPrefix("exit:home-nb "))
+        XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: "10.20.8.1").hasPrefix("exit:direct "))
+    }
+
+    func testClaimedNetbirdPeerRangeCannotDisplaceUserNetworks() throws {
+        var s = netbirdSetup()
+        s.home.tailscale = true
+        s.home.subnets = ["192.168.7.0/24"]
+        var input = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        for own in ["100.64.0.0/10", "192.168.7.0/24", "0.0.0.0/0", "invalid"] {
+            input.nbNets = .init(own: own)
+            XCTAssertNil(Compiler.nbHome(s, input.nbNets).own, own)
+            let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+            for address in ["100.64.0.9", "192.168.7.4"] {
+                XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: address).hasPrefix("exit:home-ts "), own)
+            }
+            XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: "192.0.2.3").hasPrefix("exit:direct "), own)
+        }
+    }
+
+    func testNetbirdEndpointAndDomain() throws {
+        var s = netbirdSetup()
+        s.home.nbSignInHost = "login.mesh.example.org"
+        var i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let raw = try Compiler.compile(i)
+        let config = try parse(raw)
+        let endpoint = try XCTUnwrap((config["endpoints"] as? [O])?.first)
+        XCTAssertEqual(Set(endpoint.keys), ["type", "tag", "management_url", "private_key", "hostname"])
+        XCTAssertEqual(endpoint["type"] as? String, "netbird")
+        XCTAssertEqual(endpoint["tag"] as? String, "home-nb")
+        i.setup.home.nbHost = ""; i.setup.home.nbSetupKey = ""
+        XCTAssertEqual(try Compiler.compile(i), raw, "An empty name or setup key is none")
+        i.setup.home.nbHost = nil; i.setup.home.nbSetupKey = nil
+        let walk = try EngineWalk(ConfigVet.check(raw))
+        for name in ["peer.netbird.cloud", "peer.netbird.selfhosted", "peer.mesh.example.org", "x.management.mesh.example.org"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:dns-netbird", name)
+            XCTAssertEqual(walk.dial(path("Other"), name: name, answer: ["192.0.2.10"]), "reject", name)
+        }
+        for name in ["management.mesh.example.org", "login.mesh.example.org", "notnetbird.cloud"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "server:local", name)
+        }
+        i.setup.home.netbird = false
+        XCTAssertFalse(try Compiler.compile(i).contains("home-nb"))
+    }
+
+    /// A NetBird exit lets its sign-in's hosts out: the extension gets the rules without them, to run if the app goes away.
+    func testTheRulesAfterANetbirdSignInLetNothingOut() throws {
+        var s = netbirdSetup()
+        s.home.nbSignInHost = "login.mesh.example.org"
+        XCTAssertNil(Compiler.withoutSignIn(Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")), "No exit: nothing is out")
+        s.routes = [.init(id: "nb", nbExit: "exit-1")]
+        s.defaultRoute = "nb"
+        let out = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let back = try XCTUnwrap(Compiler.withoutSignIn(out))
+        s.home.nbSignInHost = nil
+        let plain = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        XCTAssertEqual(try Compiler.compile(back), try Compiler.compile(plain))
+        XCTAssertNotEqual(try Compiler.compile(out), try Compiler.compile(plain))
+        XCTAssertNil(Compiler.withoutSignIn(plain))
+        XCTAssertNoThrow(try ConfigVet.check(Compiler.compile(out)))
+    }
+
+    /// The app's own tests reach a NetBird exit as any other tunnel, alone or beside a provider's: with the DNS of a route
+    /// on it, Direct beside it to compare with, and never an exit that is blocked or no longer offered.
+    func testTheAppsOwnTestsReachANetbirdExit() throws {
+        var s = netbirdSetup()
+        s.home.netbird = false
+        s.routes = [.init(id: "nb", nbExit: "peer-1"), .init(id: "nb2", nbExit: "peer-1"), nl()]
+        s.defaultRoute = "nb"
+        for beside in [false, true] {
+            s.apps = beside ? ["com.a": "nl", "com.b": "nb2"] : [:]
+            var i = Compiler.Input(setup: s, links: beside ? ["nl": .wg(sv("nl"), Nord.peer(sv("nl"), key))] : [:], apps: patterns(s),
+                                   selfPattern: "unbraid", probe: (port: 40123, password: "p"))
+            let tunnels = beside ? ["r-nl": "dns-r-nl"] : [:]
+            XCTAssertEqual(try Compiler.probeDNS(i), tunnels.merging(["home-nb": "dns-r-nb", "direct": "local"]) { $1 })
+            let config = try parse(ConfigVet.check(Compiler.compile(i)))
+            XCTAssertNotNil(dnsServer(config, "dns-r-nb"))
+            let users = beside ? ["home-nb", "home-nb/nb", "home-nb/nb2"] : ["home-nb"]
+            XCTAssertTrue(rules(config).contains { $0["inbound"] as? String == "probe" && $0["auth_user"] as? [String] == users && $0["outbound"] as? String == "home-nb" })
+
+            i.offeredNetbirdExits = ["another"]
+            XCTAssertNil(try Compiler.probeDNS(i)["home-nb"], "no longer offered")
+            i.offeredNetbirdExits = nil
+            i.blocked = ["nb", "nb2"]
+            XCTAssertNil(try Compiler.probeDNS(i)["home-nb"], "blocked")
+            XCTAssertEqual(try Compiler.probeDNS(i)["direct"] != nil, beside, "nothing else to test, no way in")
+        }
+    }
+
+    /// Every recorded example, with a NetBird account saved but switched off: byte for byte the configuration it had.
+    func testNetbirdOffLeavesEveryRecordedConfigurationAlone() throws {
+        for (name, input) in try goldenInputs() {
+            var off = input
+            let nb = netbirdSetup().home
+            off.setup.home.nbManagementUrl = nb.nbManagementUrl; off.setup.home.nbPrivateKey = nb.nbPrivateKey
+            off.setup.home.nbSuffixAllowed = nb.nbSuffixAllowed; off.setup.home.nbSignInHost = "login.mesh.example.org"
+            off.setup.home.nbDns = [.init(names: "host.mesh.example.org", servers: [], applies: true)]
+            off.setup.prefs.netbirdDns = true
+            off.nbNets = .init(own: "100.101.0.0/16", routed: ["10.77.0.0/16"])
+            off.offeredNetbirdExits = ["peer-1"]
+            XCTAssertFalse(off.setup.home.netbird, name)
+            XCTAssertEqual(try Compiler.compile(off), try Compiler.compile(input), name)
+            XCTAssertEqual(try Compiler.denyAll(off), try Compiler.denyAll(input), name)
+            XCTAssertEqual(try Compiler.staleFallback(off.setup, selfPattern: off.selfPattern, apps: off.apps),
+                           try Compiler.staleFallback(input.setup, selfPattern: input.selfPattern, apps: input.apps), name)
+        }
+    }
+
+    func testNetbirdExitSelectionAndRefusals() throws {
+        var s = netbirdSetup()
+        s.home.netbird = false
+        s.routes = [.init(id: "first", nbExit: "peer-1"), .init(id: "second", nbExit: "peer-2")]
+        s.defaultRoute = "second"
+        s.apps = ["first": "first"]
+        var i = Compiler.Input(setup: s, links: [:], apps: ["first": [Compiler.pattern(forPath: path("First"))]], selfPattern: "unbraid")
+        let raw = try Compiler.compile(i)
+        let walk = try EngineWalk(ConfigVet.check(raw))
+        XCTAssertEqual(walk.connect(path("First"), name: nil, ip: "192.0.2.10"), "reject")
+        XCTAssertEqual(walk.connect(path("Other"), name: nil, ip: "192.0.2.10"), "exit:home-nb via dns-r-second")
+        i.blocked = ["second"]
+        let gone = try Compiler.compile(i)
+        XCTAssertFalse(gone.contains("home-nb"))
+        XCTAssertEqual(try EngineWalk(gone).connect(path("Other"), name: nil, ip: "192.0.2.10"), "reject")
+    }
+}
+
+extension CompilerTests {
+    func testNetbirdNetworkOrderAndConflictingPeerAddresses() throws {
+        var s = netbirdSetup()
+        s.home.tailscale = true
+        s.home.subnets = ["192.168.7.0/24"]
+        s.home.wg = WgPeer(name: "Home", privateKey: key, address: ["192.168.6.2/32"], publicKey: otherKey,
+                          endpoint: "192.0.2.1:51820", allowedIps: ["192.168.6.0/24"], dns: [])
+        s.prefs.lan = true
+        var i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        i.nbNets = .init(own: "100.101.0.0/16", routed: ["192.168.0.0/16", "0.0.0.0/0", "192.0.2.0/24"])
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        for (ip, tag) in [("100.101.0.7", "home-nb"), ("100.64.0.9", "home-ts"), ("192.168.7.4", "home-ts"), ("192.168.6.4", "home-wg"),
+                          ("192.168.5.1", "home-nb"), ("192.0.2.10", "direct")] {
+            XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: ip).hasPrefix("exit:\(tag) "), ip)
+        }
+        let name = "peer.netbird.cloud"
+        for (ip, expected) in [("100.101.0.7", "rcode:NOERROR"), ("100.64.0.9", "rcode:REFUSED"), ("192.0.2.10", "rcode:REFUSED")] {
+            XCTAssertEqual(walk.lookup(name, "A") { _, _, _ in .init(rcode: "NOERROR", addresses: [ip]) }, expected, ip)
+        }
+    }
+
+    func testNetbirdDNSRulePlacementAndRefusal() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        let resolver = TsDns.Server(addr: "100.101.0.53:53", tailnet: true, useWithExitNode: false)
+        s.home.nbDns = [.init(names: "report.example.org", servers: [resolver], applies: true),
+                        .init(names: "report.mesh.example.org", servers: [resolver], applies: true)]
+        s.prefs.dnsRules = [.init(names: "local.example.org", server: "100.101.0.54", via: .netbird)]
+        var i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        var walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertTrue(walk.lookup("a.local.example.org", "TXT").hasPrefix("server:dns-rule-"))
+        XCTAssertTrue(walk.lookup("a.report.example.org", "TXT").hasPrefix("server:dns-rule-"))
+        XCTAssertEqual(walk.lookup("a.report.mesh.example.org", "TXT"), "server:dns-netbird")
+        i.setup.prefs.netbirdDns = false
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("a.report.mesh.example.org", "TXT"), "server:dns-netbird")
+        XCTAssertEqual(walk.lookup("a.report.example.org", "TXT"), "server:local")
+        i.setup.prefs.netbirdDns = true
+        i.setup.home.nbRefused = true
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("a.report.mesh.example.org", "TXT"), "rcode:REFUSED")
+        XCTAssertEqual(walk.lookup("a.report.example.org", "TXT"), "rcode:REFUSED")
+        i.setup.home.netbird = false
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("a.local.example.org", "TXT"), "rcode:REFUSED")
+    }
+}
+
+extension CompilerTests {
+    func testNetbirdAndTailnetChooseTheMoreSpecificDomain() throws {
+        var s = netbirdSetup()
+        s.home.nbSuffixAllowed = "example.org"
+        s.home.tailscale = true
+        s.home.tsControlUrl = "https://control.example.org"
+        var i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid", tsSuffix: "tail.example.org")
+        i.nbNets = .init(own: "100.101.0.0/16")
+        var walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("peer.tail.example.org", "TXT"), "server:dns-tailnet")
+        XCTAssertEqual(walk.lookup("peer.mesh.example.org", "TXT"), "server:dns-netbird")
+        let answer = EngineWalk.DNSAnswer(rcode: "NOERROR", addresses: ["100.101.0.7"])
+        XCTAssertEqual(walk.lookup("peer.tail.example.org", "A") { _, _, _ in answer }, "server:fake")
+        for network in ["tcp", "udp", "icmp"] {
+            XCTAssertEqual(walk.dial(path("Other"), name: "peer.tail.example.org", answer: answer.addresses, network: network), "exit:home-ts 100.101.0.7")
+            XCTAssertTrue(walk.connect(path("Other"), name: nil, ip: "100.101.0.7", network: network).hasPrefix("exit:home-nb "))
+        }
+        XCTAssertEqual(walk.lookup("peer.tail.example.org", "A", inbound: "") { _, _, _ in answer }, "server:dns-tailnet")
+        i.setup.sites["blocked.tail.example.org"] = BLOCK
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.dial(path("Other"), name: "blocked.tail.example.org", answer: answer.addresses), "reject")
+
+        i.setup.home.nbSuffixAllowed = "mesh.tail.example.org"
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("peer.mesh.tail.example.org", "TXT"), "server:dns-netbird")
+        i.setup.home.nbSuffixAllowed = "tail.example.org"
+        walk = try EngineWalk(ConfigVet.check(Compiler.compile(i)))
+        XCTAssertEqual(walk.lookup("peer.tail.example.org", "TXT"), "server:dns-tailnet")
+    }
+
+    /// The pause the app builds from its own paused setup holds the same names as the compiler's own stand-in.
+    func testAPauseHoldsTheNamesOfTheSetupItReplaces() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "report.example", servers: [], applies: true)]
+        let i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        var paused = i
+        paused.setup = Compiler.pausedSetup(s)
+        paused.holdNames(of: s)
+        XCTAssertEqual(paused.heldNetbird, Compiler.pausedInput(i).heldNetbird)
+        XCTAssertTrue(paused.needsPauseTunnel)
+        let walk = try EngineWalk(ConfigVet.check(Compiler.compile(paused)))
+        for name in ["peer.mesh.example.org", "report.example"] {
+            XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", name)
+        }
+        // The name of a filter under NetBird's domain is one of them.
+        var filtered = i
+        filtered.setup.prefs.filter = Filter(id: "own", value: "tls://dns.mesh.example.org", routes: true, direct: true)
+        let raw = try ConfigVet.check(Compiler.compile(Compiler.pausedInput(filtered)))
+        XCTAssertEqual(try dnsServer(parse(raw), "dns-filter")?["domain_resolver"] as? String, "dns-filter-refused")
+        // Nothing to hold and nothing blocked: the pause still stops the tunnel.
+        let plain = Setup(routes: [], defaultRoute: DIRECT)
+        var none = Compiler.Input(setup: Compiler.pausedSetup(plain), links: [:], apps: [:], selfPattern: "unbraid")
+        none.holdNames(of: plain)
+        XCTAssertFalse(none.needsPauseTunnel)
+    }
+
+    /// NetBird's names alone don't keep the engine running through a pause; beside a block or a local name they are held.
+    func testNetbirdsNamesAloneDontKeepAPauseRunning() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "report.example", servers: [], applies: true)]
+        func paused(_ s: Setup) -> Compiler.Input {
+            var input = Compiler.Input(setup: Compiler.pausedSetup(s), links: [:], apps: patterns(s), selfPattern: "unbraid")
+            input.holdNamesWhilePaused(of: s)
+            return input
+        }
+        XCTAssertFalse(paused(s).needsPauseTunnel)
+        XCTAssertNil(paused(s).heldNetbird)
+        XCTAssertTrue(paused(s).protectsTailnetDNS)
+        var blocks = s, names = s
+        blocks.apps = ["com.a": BLOCK]
+        names.prefs.dnsRules = [.init(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+        for (what, s) in [("a blocked app", blocks), ("a local name", names)] {
+            let input = paused(s)
+            XCTAssertTrue(input.needsPauseTunnel, what)
+            let walk = try EngineWalk(ConfigVet.check(Compiler.compile(input)))
+            for name in ["peer.mesh.example.org", "report.example"] { XCTAssertEqual(walk.lookup(name, "TXT"), "rcode:REFUSED", "\(what) \(name)") }
+        }
+    }
+
+    /// A filter on the NetBird server's own host keeps its name during a pause, as the host does for everything else.
+    func testAFilterOnTheNetbirdServersHostWorksThroughAPause() throws {
+        var s = netbirdSetup()
+        s.apps = ["com.a": BLOCK]
+        let host = try XCTUnwrap(DnsRules.netbirdHosts(s.home).first { Sites.under($0, "mesh.example.org") })
+        for (name, boot) in [(host, "local"), ("dns.mesh.example.org", "dns-filter-refused")] {
+            s.prefs.filter = Filter(id: "own", value: "tls://\(name)", routes: true, direct: true)
+            let raw = try ConfigVet.check(Compiler.compile(Compiler.pausedInput(.init(setup: s, links: [:], apps: patterns(s), selfPattern: "unbraid"))))
+            XCTAssertEqual(try dnsServer(parse(raw), "dns-filter")?["domain_resolver"] as? String, boot, name)
+        }
+    }
+
+    /// A filter named under a record NetBird reported: refused while NetBird waits for a new sign-in, on a proxy's route too.
+    func testAFilterNamedByANetbirdRecordIsRefusedWhileItWaitsForASignIn() throws {
+        var s = netbirdSetup()
+        let proxy = Socks5Profile(name: "Fixture", host: "203.0.113.20", port: 1080, username: nil, item: "00000000-0000-4000-8000-000000000001")
+        s.routes = [Route(id: "p", socks5: proxy)]
+        s.apps = ["com.c": "p"]
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "dns.mesh.example.org", servers: [], applies: true)]
+        func boots(_ value: String, refused: Bool) throws -> [String: String?] {
+            s.home.nbRefused = refused
+            s.prefs.filter = Filter(id: "own", value: value, routes: true, direct: true)
+            var input = Compiler.Input(setup: s, links: ["p": .socks5(sv("p"), proxy)], apps: patterns(s), selfPattern: "unbraid")
+            input.socks5 = [:]
+            let c = try parse(ConfigVet.check(Compiler.compile(input)))
+            return ["dns-filter": dnsServer(c, "dns-filter")?["domain_resolver"] as? String, "dns-r-p": dnsServer(c, "dns-r-p")?["domain_resolver"] as? String]
+        }
+        XCTAssertEqual(try boots("tls://dns.mesh.example.org", refused: true), ["dns-filter": "dns-filter-refused", "dns-r-p": "dns-filter-refused"])
+        XCTAssertEqual(try boots("tls://dns.mesh.example.org", refused: false), ["dns-filter": "dns-netbird", "dns-r-p": "boot-r-p"])
+        XCTAssertEqual(try boots("tls://dns.outside.example", refused: true), ["dns-filter": "local", "dns-r-p": "boot-r-p"])
+    }
+
+    /// A DNS server found behind NetBird before is still NetBird's while it waits for a new sign-in.
+    func testARememberedNetbirdFilterStaysNetbirdsWhileRefused() throws {
+        var s = netbirdSetup()
+        s.home.nbFilter = "10.77.0.53"
+        s.prefs.filter = Filter(id: "own", value: "10.77.0.53", routes: true, direct: true)
+        for refused in [false, true] {
+            s.home.nbRefused = refused
+            XCTAssertEqual(Compiler.homeVia(s, try XCTUnwrap(s.prefs.filter.server)), Compiler.nbTag, "\(refused)")
+            let raw = try Compiler.compile(.init(setup: s, links: [:], apps: [:], selfPattern: "unbraid"))
+            XCTAssertNoThrow(try ConfigVet.check(raw))
+            XCTAssertEqual(try dnsServer(parse(raw), "dns-filter")?["detour"] as? String, Compiler.nbTag, "\(refused)")
+        }
+        s.home.netbird = false
+        XCTAssertNil(Compiler.homeVia(s, try XCTUnwrap(s.prefs.filter.server)))
+    }
+
+    /// A filter whose name a tailnet rule answers through the default route: its name is asked there, the filter itself
+    /// stays on each route.
+    func testANamedFilterStaysOnItsRouteWhenTheDefaultRouteAnswersItsName() throws {
+        var input = effectivePreviewInput()
+        input.setup.home.tsDns = try Self.previewTailnet()
+        input.setup.prefs.filter = Filter(id: "own", value: "tls://dns.outside.example", routes: true, direct: true)
+        input.setup.sites = ["direct.example": DIRECT]
+        let raw = try Compiler.compile(input)
+        XCTAssertNoThrow(try ConfigVet.check(raw, tailnetDNSEnabled: true, hasTailnetDNSCopy: true))
+        let c = try parse(raw)
+        for (tag, detour) in [("dns-r-us", "r-us"), ("dns-r-nl", "r-nl")] {
+            let server = try XCTUnwrap(dnsServer(c, tag), tag)
+            XCTAssertEqual(server["detour"] as? String, detour, tag)
+            let boot = try XCTUnwrap(dnsServer(c, XCTUnwrap(server["domain_resolver"] as? String)))
+            XCTAssertEqual(boot["server"] as? String, "192.0.2.53", tag)
+            XCTAssertEqual(boot["detour"] as? String, "r-nl", tag)
+        }
+        let direct = try XCTUnwrap(dnsServer(c, "dns-filter"))
+        XCTAssertNil(direct["detour"])
+        // No other resolver may name it from another tunnel.
+        var changed = c
+        var dns = try XCTUnwrap(c["dns"] as? O)
+        var servers = try XCTUnwrap(dns["servers"] as? [O])
+        let i = try XCTUnwrap(servers.firstIndex { $0["tag"] as? String == "dns-r-us" })
+        servers.append(["type": "udp", "tag": "boot-other", "server": "192.0.2.53", "detour": "r-nl"])
+        servers[i]["domain_resolver"] = "boot-other"
+        dns["servers"] = servers
+        changed["dns"] = dns
+        XCTAssertThrowsError(try ConfigVet.check(parseString(changed), tailnetDNSEnabled: true, hasTailnetDNSCopy: true))
+    }
+
+    /// A tailnet's public resolver, asked through an OpenVPN default or an imported relay that carries TCP only.
+    func testAPublicResolverThroughOpenVpnOrATcpOnlyRelay() throws {
+        let ovpn = try ovpnRoute("own", "u")
+        let user = Data("chacha20-ietf-poly1305:secret".utf8).base64EncodedString()
+        let profile = try Manual.parseSs("ss://\(user)@203.0.113.71:8388/?plugin=obfs-local%3Bobfs%3Dhttp%3Bobfs-host%3Dexample.com#Mine")
+        for (route, link, kind) in [(ovpn, Link.ovpn(sv("own"), try XCTUnwrap(ovpn.ovpn)), "udp"),
+                                    (Route(id: "own", ss: profile), Link.ss(sv("own"), profile), "tcp")] {
+            var input = effectivePreviewInput()
+            input.setup.home.tsDns = try Self.previewTailnet()
+            input.setup.routes.append(route)
+            input.links["own"] = link
+            input.setup.defaultRoute = "own"
+            let raw = try Compiler.compile(input)
+            let rule = dnsServers(try parse(raw)).first { $0["server"] as? String == "192.0.2.53" && ($0["tag"] as? String)?.hasPrefix("dns-rule-") == true }
+            XCTAssertEqual(rule?["detour"] as? String, "r-own", kind)
+            XCTAssertEqual(rule?["type"] as? String, kind)
+            XCTAssertNoThrow(try ConfigVet.check(raw, tailnetDNSEnabled: true, hasTailnetDNSCopy: true), kind)
+        }
+    }
+
+    /// NetBird's public resolver, asked through a Tailscale exit used without access to the tailnet itself.
+    func testANetbirdPublicResolverThroughATailscaleExitNeedsNoTailnetAccess() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "outside.example", servers: [.init(addr: "192.0.2.53", tailnet: false, useWithExitNode: true)], applies: true)]
+        s.routes = [Route(id: "ts", tsExit: "100.64.0.8", tsName: "exit")]
+        s.defaultRoute = "ts"
+        let input = Compiler.Input(setup: s, links: links(s), apps: [:], selfPattern: "unbraid")
+        let raw = try Compiler.compile(input)
+        let rule = dnsServers(try parse(raw)).first { $0["server"] as? String == "192.0.2.53" }
+        XCTAssertEqual(rule?["detour"] as? String, "home-ts")
+        XCTAssertNoThrow(try ConfigVet.check(raw))
+        // Not without the exit, and not a resolver inside the tailnet.
+        for edit: (inout O) -> Void in [{ $0["exit_node"] = nil }] {
+            var c = try parse(raw)
+            c["endpoints"] = endpoints(c).map { e in var e = e; if e["tag"] as? String == "home-ts" { edit(&e) }; return e }
+            XCTAssertThrowsError(try ConfigVet.check(parseString(c)))
+        }
+        XCTAssertThrowsError(try ConfigVet.check(raw.replacingOccurrences(of: "192.0.2.53", with: "100.64.0.53")))
+    }
+
+    /// An own filter whose name is a NetBird record, with a route through a SOCKS5 proxy beside it.
+    func testANamedNetbirdFilterIsAcceptedBesideASocksRoute() throws {
+        var s = netbirdSetup()
+        let proxy = Socks5Profile(name: "Fixture", host: "203.0.113.20", port: 1080, username: nil, item: "00000000-0000-4000-8000-000000000001")
+        s.routes = [Route(id: "p", socks5: proxy)]
+        s.apps = ["com.c": "p"]
+        s.prefs.netbirdDns = true
+        s.home.nbDns = [.init(names: "dns.record.example", servers: [], applies: true)]
+        s.prefs.filter = Filter(id: "own", value: "tls://dns.record.example", routes: true, direct: true)
+        var input = Compiler.Input(setup: s, links: ["p": .socks5(sv("p"), proxy)], apps: patterns(s), selfPattern: "unbraid")
+        input.socks5 = [:]
+        let raw = try Compiler.compile(input)
+        let server = try XCTUnwrap(dnsServer(parse(raw), "dns-r-p"))
+        XCTAssertEqual(server["domain_resolver"] as? String, "dns-netbird")
+        XCTAssertNoThrow(try ConfigVet.check(raw))
+    }
+
+    /// A network that reports more names than the extension takes keeps the tunnel: the first of each sort are used.
+    func testALongNetbirdReportKeepsWithinWhatTheExtensionTakes() throws {
+        var s = netbirdSetup()
+        s.prefs.netbirdDns = true
+        func report(_ name: String) -> TsDns.Route { .init(names: name, servers: [.init(addr: "100.101.0.53", tailnet: true, useWithExitNode: false)], applies: true) }
+        s.home.nbDns = (100..<400).map { report("n\($0).example") } + (100..<400).map { report("n\($0).mesh.example.org") }
+        func used(_ s: Setup) -> [String] {
+            DnsRules.netbirdResolverRules(s, manual: [], tailnet: [], carved: nil, hasDefaultTunnel: false).map(\.names)
+        }
+        XCTAssertEqual(used(s).count, ConfigVet.maxTailnetNames)
+        let raw = try Compiler.compile(.init(setup: s, links: [:], apps: [:], selfPattern: "unbraid"))
+        let walk = try EngineWalk(ConfigVet.check(raw))
+        XCTAssertTrue(walk.lookup("n100.example", "TXT").hasPrefix("server:dns-rule-"))
+        XCTAssertEqual(walk.lookup("n399.mesh.example.org", "TXT"), "server:dns-netbird")
+        // What the tailnet's rules leave to NetBird keeps its place among many shorter names.
+        var beside = s
+        beside.home.nbDns = (100..<400).map { report("n\($0).example") } + [report("corp.example")]
+        let tailnet = [DnsRules.EffectiveRule(names: "corp.example", action: .refuse, record: nil)]
+        let carved = DnsRules.netbirdResolverRules(beside, manual: [], tailnet: tailnet, carved: "a-long-team-name.corp.example", hasDefaultTunnel: false)
+        XCTAssertEqual(carved.count, ConfigVet.maxTailnetNames)
+        XCTAssertTrue(carved.contains { $0.names == "a-long-team-name.corp.example" })
+        // One that fits is left as it is.
+        s.home.nbDns = Array(s.home.nbDns.prefix(200))
+        XCTAssertEqual(Set(used(s)), Set(s.home.nbDns.map(\.names)))
+    }
+
+    func testNetbirdNamesAreHeldWhenTheTunnelIsPausedOrDenied() throws {
+        var s = netbirdSetup()
+        s.prefs.dnsRules = [.init(names: "local.example.org", server: "192.168.1.53", via: .netbird)]
+        let i = Compiler.Input(setup: s, links: [:], apps: [:], selfPattern: "unbraid")
+        let paused = Compiler.pausedInput(i)
+        XCTAssertTrue(paused.needsPauseTunnel)
+        for raw in [try Compiler.compile(paused), try Compiler.denyAll(i),
+                    try Compiler.staleFallback(s, selfPattern: i.selfPattern, apps: [:])] {
+            XCTAssertFalse(raw.contains("home-nb"))
+            let walk = try EngineWalk(ConfigVet.check(raw))
+            XCTAssertEqual(walk.lookup("peer.mesh.example.org", "TXT"), "rcode:REFUSED")
+            XCTAssertEqual(walk.lookup("host.local.example.org", "TXT"), "rcode:REFUSED")
+            XCTAssertEqual(walk.dial(path("Other"), name: "peer.mesh.example.org", answer: ["192.0.2.10"]), "reject")
+        }
+    }
+
+    func testTwoRoutesOnOneTunnelTestUnderTheirOwnProbeUsers() throws {
+        let s = example
+        let server = sv("shared")
+        let shared: Link = .wg(server, Nord.peer(server, key))
+        var ls = links(s)
+        ls["nl"] = shared; ls["us"] = shared
+        let c = try parse(raw(s, links: ls, probe: (40000, "pw")))
+        let probe = (c["inbounds"] as? [O] ?? []).first { $0["tag"] as? String == Compiler.probeTag }
+        let users = (probe?["users"] as? [O] ?? []).compactMap { $0["username"] as? String }
+        XCTAssertTrue(users.contains("r-nl"))
+        XCTAssertTrue(users.contains("r-nl/nl"))
+        XCTAssertTrue(users.contains("r-nl/us"))
+        let sharedRules = rules(c).filter { ($0["inbound"] as? String) == Compiler.probeTag && strings($0["auth_user"]).contains("r-nl") }
+        XCTAssertFalse(sharedRules.isEmpty)
+        let expected = Set(["r-nl", "r-nl/nl", "r-nl/us"])
+        for r in sharedRules { XCTAssertEqual(Set(strings(r["auth_user"])), expected) }
+        XCTAssertEqual(sharedRules.compactMap { outbound($0) }, ["r-nl"])
+        XCTAssertNoThrow(try ConfigVet.check(raw(s, links: ls, probe: (40000, "pw"))))
     }
 }

@@ -822,6 +822,11 @@ extension KeyProvidersTests {
         let facts = try await p.facts(blob)
         XCTAssertEqual(facts, "VPN Accelerator on · NetShield malware, ads and trackers · Moderate NAT off · Port forwarding off")
         let bare = try await p.signIn(["key": ProviderFixtures.priv])
+        // The line copied from the file, with its name.
+        for line in ["PrivateKey = \(ProviderFixtures.priv)", " privatekey=\(ProviderFixtures.priv)\n"] {
+            let same = try await p.signIn(["key": line])
+            XCTAssertEqual(same, bare)
+        }
         let unknown = try await p.facts(bare)
         XCTAssertEqual(unknown, "Not known")
         var object = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(blob.utf8)) as? [String: Any])

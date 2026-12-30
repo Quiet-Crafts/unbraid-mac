@@ -39,8 +39,10 @@ struct ConnectionDock: View {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(Ink.connected)
                 // No running clock: a ticking timer costs a redraw a second and says little. The time it began is in help.
                 let exits = Set(model.vpn.tags.values).count
-                Text("\(v.runState.protection(blocked: Set(v.blocked.keys)).map { $0 ? "Protected" : "Connected" } ?? "Connected") · \(exits) route\(exits == 1 ? "" : "s")").foregroundStyle(.secondary)
-                    .help("\(v.runState.protection(blocked: Set(v.blocked.keys)).map { $0 ? "Protected" : "Connected" } ?? "Connected") · \(exits) route\(exits == 1 ? "" : "s"). Connected since \(v.since.formatted(date: .omitted, time: .shortened))")
+                let protection = v.runState.protection(blocked: Set(v.blocked.keys), tailscale: TailscaleStatus(model.vpn.tsStatus?.state))
+                let title = protection == true ? "Protected" : "Connected"
+                Text("\(title) · \(exits) route\(exits == 1 ? "" : "s")").foregroundStyle(.secondary)
+                    .help("\(title) · \(exits) route\(exits == 1 ? "" : "s"). Connected since \(v.since.formatted(date: .omitted, time: .shortened))")
             case .paused:
                 Image(systemName: "pause.circle.fill").foregroundStyle(Ink.paused)
                 Text(v.pausedUntil.map { "Resumes at \($0.formatted(date: .omitted, time: .shortened))" } ?? "Paused until resumed")
@@ -56,7 +58,7 @@ struct ConnectionDock: View {
         case .off:
             let failed = RunState.OffStatus(error: v.error) == .failed
             Button { model.connect(observeKey: true) } label: { wide(failed ? "Try Again" : "Connect", failed ? "arrow.clockwise" : "power") }
-                .modifier(DockButtonStyle(compact: compact, prominent: true)).keyboardShortcut("k")
+                .modifier(DockButtonStyle(compact: compact, prominent: true)).keyboardShortcut("k").disabled(!model.canConnect)
         case .connecting:
             Button { model.disconnect() } label: { wide("Cancel", "xmark") }
                 .modifier(DockButtonStyle(compact: compact)).help("Stop connecting")
@@ -136,13 +138,18 @@ struct RouteBadge: View {
             }
         }
         .saturation(dimmed ? 0.7 : 1)
-        .accessibilityHidden(true)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("N B")
+        .accessibilityHidden(!Setup.netbirdSupported || route?.nbExit == nil)
     }
 
     @ViewBuilder private var content: some View {
         let symbol = Font.system(size: size * 0.46, weight: .medium)
         if let r = route {
             if r.tsExit != nil { Image(systemName: "point.3.connected.trianglepath.dotted").font(symbol).foregroundStyle(r.color) }
+            else if Setup.netbirdSupported, r.nbExit != nil {
+                Text(r.code).font(.system(size: size * 0.32, weight: .semibold)).foregroundStyle(r.color)
+            }
             else if r.imported { Image(systemName: "server.rack").font(symbol).foregroundStyle(r.color) }
             else if let c = r.loc.countryCode?.lowercased(), NSImage(named: "flag-\(c)") != nil {
                 // Square vector flags (flag-icons, MIT), cropped round with a hairline so white flags keep an edge.

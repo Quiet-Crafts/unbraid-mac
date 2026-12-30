@@ -10,7 +10,9 @@ nonisolated struct LocalNamesTailnetText {
         let detail: String
         let state: State
 
-        var title: String { id == "." ? "All DNS names (.)" : id }
+        var displayName: String? = nil
+
+        var title: String { displayName ?? (id == "." ? "All DNS names (.)" : id) }
         var warning: Bool { state == .notWorking || state == .waitingForSignIn }
     }
 
@@ -22,7 +24,7 @@ nonisolated struct LocalNamesTailnetText {
     let footer: String?
 
     init(report: TsDns?, effective: [DnsRules.EffectiveRule], homeThroughTailscale: Bool,
-         useTailnetRules: Bool, signInWanted: Bool, vpnPhase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?) {
+         useTailnetRules: Bool, signInWanted: Bool, vpnPhase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?, netbirdHome: Home? = nil) {
         switchOn = homeThroughTailscale && useTailnetRules
         switchEnabled = homeThroughTailscale
         switchDetail = homeThroughTailscale
@@ -53,6 +55,11 @@ nonisolated struct LocalNamesTailnetText {
         let official = TsDns.sameServer(configured: nil, reported: report.controlURL)
         let pending = Self.pendingReason(vpnPhase: vpnPhase, tailscaleStatus: tailscaleStatus)
         rows = report.routes.sorted { $0.names < $1.names }.map { route in
+            if inactiveReason == nil, let netbirdHome,
+               DnsRules.netbirdAnswersFirst(route.names, netbirdHome,
+                                            tailnet: Compiler.tailnetDomains(netbirdHome, suffix: Compiler.tsSuffix(Compiler.trustedStoredSuffix(netbirdHome)))) {
+                return Row(id: route.names, detail: LocalNamesNetbirdText.already, state: .unused)
+            }
             // The compiler sends official ts.net names to Tailscale before the list of effective rules.
             let builtInResolver = official && route.servers.isEmpty && Sites.under(route.names, "ts.net")
             return Self.row(for: route.names, effective: effective, status: status, signInWanted: signInWanted,

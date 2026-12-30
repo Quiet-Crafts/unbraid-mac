@@ -8,7 +8,8 @@ nonisolated struct LocalNamesText {
         /// The rule's server and tunnel, then its state. the row never says a server answered,
         /// because nothing here has seen a lookup answered; the tunnel's state is what the row can stand behind.
         var detail: String {
-            "\(rule.server) through \(LocalNamesText.tunnelName(rule.via)) · \(status)"
+            if status == LocalNamesNetbirdText.already { return status }
+            return "\(rule.server) through \(LocalNamesText.tunnelName(rule.via)) · \(status)"
         }
     }
 
@@ -25,12 +26,14 @@ nonisolated struct LocalNamesText {
         """
 
     init(rules: [DnsRule], setup: Setup, phase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?,
-         effective: [DnsRules.EffectiveRule] = [], useTailnetRules: Bool = false) {
-        let tunnels = LocalNamesDraft.tunnels(setup)
+         effective: [DnsRules.EffectiveRule] = [], useTailnetRules: Bool = false,
+         netbirdStatus: NbStatus? = nil, netbirdSupported: Bool = Setup.netbirdSupported) {
+        let tunnels = LocalNamesDraft.tunnels(setup, netbirdSupported: netbirdSupported)
         needsTunnel = tunnels.isEmpty
         limit = rules.count >= DnsRules.max ? "You have \(DnsRules.max) rules. Delete one to add another." : nil
         rows = rules.map { rule in
-            Self.row(rule, setup: setup, tunnels: tunnels, phase: phase, tailscaleStatus: tailscaleStatus)
+            Self.row(rule, setup: setup, tunnels: tunnels, phase: phase, tailscaleStatus: tailscaleStatus,
+                     netbird: netbirdStatus, netbirdSupported: netbirdSupported)
         }
         let tailnet = setup.home.tailscale && useTailnetRules ? effective.filter {
             if case .manual = $0.action { return false }
@@ -54,6 +57,7 @@ nonisolated struct LocalNamesText {
         let counts = [
             rules.isEmpty ? nil : "\(rules.count) of yours",
             tailnet.isEmpty ? nil : "\(tailnet.count) from your tailnet",
+            netbirdSupported && setup.home.netbirdReady && !setup.home.nbDns.isEmpty ? "\(setup.home.nbDns.count) from NetBird" : nil,
             warnings == 0 ? nil : "\(warnings) not working"
         ].compactMap { $0 }
         summary = counts.isEmpty ? "None yet" : counts.joined(separator: " · ")
@@ -62,15 +66,18 @@ nonisolated struct LocalNamesText {
     static func tunnelName(_ via: DnsRule.Via) -> String {
         switch via {
         case .tailscale: "Tailscale"
+        case .netbird: "NetBird"
         case .wireGuard: "Home WireGuard"
         }
     }
 
     /// Check only the chosen tunnel. Reuse the compiler's home ranges and include its WireGuard full-route case.
-    static func reaches(_ address: String, via: DnsRule.Via, setup: Setup) -> Bool {
+    static func reaches(_ address: String, via: DnsRule.Via, setup: Setup, netbird: NbStatus? = nil) -> Bool {
         guard let server = FilterServer.own(address) else { return false }
         var chosen = setup
+        chosen.home.netbird = false
         switch via {
+        case .netbird: return LocalNamesNetbirdText.reaches(server.address, status: netbird)
         case .tailscale:
             chosen.home.wg = nil
         case .wireGuard:
@@ -84,12 +91,18 @@ nonisolated struct LocalNamesText {
     }
 
     private static func row(_ rule: DnsRule, setup: Setup, tunnels: [DnsRule.Via],
-                            phase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?) -> Row {
+                            phase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?, netbird: NbStatus?, netbirdSupported: Bool) -> Row {
+        if netbirdSupported, LocalNamesNetbirdText.owns(rule.names, setup: setup) {
+            return Row(rule: rule, status: LocalNamesNetbirdText.already, warning: false)
+        }
         let via = tunnelName(rule.via)
-        let (status, warning) = switch (tunnels.contains(rule.via), reaches(rule.server, via: rule.via, setup: setup)) {
+        let (status, warning) = switch (tunnels.contains(rule.via), reaches(rule.server, via: rule.via, setup: setup, netbird: netbird)) {
         case (false, _): ("\(via) isn't set up, these names won't resolve", true)
         case (_, false): ("Not applied: \(rule.server) isn't reached through \(via)", true)
         case _ where phase != .on: ("Applied when unbraid is on", false)
+        case _ where rule.via == .netbird:
+            NbPicker.signIn(home: setup.home, status: netbird, hasExit: false) == .refused
+                ? (LocalNamesNetbirdText.refused, true) : LocalNamesNetbirdText.liveState(phase: phase, status: netbird)
         case _ where rule.via == .wireGuard || tailscaleStatus == .connected: ("Applied", false)
         case _ where tailscaleStatus == nil || tailscaleStatus == .starting: ("Tailscale is starting", false)
         default: ("Tailscale is off, these names won't resolve", true)
@@ -133,14 +146,15 @@ nonisolated struct LocalNamesEditorText {
 
     init(draft: LocalNamesFields, before: DnsRule?, rules: [DnsRule], setup: Setup,
          phase: Snapshot.Phase, tailscaleStatus: TailscaleStatus?, report: TsDns? = nil,
-         useTailnetRules: Bool = false, hasDefaultTunnel: Bool = false) {
+         useTailnetRules: Bool = false, hasDefaultTunnel: Bool = false,
+         netbirdStatus: NbStatus? = nil, netbirdSupported: Bool = Setup.netbirdSupported) {
         var current = setup
         current.prefs.dnsRules = rules
         let name = LocalNamesDraft.name(draft.names, in: current, editing: before?.names)
-        var server = LocalNamesDraft.server(draft.server, name: draft.names, via: draft.via, in: current, before: before)
+        var server = LocalNamesDraft.server(draft.server, name: draft.names, via: draft.via, in: current, before: before, netbirdSupported: netbirdSupported)
         if case .usable = name, case .usable(let address) = server,
            !(before?.server == address && before?.via == draft.via),
-           !LocalNamesText.reaches(address, via: draft.via, setup: current) {
+           !LocalNamesText.reaches(address, via: draft.via, setup: current, netbird: netbirdStatus) {
             server = .refused(.unreachable(draft.via))
         }
         nameError = if case .refused(let why) = name { Self.message(why) } else { nil }
@@ -154,11 +168,15 @@ nonisolated struct LocalNamesEditorText {
             warning = nil
         }
 
-        let available = LocalNamesDraft.tunnels(current)
-        // Keep the original tunnel selectable on Edit even if it has since been removed.
-        options = if let via = before?.via, !available.contains(via) { available + [via] } else { available }
+        let available = LocalNamesDraft.tunnels(current, netbirdSupported: netbirdSupported)
+        // Keep the original Tailscale and WireGuard choices when editing a saved rule.
+        options = if let via = before?.via, via != .netbird, !available.contains(via) { available + [via] } else { available }
         if before != nil, case .usable(let names) = name {
-            tunnelNote = Self.editNote(via: draft.via, names: names, available: available, phase: phase, status: tailscaleStatus)
+            tunnelNote = if netbirdSupported, LocalNamesNetbirdText.owns(names, setup: setup) {
+                LocalNamesNetbirdText.already
+            } else if draft.via == .netbird, available.contains(.netbird) {
+                LocalNamesNetbirdText.editNote(phase: phase, home: setup.home, status: netbirdStatus)
+            } else { Self.editNote(via: draft.via, names: names, available: available, phase: phase, status: tailscaleStatus) }
         } else {
             tunnelNote = nil
         }
@@ -236,6 +254,7 @@ nonisolated struct LocalNamesEditorText {
         switch refusal {
         case .spelling: "Use an address like 192.168.1.1"
         case .unreachable(.tailscale): "Can't be reached through Tailscale. Use a server on your home network, or pick Home WireGuard."
+        case .unreachable(.netbird): "Can't be reached through NetBird."
         case .unreachable(.wireGuard): "Can't be reached through Home WireGuard. Use a server on your home network."
         }
     }

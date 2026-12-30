@@ -693,13 +693,13 @@ final class BackupWeakensTests: XCTestCase {
             RestoreTraffic.connect(c, process: process, name: name, address: address)
         }
         XCTAssertEqual(go(app("com.example.blocked"), "x.example")?.exit, .rejected)
-        XCTAssertEqual(go(app("com.example.direct"), "x.example"), .init(exit: .direct, resolver: .filter))
+        XCTAssertEqual(go(app("com.example.direct"), "x.example"), .init(exit: .direct, resolver: .filter, filterWay: .direct))
         XCTAssertEqual(go(app("com.example.own"), "x.example")?.exit, .tunnel("r-w1"))
         XCTAssertEqual(go(app("com.example.sweden"), "x.example"), .init(exit: .tunnel("r-m1"), resolver: .route))
         XCTAssertEqual(go(RestoreTraffic.otherProgram, "x.example"), .init(exit: .tunnel("r-nl"), resolver: .provider))
         // Websites beat apps; the most specific wins; a blocked app stays blocked whatever it opens.
         XCTAssertEqual(go(RestoreTraffic.otherProgram, "a.blocked.example")?.exit, .rejected)
-        XCTAssertEqual(go(RestoreTraffic.otherProgram, "direct.example"), .init(exit: .direct, resolver: .filter))
+        XCTAssertEqual(go(RestoreTraffic.otherProgram, "direct.example"), .init(exit: .direct, resolver: .filter, filterWay: .direct))
         XCTAssertEqual(go(app("com.example.direct"), "sweden.example")?.exit, .tunnel("r-m1"))
         XCTAssertEqual(go(app("com.example.blocked"), "direct.example")?.exit, .rejected)
         // unbraid itself always direct; the local network direct with LAN access on.
@@ -877,7 +877,108 @@ final class BackupWeakensTests: XCTestCase {
         }
     }
 
-    /// The largest setup a backup may hold: 50 websites, 20 profiles, 1,000 apps on Block, long keys, Direct default.
+    /// Websites decided by the same rules are walked once for all of them: every one must read as when walked by itself, as
+    /// the detailed comparison does.
+    func testAWebsiteStandsOnlyForOthersThatGoTheSameWay() throws {
+        var g = RNG(0x517E5)
+        var shared = 0
+        for _ in 0..<300 {
+            func more(_ s: Setup) -> Setup {
+                var s = s
+                for n in ["one.example.org", "two.example.org", "example.org", "three.example.net", "login.tailscale.com", "tailscale.com", "a.corp.internal",
+                          "x.one.example.org", "nas.lan", "tv.lan", "x.tv.lan", "a.login.tailscale.com", "b.login.tailscale.com"] where g.chance(0.6) { s.sites[n] = g.pick([BLOCK, BLOCK, DIRECT, "nl", "w1"]) }
+                return s
+            }
+            let was = more(random(&g)), now = more(random(&g))
+            let keys = Set(was.apps.keys).union(now.apps.keys).union(was.prefs.effectiveFilter.apps.keys).union(now.prefs.effectiveFilter.apps.keys)
+            let apps = RestoreTraffic.patterns(keys)
+            guard let quick = RestoreTraffic.losses(was, now), let a = RestoreTraffic.compile(was, apps: apps), let b = RestoreTraffic.compile(now, apps: apps) else { continue }
+            let each = RestoreTraffic.comparison(was, now, before: a, after: b, apps: apps).losses
+            XCTAssertEqual(quick.sites, each.sites, "\(was.sites) -> \(now.sites)")
+            XCTAssertEqual(quick.partly, each.partly)
+            if quick.sites.count > 2 { shared += 1 }
+        }
+        XCTAssertGreaterThan(shared, 100)
+    }
+
+    /// What stands for others is asked about by names of its own, however many of those a setup has given a route.
+    func testTheNamesAskedAboutAreTheirOwn() throws {
+        // Every name the check would try first is a website itself: the default route's is still found, and unchanged.
+        var was = base()
+        was.defaultRoute = DIRECT
+        was.sites = Dictionary(uniqueKeysWithValues: (0...300).map { ("unbraid-check\($0 == 0 ? "" : "-\($0)").example", BLOCK) })
+        var l = try XCTUnwrap(RestoreTraffic.losses(was, was.with { $0.sites = [:] }))
+        XCTAssertNil(l.defaultRoute)
+        XCTAssertEqual(l.sites.count, 301)
+        // The names under one website open; the website itself and the one it stands for stay blocked.
+        was.sites = ["a.example.org": BLOCK, "b.example.org": BLOCK]
+        for i in 0...300 { was.sites["zz-check\(i == 0 ? "" : String(i)).a.example.org"] = BLOCK }
+        l = try XCTUnwrap(RestoreTraffic.losses(was, was.with { s in for n in s.sites.keys where n.hasPrefix("zz-check") { s.sites[n] = DIRECT } }))
+        XCTAssertNil(l.sites["a.example.org"])
+        XCTAssertNil(l.sites["b.example.org"])
+        XCTAssertEqual(l.sites.count, 301)
+        // A website without a rule isn't one on a route named "-".
+        var dash = try XCTUnwrap(was.route("nl"))
+        dash.id = "-"
+        was.routes.append(dash)
+        was.sites = ["b.example.org": "-"]
+        l = try XCTUnwrap(RestoreTraffic.losses(was, was.with { $0.sites = ["a.example.org": DIRECT, "b.example.org": DIRECT] }))
+        XCTAssertNil(l.sites["a.example.org"])
+        XCTAssertEqual(l.sites["b.example.org"], .toDirect)
+    }
+
+    /// A website's loss that only some apps see is found, or said to be unknown, whatever else a backup is filled with.
+    func testALossIsNotHiddenAmongThousandsOfWebsites() throws {
+        var was = base()
+        was.defaultRoute = "nl"
+        was.apps = ["org.example.direct": DIRECT, "org.example.work": "w1"]
+        was.sites = Dictionary(uniqueKeysWithValues: (0..<(Sites.max - 1)).map { ("d\($0)." + ["lan", "local", "home.arpa", "internal"][$0 % 4], BLOCK) })
+        was.sites["bank.example"] = "nl"
+        let next = was.with { $0.sites["bank.example"] = nil }
+        let unknown = "This setup is too large to check in full, so not everything that changes may be said here."
+        XCTAssertEqual(try XCTUnwrap(RestoreTraffic.losses(was, next)).sites, ["bank.example": .toDirect])
+        XCTAssertFalse(Backup.weakens(was, next).contains(unknown))
+        // More ways through than are walked: every app and website on a route of its own.
+        for i in 0..<110 {
+            was.servers.append(OwnServer(id: "sx\(i)", wg: wg("203.0.113.\(i + 2):51820")))
+            was.routes.append(Route(id: "x\(i)", wg: wg("203.0.113.\(i + 2):51820"), own: "sx\(i)"))
+            was.apps["org.example.x\(i)"] = "x\(i)"
+            was.sites["d\(i).lan"] = nil
+            was.sites["x\(i).example"] = "x\(i)"
+        }
+        XCTAssertTrue(Backup.weakens(was, was.with { $0.sites["bank.example"] = nil }).contains(unknown))
+    }
+
+    /// A website whose way after the restore can't be told (a local-name rule answers for it) is said to be unknown when
+    /// the restore changes its own rule, and not otherwise.
+    func testAWebsiteWhoseChangeCannotBeToldIsNamed() throws {
+        var was = base()
+        was.home = Home(wg: wg())
+        was.sites = ["lab.example": BLOCK, "nas.lab.example": BLOCK, "tv.lab.example": DIRECT]
+        was.prefs.dnsRules = [DnsRule(names: "lab.example", server: "192.0.2.53", via: .wireGuard)]
+        func unknown(_ next: Setup) -> [String] { Backup.weakens(was, next).filter { $0.contains("couldn't be worked out") } }
+        XCTAssertEqual(unknown(was), [])
+        XCTAssertEqual(unknown(was.with { $0.sites["lab.example"] = nil }), ["What this restore changes for lab.example couldn't be worked out."])
+        XCTAssertEqual(unknown(was.with { $0.sites = [:] }), ["What this restore changes for 3 websites couldn't be worked out."])
+    }
+
+    /// The website's own rule stays, but another resolver answers for it, or for a name inside it, which no walk asks about.
+    func testAWebsiteWhoseNameLookupChangesIsNamed() throws {
+        var was = base()
+        was.home = Home(wg: wg())
+        was.sites = ["lab.example": "nl", "other.example": "nl"]
+        func rule(_ names: String) -> DnsRule { DnsRule(names: names, server: "192.0.2.53", via: .wireGuard) }
+        func unknown(_ next: Setup) -> [String] { Backup.weakens(was, next).filter { $0.contains("couldn't be worked out") } }
+        let named = ["What this restore changes for lab.example couldn't be worked out."]
+        XCTAssertEqual(unknown(was.with { $0.prefs.dnsRules = [rule("lab.example")] }), named)
+        XCTAssertEqual(unknown(was.with { $0.prefs.dnsRules = [rule("pay.lab.example")] }), named, "a name inside it")
+        XCTAssertEqual(unknown(was.with { $0.prefs.dnsRules = [rule("nas.home.example")] }), [], "no website is near it")
+        was.prefs.dnsRules = [rule("lab.example")]
+        XCTAssertEqual(unknown(was.with { $0.prefs.dnsRules = [] }), named, "the lookup rule goes")
+        XCTAssertEqual(unknown(was.with { $0.sites["other.example"] = BLOCK }), [], "nothing changes for its name")
+    }
+
+    /// The largest setup a backup may hold: 5,000 websites, 20 profiles, 1,000 apps on Block, long keys, Direct default.
     /// The whole comparison stays well under a second (it runs away from the window, which shows that it checks).
     func testTheLargestSetupIsComparedQuickly() {
         var big = base()
@@ -891,7 +992,7 @@ final class BackupWeakensTests: XCTestCase {
         let took = Date().timeIntervalSince(start)
         print("RESTORE-CHECK largest setup: \(String(format: "%.2f", took)) s, \(said.count) notes")
         XCTAssertFalse(said.isEmpty)
-        XCTAssertLessThan(took, 1)
+        XCTAssertLessThan(took, 1 * SpeedLimit.slower)
     }
 
     // MARK: Passphrases
@@ -961,11 +1062,242 @@ final class BackupWeakensTests: XCTestCase {
         XCTAssertNotEqual(Backup.strength("summer2024€"), .hard)
         let t = Date()
         _ = Backup.strength(String(repeating: "correct horse ", count: 20_000))
-        XCTAssertLessThan(Date().timeIntervalSince(t), 1)
+        XCTAssertLessThan(Date().timeIntervalSince(t), 1 * SpeedLimit.slower)
         XCTAssertEqual(wrong.prefix(20), [])
+    }
+
+    func testATailscaleExitThatMovesToAnotherDevice() {
+        func setup(_ id: String, _ ip: String, _ device: String) -> Setup {
+            var route = Route(id: id, tsExit: ip)
+            route.tsName = device
+            return Setup(routes: [route], defaultRoute: id)
+        }
+        func said(_ a: Setup, _ b: Setup) -> [String] { Backup.weakens(a, b).filter { $0.contains("Tailscale exit") } }
+        let nas = setup("a", "100.64.0.1", "nas")
+        XCTAssertEqual(said(nas, setup("a", "100.64.0.2", "office-mac")), ["The Tailscale exit changes from nas to office-mac."])
+        XCTAssertEqual(said(nas, setup("b", "100.64.0.2", "office-mac")), ["The Tailscale exit changes from nas to office-mac."], "Another Mac's route")
+        XCTAssertEqual(said(nas, setup("b", "100.64.0.2", "nas")), ["The Tailscale exit changes from 100.64.0.1 to 100.64.0.2."])
+        XCTAssertEqual(said(nas, setup("b", "100.64.0.1", "server")), [], "The same device under another name")
+        XCTAssertEqual(said(nas, nas), [])
+        var unused = setup("a", "100.64.0.2", "office-mac")
+        unused.routes.append(Route(id: "c")); unused.defaultRoute = "c"
+        XCTAssertEqual(said(nas, unused), [], "Nothing goes through it")
+    }
+
+    /// One Mac saved the exit by its address, the other by its name.
+    func testATailscaleExitSavedByAddressAndByNameIsOneDevice() {
+        func setup(_ exit: String, _ label: String?) -> Setup {
+            var route = Route(id: "a", tsExit: exit)
+            route.tsName = label
+            return Setup(routes: [route], defaultRoute: "a")
+        }
+        let tailnet = [(id: "n1", ip: "100.64.0.1", name: "nas", dns: "nas.tail123.ts.net"), (id: "n2", ip: "100.64.0.2", name: "office-mac", dns: "office-mac.tail123.ts.net")]
+        func said(_ a: Setup, _ b: Setup, listed: Bool = true) -> [String] {
+            Backup.weakens(a, b, devices: listed ? tailnet : []).filter { $0.contains("Tailscale exit") }
+        }
+        let picked = setup("100.64.0.1", "Home")
+        for name in ["nas", "NAS", "nas.tail123.ts.net"] {
+            XCTAssertEqual(said(picked, setup(name, nil)), [])
+            XCTAssertEqual(said(setup(name, nil), picked), [])
+        }
+        XCTAssertEqual(said(picked, setup("office-mac", nil)), ["The Tailscale exit changes from Home to office-mac."])
+        XCTAssertEqual(said(setup("office-mac", nil), picked), ["The Tailscale exit changes from office-mac to Home."])
+        // Labels prove nothing, whoever wrote them: the file, or this Mac's person who renamed the route.
+        XCTAssertEqual(said(setup("100.64.0.2", "nas"), setup("nas", nil)), ["The Tailscale exit changes from 100.64.0.2 to nas."])
+        XCTAssertEqual(said(setup("nas", nil), setup("100.64.0.2", "nas")), ["The Tailscale exit changes from nas to 100.64.0.2."])
+        XCTAssertEqual(said(picked, setup("office-mac", "Home")), ["The Tailscale exit changes from Home to office-mac."])
+        XCTAssertEqual(said(picked, setup("100.64.0.2", "Home")), ["The Tailscale exit changes from 100.64.0.1 to 100.64.0.2."])
+        // Another tailnet's device of the same name, one that isn't listed, and no list at all.
+        XCTAssertEqual(said(picked, setup("nas.tail456.ts.net", nil)), ["The Tailscale exit changes from Home to nas.tail456.ts.net."])
+        XCTAssertEqual(said(setup("100.64.0.3", nil), setup("nas", nil)), ["The Tailscale exit changes from 100.64.0.3 to nas."])
+        XCTAssertEqual(said(picked, setup("nas", nil), listed: false), ["The Tailscale exit changes from Home to nas."])
     }
 }
 
 private extension Setup {
     func with(_ change: (inout Setup) -> Void) -> Setup { var s = self; change(&s); return s }
+}
+
+/// NetBird in a restore, as Android's RestoreTrafficTest has it.
+extension BackupWeakensTests {
+    private func netbird(_ routes: [Route], defaultRoute: String = DIRECT) -> Setup {
+        var s = Setup(routes: routes, defaultRoute: defaultRoute)
+        s.home.netbird = true
+        s.home.nbManagementUrl = "https://management.mesh.example.org"
+        s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        s.home.nbSuffixAllowed = "mesh.example.org"
+        return s
+    }
+
+    func testARestoreWithNetbirdNamesAndRulesCanBeWorkedOut() {
+        var here = netbird([Route(id: "nb", nbExit: "exit-home")], defaultRoute: "nb")
+        here.apps = ["org.example.a": "nb"]
+        here.sites = ["nas.mesh.example.org": "nb", "example.com": "nb"]
+        here.prefs.dnsRules = [.init(names: "a.example", server: "192.168.1.1", via: .netbird)]
+        XCTAssertEqual(Backup.weakens(here, here), [])
+        XCTAssertEqual(Backup.weakens(here, here.with { $0.apps["org.example.a"] = DIRECT }), ["1 app goes from a VPN route to Direct."])
+    }
+
+    func testANetbirdExitThatCantSignInIsStillAVpnRoute() {
+        var here = base()
+        here.routes.append(Route(id: "nb", nbExit: "exit-home"))
+        here.apps = ["org.example.a": "nb"]
+        XCTAssertEqual(Backup.weakens(here, here.with { $0.apps["org.example.a"] = DIRECT }), ["1 app goes from a VPN route to Direct."])
+    }
+
+    func testAnOpenNetbirdSignInPageIsLeftOut() throws {
+        var here = netbird([Route(id: "nb", nbExit: "exit-home")], defaultRoute: "nb")
+        here.home.nbSignInHost = "login.example.net"
+        XCTAssertFalse(try XCTUnwrap(RestoreTraffic.compile(here, apps: [:])).otherNames.contains("login.example.net"))
+    }
+
+    /// The networks NetBird reported last: one that leaves NetBird for the local network is said, and only then.
+    func testANetbirdNetworkThatGoesDirectIsSaid() {
+        var here = netbird([], defaultRoute: DIRECT)
+        here.routes = base().routes
+        here.defaultRoute = here.routes[0].id
+        here.prefs.lan = true
+        let nets = Compiler.NbNets(own: "100.101.0.0/16", routed: ["192.168.50.0/24"])
+        let said = "Part of your NetBird network goes Direct instead of through NetBird."
+        XCTAssertEqual(Backup.weakens(here, here, nbNets: nets), [])
+        let off = here.with { $0.home.netbird = false }
+        XCTAssertTrue(Backup.weakens(here, off, nbNets: nets).contains(said), "\(Backup.weakens(here, off, nbNets: nets))")
+        XCTAssertFalse(Backup.weakens(here, off).contains(said), "Nothing was reported")
+        XCTAssertFalse(Backup.weakens(off, here, nbNets: nets).contains(said))
+        let direct = here.with { $0.defaultRoute = DIRECT }
+        XCTAssertFalse(Backup.weakens(here, direct, nbNets: nets).contains(said), "The network keeps its way whatever the default is")
+    }
+
+    private func own(_ address: String) -> Filter { Filter(id: "own", value: address, routes: true, direct: true, directApps: true) }
+    private var lookups: String { "The default route sends some DNS lookups Direct that don't go out Direct now." }
+
+    /// A filter asked through a network of yours, and a public one after: the lookups leave outside it. As on Android.
+    func testAFilterLeavingATunnelIsSaid() {
+        let nets = Compiler.NbNets(routed: ["192.168.50.0/24"])
+        var nb = netbird([])
+        nb.prefs.filter = own("192.168.50.53")
+        var ts = Setup(routes: [], defaultRoute: DIRECT)
+        ts.home = Home(tailscale: true, subnets: ["192.168.50.0/24"])
+        ts.prefs.filter = nb.prefs.filter
+        var home = Setup(routes: [], defaultRoute: DIRECT)
+        home.home.wg = WgPeer(name: "Home", privateKey: Data(repeating: 1, count: 32).base64EncodedString(), address: ["10.7.0.2/32"],
+                              publicKey: Data(repeating: 2, count: 32).base64EncodedString(), endpoint: "203.0.113.70:51820", allowedIps: ["192.168.50.0/24"])
+        home.prefs.filter = nb.prefs.filter
+        for (name, here) in [("NetBird", nb), ("Tailscale", ts), ("Home WireGuard", home)] {
+            let out = here.with { $0.prefs.filter = own("203.0.113.53") }
+            XCTAssertEqual(Backup.weakens(here, out, nbNets: nets), [lookups], name)
+            XCTAssertEqual(Backup.weakens(here, here, nbNets: nets), [], name)
+            XCTAssertEqual(Backup.weakens(out, here, nbNets: nets), [], name)
+            XCTAssertEqual(Backup.weakens(out, out.with { $0.prefs.filter = own("203.0.113.54") }, nbNets: nets), [], name)
+            XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter = Filter() }, nbNets: nets), ["The DNS filter is turned off."], name)
+        }
+    }
+
+    /// Apps and websites set to Direct, beside a VPN as the default whose filter stays inside its tunnel.
+    func testAppsAndWebsitesWhoseLookupsLeaveATunnelAreCounted() {
+        let nets = Compiler.NbNets(routed: ["192.168.50.0/24"])
+        var here = netbird(base().routes, defaultRoute: "nl")
+        here.prefs.filter = own("192.168.50.53")
+        here.apps = ["org.example.a": DIRECT, "org.example.vpn": "m1"]
+        func said(_ s: Setup) -> [String] { Backup.weakens(s, s.with { $0.prefs.filter = own("203.0.113.53") }, nbNets: nets) }
+        XCTAssertEqual(said(here), ["1 app sends some DNS lookups Direct that don't go out Direct now."])
+        XCTAssertEqual(said(here.with { $0.apps["org.example.b"] = DIRECT }), ["2 apps send some DNS lookups Direct that don't go out Direct now."])
+        let site = here.with { $0.apps = [:]; $0.sites = ["example.com": DIRECT] }
+        XCTAssertEqual(said(site), ["1 website sends some DNS lookups Direct that don't go out Direct now."])
+        XCTAssertEqual(said(site.with { $0.sites["example.net"] = DIRECT }), ["2 websites send some DNS lookups Direct that don't go out Direct now."])
+        XCTAssertEqual(said(site.with { $0.apps = ["org.example.a": DIRECT] }), ["1 app and 1 website send some DNS lookups Direct that don't go out Direct now."])
+        XCTAssertEqual(said(here.with { $0.apps = ["org.example.vpn": "m1"] }), [], "Each route's filter goes through its VPN on both sides")
+    }
+
+    /// Nothing is said of a filter this Mac can't place: NetBird's networks aren't known, or NetBird is off.
+    func testAFilterThatCantBePlacedIsNotSaid() {
+        var here = netbird([])
+        here.prefs.filter = own("192.168.50.53")
+        XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter = own("203.0.113.53") }), [])
+        // Found behind NetBird before: this one is known, another address inside isn't.
+        here.home.nbFilter = "192.168.50.53"
+        XCTAssertEqual(Backup.weakens(here, here), [])
+        XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter = own("203.0.113.53") }), [lookups])
+        for inside in ["192.168.50.54", "100.101.0.53"] {
+            XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter = own(inside) }), [], inside)
+        }
+        let off = here.with { $0.home.netbird = false; $0.home.nbFilter = nil }
+        XCTAssertEqual(Backup.weakens(off, off, nbNets: .init(routed: ["192.168.50.0/24"])), [])
+        XCTAssertEqual(Backup.weakens(off, off.with { $0.prefs.filter = own("203.0.113.53") }), [])
+    }
+
+    /// NetBird on but never signed in has no tunnel: a filter on the local network is asked directly, for certain.
+    func testANetbirdNeverSignedInHidesNoLookups() {
+        var here = Setup(routes: [], defaultRoute: DIRECT)
+        here.home.netbird = true
+        here.home.wg = WgPeer(name: "Home", privateKey: Data(repeating: 1, count: 32).base64EncodedString(), address: ["10.7.0.2/32"],
+                              publicKey: Data(repeating: 2, count: 32).base64EncodedString(), endpoint: "203.0.113.70:51820", allowedIps: ["192.168.50.0/24"])
+        here.prefs.filter = own("192.168.50.53")
+        XCTAssertEqual(Backup.weakens(here, here.with { $0.prefs.filter = own("192.168.60.53") }), [lookups])
+    }
+
+    /// One website that loses the filter from most apps, and whose lookups go Direct from one: the loss of the filter is said.
+    func testLookupsDontHideTheLossOfTheFilter() {
+        var here = Setup(routes: base().routes, defaultRoute: "nl")
+        here.home.wg = WgPeer(name: "Home", privateKey: Data(repeating: 1, count: 32).base64EncodedString(), address: ["10.7.0.2/32"],
+                              publicKey: Data(repeating: 2, count: 32).base64EncodedString(), endpoint: "203.0.113.70:51820", allowedIps: ["192.168.50.0/24"])
+        here.prefs.filter = Filter(id: "own", value: "192.168.50.53", direct: true, directApps: true)
+        here.sites = ["lab.example": DIRECT]
+        let next = here.with {
+            $0.sites = [:]
+            $0.apps = ["org.example.browser": DIRECT]
+            $0.prefs.filter.value = "203.0.113.53"
+        }
+        let said = Backup.weakens(here, next)
+        XCTAssertTrue(said.contains("1 website loses the DNS filter."), "\(said)")
+    }
+
+    /// A website whose lookups go Direct, with a local name under it that can't be worked out: both are said.
+    func testLookupsLeaveTheSentenceOfAnUnknownWebsite() {
+        let nets = Compiler.NbNets(routed: ["192.168.50.0/24"])
+        var here = netbird(base().routes, defaultRoute: "nl")
+        here.prefs.filter = own("192.168.50.53")
+        here.sites = ["lab.example": DIRECT]
+        let unknown = "What this restore changes for lab.example couldn't be worked out."
+        let rule = here.with { $0.prefs.dnsRules = [.init(names: "pay.lab.example", server: "192.168.50.1", via: .netbird)] }
+        XCTAssertEqual(Backup.weakens(here, rule, nbNets: nets), [unknown])
+        XCTAssertEqual(Backup.weakens(here, rule.with { $0.prefs.filter = own("203.0.113.53") }, nbNets: nets),
+                       ["1 website sends some DNS lookups Direct that don't go out Direct now.", unknown])
+    }
+
+    /// The restore sheet compares with the networks this Mac's NetBird reported, and a restore keeps this Mac's NetBird.
+    func testTheRestoreSheetKnowsNetbirdsNetworksAndKeepsItsFilter() throws {
+        let file = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().appending(path: "App/UI/BackupSheets.swift")
+        XCTAssertTrue(try String(contentsOf: file, encoding: .utf8).contains("devices: devices, nbNets: nets)"))
+        var here = netbird([])
+        here.prefs.filter = own("192.168.50.53")
+        here.home.nbFilter = "192.168.50.53"
+        let content = try Backup.read(Backup.export(here, app: "fixture", created: .now, keys: false))
+        let restored = Backup.plan(onto: here, from: content, keepPrevious: false, now: .now, held: [], judge: false).setup
+        XCTAssertEqual(restored.home.nbFilter, here.home.nbFilter)
+        XCTAssertEqual(Backup.weakens(here, restored), [])
+    }
+
+    func testAnotherNetbirdDeviceAndTheDnsSwitchAreSaid() {
+        let nas = Route(id: "n", nbExit: "exit-home", nbName: "nas")
+        let here = netbird([nas])
+        func said(_ next: Setup) -> [String] { RestoreTraffic.netbirdChanges(here, next) }
+        XCTAssertEqual(said(here), [])
+        XCTAssertEqual(said(here.with { $0.routes[0].nbExit = "exit-office"; $0.routes[0].nbName = "office" }),
+                       ["\"office\" exits through another NetBird device: office instead of nas."])
+        XCTAssertEqual(said(here.with { $0.routes[0].nbExit = "exit-office" }),
+                       ["\"nas\" exits through another NetBird device: exit-office instead of exit-home."])
+        XCTAssertEqual(said(here.with { $0.prefs.netbirdDns = false }), ["In Local names, \"Use your NetBird network's rules\" is turned off."])
+        func on(_ id: String, _ exit: String) -> Setup {
+            var s = netbird([Route(id: id, nbExit: exit)], defaultRoute: id)
+            s.sites = ["a.example": id]
+            return s
+        }
+        XCTAssertEqual(RestoreTraffic.netbirdChanges(on("a", "exit-home"), on("b", "exit-office")),
+                       ["The default route and 1 website exit through another NetBird device: exit-office instead of exit-home."])
+        // The same device under another route id, and a Tailscale exit, are no NetBird change.
+        XCTAssertEqual(RestoreTraffic.netbirdChanges(on("a", "exit-home"), on("b", "exit-home")), [])
+        let ts = Setup(routes: [Route(id: "t", tsExit: "100.64.0.1")], defaultRoute: "t")
+        XCTAssertEqual(RestoreTraffic.netbirdChanges(ts, ts.with { $0.routes[0].tsExit = "100.64.0.2" }), [])
+    }
 }

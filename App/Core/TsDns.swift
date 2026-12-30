@@ -36,7 +36,7 @@ nonisolated struct TsDns: Hashable, Sendable {
     /// An empty report is an answer that clears the saved routes.
     var withRoutes: TsDns? { routes.isEmpty ? nil : self }
 
-    private static let maxRoutes = 64
+    private static let maxRoutes = ConfigVet.maxTailnetNames
     private static let maxServers = 4
     private static let maxAddressLength = 255
     private static let officialControl = "https://controlplane.tailscale.com"

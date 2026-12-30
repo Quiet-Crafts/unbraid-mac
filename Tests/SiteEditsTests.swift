@@ -21,7 +21,7 @@ final class SiteEditsTests: XCTestCase {
         XCTAssertEqual(SiteEdits.check("co.uk", in: [:]), .refused("co.uk ends many websites' names: add one website under it"))
         XCTAssertEqual(SiteEdits.check("bücher.de", in: ["xn--bcher-kva.de": DIRECT]), .refused("bücher.de (xn--bcher-kva.de) already has a route"))
         let full = Dictionary(uniqueKeysWithValues: (0..<Sites.max).map { ("s\($0).example", DIRECT) })
-        XCTAssertEqual(SiteEdits.check("example.com", in: full), .refused("A profile holds up to 50 websites"))
+        XCTAssertEqual(SiteEdits.check("example.com", in: full), .refused("A profile holds up to 5,000 websites"))
         // At the limit the sheet says so before anything is typed.
         XCTAssertEqual(SiteEdits.check("", in: full), .refused(SiteEdits.full))
         XCTAssertEqual(SiteEdits.check("192.0.2.1", in: full), .refused(SiteEdits.full))
@@ -341,8 +341,8 @@ final class SiteEditsTests: XCTestCase {
         XCTAssertEqual(Snapshot.websites(0), "0 websites")
         XCTAssertEqual(Snapshot.websites(1), "1 website")
         XCTAssertNil(SiteEdits.losing(0))
-        XCTAssertEqual(SiteEdits.losing(1), "1 website follows its app again.")
-        XCTAssertEqual(SiteEdits.losing(2), "2 websites follow their apps again.")
+        XCTAssertEqual(SiteEdits.losing(1), "1 website rule is removed. A broader rule like Direct or Block takes over. Otherwise the app's route applies.")
+        XCTAssertEqual(SiteEdits.losing(2), "2 website rules are removed. A broader rule like Direct or Block takes over. Otherwise the app's route applies.")
         var s = Setup(routes: [nl, us], defaultRoute: "nl")
         s.sites = ["rai.it": "us", "bbc.co.uk": "us", "bank.example": DIRECT]
         XCTAssertEqual(SiteEdits.on("us", in: s), ["bbc.co.uk", "rai.it"])
@@ -422,5 +422,121 @@ final class SiteEditsTests: XCTestCase {
         XCTAssertEqual(Sites.applied(b), ["printer.lan": BLOCK])
         // The profile summaries say how many aren't applied.
         XCTAssertEqual(Sites.notAppliedCount(["printer.lan": "us", "netflix.com": "us", "tracker.lan": BLOCK], in: Setup(routes: [nl, us], defaultRoute: DIRECT)), 1)
+    }
+
+    // MARK: Import List
+
+    private func list(_ text: String, sites: [String: String] = [:]) throws -> SiteImport.Preview {
+        try XCTUnwrap(SiteImport.parse(text, sites: sites, tailnet: "corp.example.org"))
+    }
+
+    func testImportReadsAListAndAHostsFile() throws {
+        let p = try list("""
+        \u{FEFF}# My list
+        ! a filter list's own comment
+        ads.example.com
+        https://www.Tracker.example.net/page   # pasted as a link
+        0.0.0.0 one.example.com two.example.com # both
+        127.0.0.1\tthree.example.com
+        ::1 four.example.com
+
+        ads.example.com
+        ADS.example.com.
+        """)
+        XCTAssertEqual(p.names, ["ads.example.com", "tracker.example.net", "one.example.com", "two.example.com", "three.example.com", "four.example.com"])
+        XCTAssertEqual(p.skipped, [])
+        XCTAssertEqual(p.action + p.rest, "6 websites will be blocked")
+        XCTAssertEqual(p.button, "Block 6 Websites")
+        XCTAssertEqual(try list("a.example\r\nb.example\rc.example\u{2028}d.example").names.count, 4)
+        XCTAssertEqual(try list("0:0:0:0:0:0:0:1 a.example\n0:0:0:0:0:0:0:0 b.example").names, ["a.example", "b.example"])
+    }
+
+    func testImportSkipsWhatIsNotAWebsite() throws {
+        let p = try list("""
+        ||ads.example^
+        @@||cdn.example.net^
+        example.org##.banner
+        example.org#@#.banner
+        example.org#%#//scriptlet('abort-on-property-read')
+        example.org#@$?#.banner { display: none; }
+        *.example.org
+        192.168.1.5 printer.example.org
+        0.0.0.0 0.0.0.0
+        127.0.0.1 localhost
+        co.uk
+        pc.corp.example.org
+        good.example.org
+        """)
+        XCTAssertEqual(p.names, ["good.example.org"])
+        XCTAssertEqual(p.skipped.map(\.line), Array(1...12))
+        XCTAssertEqual(p.skipped.prefix(7).map(\.reason), Array(repeating: "Unsupported filter", count: 7))
+        XCTAssertEqual(p.skipped[7].reason, "Expected a name or a blocking address")
+        XCTAssertEqual(p.skipped[9].reason, "A name on this Mac or your own network")
+        XCTAssertEqual(p.skipped[10].reason, "co.uk ends many websites' names")
+        XCTAssertEqual(p.skipped[11].reason, "A name on this Mac or your own network")
+        XCTAssertEqual(p.skipped[0].shown, "Line 1: ||ads.example^ · Unsupported filter")
+        XCTAssertEqual(p.rest, " · 12 skipped")
+        XCTAssertTrue(p.skipped.allSatisfy { !$0.reason.contains(": ") && !$0.reason.isEmpty })
+    }
+
+    /// A website with a route keeps it, whatever the list says.
+    func testImportLeavesAListedWebsiteItsRoute() throws {
+        var s = Setup()
+        s.sites = ["bank.example": DIRECT, "ads.example.com": BLOCK]
+        let p = try list("bank.example\nads.example.com\nnew.example", sites: s.sites)
+        XCTAssertEqual(p.names, ["new.example"])
+        XCTAssertEqual(p.listed, ["bank.example", "ads.example.com"])
+        XCTAssertEqual(p.action + p.rest, "1 website will be blocked · 2 already listed")
+        let change = try XCTUnwrap(SiteImport.change(p.names, in: s))
+        XCTAssertNil(SiteEdits.refusal(change, in: s))
+        SiteEdits.apply(change, to: &s)
+        XCTAssertEqual(s.sites, ["bank.example": DIRECT, "ads.example.com": BLOCK, "new.example": BLOCK])
+        // The preview is out of date once one of its names has a route: nothing of it is added.
+        XCTAssertNil(SiteImport.change(p.names, in: s))
+        XCTAssertNil(SiteImport.change([], in: s))
+    }
+
+    /// A list may be larger than a config file, with its own words for one that is too large.
+    func testImportReadsAFileAsLargeAsAList() throws {
+        let list = Data(String(repeating: "a", count: ConfigFile.cap + 1).utf8)
+        XCTAssertThrowsError(try ConfigFile.text(list)) { XCTAssertEqual($0.localizedDescription, ConfigFile.tooLarge) }
+        XCTAssertEqual(try ConfigFile.text(list, cap: SiteImport.maxSize, tooLarge: SiteImport.tooLargeText).count, ConfigFile.cap + 1)
+        XCTAssertThrowsError(try ConfigFile.text(Data(count: SiteImport.maxSize + 1), cap: SiteImport.maxSize, tooLarge: SiteImport.tooLargeText)) {
+            XCTAssertEqual($0.localizedDescription, SiteImport.tooLargeText)
+        }
+    }
+
+    func testImportRefusesAListThatDoesNotFit() throws {
+        var s = Setup()
+        s.sites = Dictionary(uniqueKeysWithValues: (0..<(Sites.max - 2)).map { ("s\($0).example", BLOCK) })
+        let fits = try list("a.example\nb.example", sites: s.sites), over = try list("a.example\nb.example\nc.example", sites: s.sites)
+        XCTAssertNil(fits.problem(s.sites.count))
+        XCTAssertNotNil(SiteImport.change(fits.names, in: s))
+        XCTAssertEqual(over.problem(s.sites.count), "You can add 2 websites. Shorten the list or remove websites first.")
+        XCTAssertNil(SiteImport.change(over.names, in: s))
+    }
+
+    /// The largest list there is room for, as a hosts file with comments: small enough to be read, and read quickly.
+    func testImportFillsAProfileFromOneList() throws {
+        let text = (0..<Sites.max).map { "0.0.0.0 tracker-number-\($0).advertising-network-\($0 % 97).example.com # why it is here" }.joined(separator: "\n")
+        XCTAssertFalse(SiteImport.tooLarge(text))
+        let start = Date()
+        let p = try list(text)
+        let took = Date().timeIntervalSince(start)
+        print("IMPORT-CHECK full list: \(String(format: "%.2f", took)) s")
+        XCTAssertEqual(p.names.count, Sites.max)
+        XCTAssertEqual(p.button, "Block 5,000 Websites")
+        XCTAssertLessThan(took, 2 * SpeedLimit.slower)
+        XCTAssertNil(SiteImport.parse(String(repeating: "a", count: SiteImport.maxSize + 1), sites: [:], tailnet: nil))
+        // Adding them happens on the window's own time.
+        var s = Setup()
+        let added = Date()
+        let change = try XCTUnwrap(SiteImport.change(p.names, in: s))
+        XCTAssertNil(SiteEdits.refusal(change, in: s))
+        SiteEdits.apply(change, to: &s)
+        let adding = Date().timeIntervalSince(added)
+        print("IMPORT-CHECK adding: \(String(format: "%.3f", adding)) s")
+        XCTAssertEqual(s.sites.count, Sites.max)
+        XCTAssertLessThan(adding, 0.5)
     }
 }

@@ -340,6 +340,27 @@ final class RouteRetryTests: XCTestCase {
         XCTAssertEqual(retry.dates["b"], start.addingTimeInterval(5))
     }
 
+    func testARouteOnANetworkJustJoinedIsTriedEveryMinute() {
+        var retry = RouteRetry<Int>()
+        let start = Date(timeIntervalSince1970: 1000)
+        retry.networkChanged(now: start)
+        retry.update(["a": 1], attempted: [], now: start)
+        var now = start
+        for delay in [5.0, 15, 30] + Array(repeating: 60.0, count: 15) {
+            XCTAssertEqual(retry.dates["a"], now.addingTimeInterval(delay))
+            now.addTimeInterval(delay)
+            retry.failed(attempted: ["a"], now: now)
+        }
+        // A quarter of an hour on, the usual wait again.
+        XCTAssertEqual(retry.dates["a"], now.addingTimeInterval(300))
+        // Clearing the routes keeps the network's age; a clock set back doesn't count as just joined.
+        retry.networkChanged(now: now)
+        retry.clear()
+        retry.update(["a": 1], attempted: [], now: now)
+        for _ in 0..<4 { retry.failed(attempted: ["a"], now: now.addingTimeInterval(-3600)) }
+        XCTAssertEqual(retry.dates["a"], now.addingTimeInterval(-3600 + 300))
+    }
+
     func testFailedFallbackRetryKeepsItsScheduledInputsAndBackoff() {
         var retry = RouteRetry<String>()
         let start = Date(timeIntervalSince1970: 1000)

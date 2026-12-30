@@ -6,7 +6,14 @@ import Foundation
 /// written since leaves the deletion list.
 @MainActor enum Running {
     /// [accounts]: provider → `fingerprint` of the account the links were made with; nil in an older version's record.
-    nonisolated struct State: Codable, Sendable { var setup: Setup; var links: [String: Link]; var accounts: [String: String]? }
+    /// [probe]: the app's own way into each exit as the engine got it, so the next start of the app can build what runs
+    /// already (`TunnelControl.keep`); nil in an older version's record.
+    /// [tsPort]: Tailscale's port in that engine, for the same reason.
+    nonisolated struct State: Codable, Sendable {
+        var setup: Setup; var links: [String: Link]; var accounts: [String: String]?; var probe: Probe? = nil; var tsPort: Int? = nil
+    }
+
+    nonisolated struct Probe: Codable, Equatable, Sendable { var port: Int; var password: String }
 
     nonisolated struct SealedState: Codable, Sendable { var setup: Setup; var linked: Set<String>? }
 
@@ -22,7 +29,7 @@ import Foundation
     static func save(_ s: State?, store: Store = .shared, vault: Sealed = vault, saved: @escaping @MainActor () -> Void = {}) {
         let done = store.writing("running.bin")
         let tainted = vault.dir.appending(path: "running-tainted")
-        let s = s.map { State(setup: recorded($0.setup), links: $0.links, accounts: $0.accounts) }
+        let s = s.map { State(setup: recorded($0.setup), links: $0.links, accounts: $0.accounts, probe: $0.probe, tsPort: $0.tsPort) }
         // In the order things happen here (the marker on disk goes only once the record is written).
         stoppedHere = false
         let epoch = taintGeneration
@@ -332,7 +339,7 @@ import Foundation
 
     /// A pause keeps its running protection. Never give an older Tailscale hostname the stamp of a new request.
     nonisolated static func maySealPausedHostname(_ recorded: Setup, desired: Setup) -> Bool {
-        !recorded.tailscale || recorded.tailscaleHostname == desired.tailscaleHostname
+        !recorded.tailscale || (recorded.home.tsAccount == desired.home.tsAccount && recorded.tailscaleHostname == desired.tailscaleHostname)
     }
 
     /// Of the setup as a record reads it back (decoding fills in what an encoding leaves out), so the two compare. Nil

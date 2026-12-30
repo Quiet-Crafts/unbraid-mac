@@ -1,0 +1,116 @@
+Changes to sing-tun v0.9.7-0.20261130044644-dcdf1d3ba7de (GPL-3.0-or-later),
+made by the unbraid authors, last on 2026-12-23:
+A Mac test for sing-tun-zzz-reset-tells-apps.patch, which is the same file in unbraid for Android: the resets that tell
+apps about a network change go through macOS's own write path, where NativeTun puts the address family before a packet.
+
+Tests: TestDarwinResetNoticeFraming
+
+diff --git a/stack_gvisor_darwin_reset_test.go b/stack_gvisor_darwin_reset_test.go
+new file mode 100644
+index 0000000..30bc19e
+--- /dev/null
++++ b/stack_gvisor_darwin_reset_test.go
+@@ -0,0 +1,103 @@
++//go:build with_gvisor && darwin
++
++package tun
++
++import (
++	"context"
++	"encoding/binary"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	"github.com/sagernet/sing/common/logger"
++
++	"golang.org/x/sys/unix"
++)
++
++// Unbraid: on macOS every packet for an app starts with four bytes naming its address family, which NativeTun adds. This
++// takes a connection through the whole stack over a socket pair, in place of the system's utun descriptor, and reads what
++// macOS would get: the reply, then after a network change one exact reset, both with the right family.
++func TestDarwinResetNoticeFraming(t *testing.T) {
++	for _, tc := range []struct {
++		name                string
++		source, destination string
++		family              uint32
++	}{
++		{"IPv4", "172.19.0.1:40000", "198.51.100.1:443", unix.AF_INET},
++		{"IPv6", "[fdfe:dcba:9876::1]:40000", "[2001:db8:1::1]:443", unix.AF_INET6},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++			checkTransportError(t, err)
++			defer unix.Close(pair[0])
++			defer unix.Close(pair[1])
++			checkTransportError(t, unix.SetNonblock(pair[0], true))
++			checkTransportError(t, unix.SetsockoptTimeval(pair[1], unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 2}))
++			port := &echoTranslatePort{v4: netip.MustParseAddr("192.0.2.2"), v6: netip.MustParseAddr("2001:db8::2")}
++			options := Options{
++				MTU:          9000,
++				Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")},
++				Inet6Address: []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")},
++			}
++			s, err := NewGVisor(StackOptions{
++				Context: context.Background(), Tun: &NativeTun{tunFd: pair[0], options: options}, TunOptions: options,
++				UDPTimeout: time.Minute, ICMPTimeout: time.Minute, Logger: logger.NOP(),
++				Handler: &transportTestPolicy{decide: func(uint8, netip.AddrPort, []byte) (FlowVerdict, *PendingFlowDecision) {
++					return FlowVerdict{Action: ActionFlow, Port: port}, nil
++				}},
++			})
++			checkTransportError(t, err)
++			checkTransportError(t, s.Start())
++			defer s.Close()
++			g := s.(*GVisor)
++
++			app := flowKey{uint8(header.TCPProtocolNumber), netip.MustParseAddrPort(tc.source), netip.MustParseAddrPort(tc.destination)}
++			syn := noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(app, 0, PacketOffset)
++			binary.BigEndian.PutUint32(syn, tc.family)
++			_, err = unix.Write(pair[1], syn)
++			checkTransportError(t, err)
++			deadline := time.Now().Add(2 * time.Second)
++			for len(port.forwarded()) == 0 && time.Now().Before(deadline) {
++				time.Sleep(5 * time.Millisecond)
++			}
++			sent := port.forwarded()
++			checkTransportEqual(t, 1, len(sent))
++			server, ok := parseForwardPacket(sent[0])
++			checkTransportEqual(t, true, ok)
++
++			read := func(what string) forwardPacket {
++				t.Helper()
++				frame := make([]byte, 2048)
++				n, err := unix.Read(pair[1], frame)
++				if err != nil {
++					t.Fatalf("no %s reached macOS: %v", what, err)
++				}
++				checkTransportEqual(t, tc.family, binary.BigEndian.Uint32(frame))
++				p, ok := parseForwardPacket(frame[PacketOffset:n])
++				if !ok || p.flowKey() != app.reversed() {
++					t.Fatalf("wrong %s: %x", what, frame[:n])
++				}
++				if !header.TCP(p.transport).IsChecksumValid(p.network.SourceAddress(), p.network.DestinationAddress(), 0, 0) {
++					t.Fatalf("checksum of the %s", what)
++				}
++				return p
++			}
++			reply := noticeSegment{seq: 900, flags: header.TCPFlagSyn | header.TCPFlagAck}
++			left := g.dispatcher.returnPath.ReturnPackets([][]byte{reply.packet(server.flowKey().reversed(), 501, 0)})
++			checkTransportEqual(t, 0, len(left))
++			checkTransportEqual(t, reply.flags, read("reply").tcpFlags)
++
++			g.SuspendFlowDecisions()
++			g.ResetNetwork()
++			g.ResumeFlowDecisions()
++			p := read("reset")
++			checkTransportEqual(t, header.TCPFlagRst, p.tcpFlags)
++			checkTransportEqual(t, uint32(901), header.TCP(p.transport).SequenceNumber())
++			checkTransportError(t, unix.SetNonblock(pair[1], true))
++			if _, err := unix.Read(pair[1], make([]byte, 2048)); err != unix.EAGAIN {
++				t.Fatalf("something after the reset: %v", err)
++			}
++		})
++	}
++}

@@ -420,7 +420,7 @@ nonisolated extension Provider {
         case "airvpn": Limit(unit: "connection", perTunnel: true, value: 5)
         case "mullvad": Limit(unit: "device", perTunnel: false, value: 5)
         case "ivpn": Limit(unit: "device", perTunnel: false, value: nil)
-        default: Limit(unit: "connection", perTunnel: true, value: nil)
+        default: Limit(unit: "connection", perTunnel: true, value: nil, noFixedCap: Limits.noFixedCap(id))
         }
     }
     @concurrent func revoked(_ account: String) async throws -> Bool { false }

@@ -27,7 +27,7 @@ nonisolated enum BackupFile {
     /// 64 MiB and two passes: an OWASP-listed scrypt setting, the same the Android app uses.
     static let defaultLogN = 16, defaultR = 8, defaultP = 2
     /// No setup comes near this; a larger file is refused before anything else is read.
-    static let maxSize = 4 << 20
+    static let maxSize = 8 << 20
 
     private static let magic = Data("UNBRAID-BACKUP\n".utf8)
     private static let scrypt: UInt8 = 1

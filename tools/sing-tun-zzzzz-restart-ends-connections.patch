@@ -1,0 +1,592 @@
+Changes to sing-tun v0.9.7-0.20261130044644-dcdf1d3ba7de (GPL-3.0-or-later),
+made by the unbraid authors on 2026-12-24:
+Connections end when the engine restarts, on the Mac, where the tunnel's descriptor is handed in (stack_gvisor.go). Each
+app with an open TCP connection that is passed through to a route gets a bare reset, the one built for a network change
+(sing-tun-zzz-reset-tells-apps.patch). It is written last, once nothing more is read from the tunnel, so what the app
+sends next is for the next engine. Connections that end in the engine get theirs from gVisor. Nothing changes for UDP,
+for ping, or for an interface the engine made itself, and nothing is sent to the server.
+
+Tests: TestDarwinRestartEndsConnections, TestDarwinRestartOwnInterfaceUnchanged, TestDarwinRestartEndsManyConnections,
+TestDarwinRestartReconnectWaitsForNextStack, TestRestartResetOncePerConnection, TestRestartResetAfterWriteUnderWay
+
+diff --git a/flow_dispatch.go b/flow_dispatch.go
+index 9a4b1f9..fd02087 100644
+--- a/flow_dispatch.go
++++ b/flow_dispatch.go
+@@ -196,7 +196,6 @@ func (d *ForwardDispatcher) Close() {
+ 	d.decisions.invalidateLocked(true)
+ 	d.returnPath.closed.Store(true)
+ 	d.access.Lock()
+-	d.resetNotices = nil
+ 	flows := make([]*forwardFlow, 0, len(d.table))
+ 	for _, entry := range d.table {
+ 		if entry.flow != nil {
+@@ -210,9 +209,16 @@ func (d *ForwardDispatcher) Close() {
+ 		}
+ 	}
+ 	d.access.Unlock()
++	var open []*forwardFlow
+ 	for _, flow := range flows {
+-		flow.close(FlowCloseReset)
++		if flow.close(FlowCloseReset) && flow.protocol == uint8(header.TCPProtocolNumber) {
++			open = append(open, flow)
++		}
+ 	}
++	// Kept for sendCloseResets, next to what a network change still owes.
++	d.access.Lock()
++	d.resetNotices = append(d.resetNotices, open...)
++	d.access.Unlock()
+ 	for _, port := range ports {
+ 		port.DetachReturn(&d.returnPath)
+ 	}
+@@ -676,6 +682,25 @@ func (d *ForwardDispatcher) sendResetNotices() {
+ 	// Replies already past the closed check must reach the app before its reset.
+ 	d.returnPath.inFlight.Lock()
+ 	defer d.returnPath.inFlight.Unlock()
++	if !d.returnPath.closed.Load() {
++		d.writeResetNotices(flows)
++	}
++}
++
++// sendCloseResets writes, after Close, the resets Close left owing. Close waited for every reply being written, and no
++// more are.
++func (d *ForwardDispatcher) sendCloseResets() {
++	if d == nil {
++		return
++	}
++	d.access.Lock()
++	flows := d.resetNotices
++	d.resetNotices = nil
++	d.access.Unlock()
++	d.writeResetNotices(flows)
++}
++
++func (d *ForwardDispatcher) writeResetNotices(flows []*forwardFlow) {
+ 	packets := make([][]byte, 0, len(flows))
+ 	for _, f := range flows {
+ 		if f.reverseNext.Load() == 0 || f.aborted.Load() || (f.finForward.Load() && f.finReverse.Load()) {
+@@ -687,7 +712,7 @@ func (d *ForwardDispatcher) sendResetNotices() {
+ 		}
+ 		packets = append(packets, buildReset(f.clientDestinationAddress, f.clientAddress, fields, d.writeback.ReturnHeadroom()))
+ 	}
+-	if len(packets) != 0 && !d.returnPath.closed.Load() {
++	if len(packets) != 0 {
+ 		if err := d.writeback.WriteReturnPackets(packets); err != nil {
+ 			d.logger.Trace(E.Cause(err, "write reset notices"))
+ 		}
+diff --git a/stack_gvisor.go b/stack_gvisor.go
+index abd08a3..09b7d5d 100644
+--- a/stack_gvisor.go
++++ b/stack_gvisor.go
+@@ -234,6 +234,11 @@ func (t *GVisor) retireDecisions(closing, network bool) {
+ func (t *GVisor) Incoming() *Incoming { return t.incoming }
+ 
+ func (t *GVisor) Close() error {
++	// unbraid: connections end when the engine restarts. Where the tunnel's descriptor was handed in, each open
++	// passed-through connection gets its reset last, once nothing more is read from the tunnel.
++	if tun, ok := t.tun.(interface{ handedIn() bool }); ok && tun.handedIn() {
++		defer t.dispatcher.sendCloseResets()
++	}
+ 	if t.incoming != nil {
+ 		t.incoming.Retire()
+ 		t.incoming.writes.Wait() // the tunnel's descriptor is closed next
+diff --git a/stack_gvisor_darwin_restart_test.go b/stack_gvisor_darwin_restart_test.go
+new file mode 100644
+index 0000000..0c81415
+--- /dev/null
++++ b/stack_gvisor_darwin_restart_test.go
+@@ -0,0 +1,480 @@
++//go:build with_gvisor && darwin
++
++package tun
++
++import (
++	"context"
++	"encoding/binary"
++	"net"
++	"net/netip"
++	"testing"
++	"time"
++
++	"github.com/sagernet/sing-tun/gtcpip/header"
++	"github.com/sagernet/sing/common/logger"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++
++	"golang.org/x/sys/unix"
++)
++
++// Unbraid: connections end when the engine restarts. These tests run the whole stack over a socket pair in place of the
++// tunnel's descriptor, close it, and read what macOS would get.
++
++// Connections to port 80 end in the engine; everything else is passed through to the port.
++type restartPolicy struct {
++	transportTestPolicy
++	ended chan net.Conn
++}
++
++func (p *restartPolicy) NewConnectionEx(_ context.Context, conn net.Conn, _, _ M.Socksaddr, _ N.CloseHandlerFunc) {
++	go func() {
++		if conn.(interface{ HandshakeSuccess() error }).HandshakeSuccess() == nil {
++			p.ended <- conn
++		}
++	}()
++}
++
++type restartTunnel struct {
++	engine, system int // the two ends of the pair
++}
++
++func newRestartTunnel(t *testing.T) restartTunnel {
++	pair, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	checkTransportError(t, err)
++	t.Cleanup(func() {
++		unix.Close(pair[0])
++		unix.Close(pair[1])
++	})
++	for _, fd := range pair {
++		checkTransportError(t, unix.SetsockoptInt(fd, unix.SOL_SOCKET, unix.SO_RCVBUF, 4<<20))
++	}
++	checkTransportError(t, unix.SetNonblock(pair[0], true))
++	checkTransportError(t, unix.SetsockoptTimeval(pair[1], unix.SOL_SOCKET, unix.SO_RCVTIMEO, &unix.Timeval{Sec: 30}))
++	return restartTunnel{pair[0], pair[1]}
++}
++
++type restartStack struct {
++	*GVisor
++	tunnel restartTunnel
++	port   *echoTranslatePort
++	policy *restartPolicy
++}
++
++// start runs a stack on the tunnel. handedIn says the descriptor was handed in, as the Mac's extension does.
++func (tn restartTunnel) start(t *testing.T, handedIn bool) *restartStack {
++	t.Helper()
++	h := &restartStack{tunnel: tn, port: &echoTranslatePort{v4: netip.MustParseAddr("192.0.2.2"), v6: netip.MustParseAddr("2001:db8::2")}}
++	h.policy = &restartPolicy{ended: make(chan net.Conn, 512)}
++	h.policy.decide = func(_ uint8, destination netip.AddrPort, _ []byte) (FlowVerdict, *PendingFlowDecision) {
++		if destination.Port() == 80 {
++			return FlowVerdict{}, nil
++		}
++		return FlowVerdict{Action: ActionFlow, Port: h.port}, nil
++	}
++	options := Options{
++		MTU:          9000,
++		Inet4Address: []netip.Prefix{netip.MustParsePrefix("172.19.0.1/30")},
++		Inet6Address: []netip.Prefix{netip.MustParsePrefix("fdfe:dcba:9876::1/126")},
++	}
++	if handedIn {
++		options.FileDescriptor = tn.engine
++	}
++	s, err := NewGVisor(StackOptions{
++		Context: context.Background(), Tun: &NativeTun{tunFd: tn.engine, options: options}, TunOptions: options,
++		UDPTimeout: time.Minute, ICMPTimeout: time.Minute, Logger: logger.NOP(), Handler: h.policy,
++	})
++	checkTransportError(t, err)
++	checkTransportError(t, s.Start())
++	h.GVisor = s.(*GVisor)
++	return h
++}
++
++// app writes what macOS would write into the interface.
++func (tn restartTunnel) app(t *testing.T, packet []byte) {
++	t.Helper()
++	family := uint32(unix.AF_INET)
++	if packet[PacketOffset]>>4 == 6 {
++		family = unix.AF_INET6
++	}
++	binary.BigEndian.PutUint32(packet, family)
++	var err error
++	for range 200 {
++		if _, err = unix.Write(tn.system, packet); err != unix.ENOBUFS {
++			break
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++	checkTransportError(t, err)
++}
++
++// read takes the next packet for an app, checking its family and, for TCP, its checksum.
++func (tn restartTunnel) read(t *testing.T, what string) forwardPacket {
++	t.Helper()
++	frame := make([]byte, 2048)
++	n, err := unix.Read(tn.system, frame)
++	if err != nil {
++		t.Fatalf("no %s reached macOS: %v", what, err)
++	}
++	p, ok := parseForwardPacket(frame[PacketOffset:n])
++	if !ok {
++		t.Fatalf("unreadable %s: %x", what, frame[:n])
++	}
++	family := uint32(unix.AF_INET)
++	if frame[PacketOffset]>>4 == 6 {
++		family = unix.AF_INET6
++	}
++	checkTransportEqual(t, family, binary.BigEndian.Uint32(frame))
++	if p.protocol == uint8(header.TCPProtocolNumber) &&
++		!header.TCP(p.transport).IsChecksumValid(p.network.SourceAddress(), p.network.DestinationAddress(), 0, 0) {
++		t.Fatalf("checksum of the %s", what)
++	}
++	return p
++}
++
++// resent reports the engine sending an answer again, which it does when the app's acknowledgement is slow to arrive.
++func resent(p forwardPacket) bool {
++	return p.tcpFlags&header.TCPFlagSyn != 0 && p.tcpFlags&header.TCPFlagRst == 0
++}
++
++// rest returns everything written for apps that has not been read yet, except answers sent again.
++func (tn restartTunnel) rest(t *testing.T) (packets []forwardPacket) {
++	t.Helper()
++	checkTransportError(t, unix.SetNonblock(tn.system, true))
++	defer func() { checkTransportError(t, unix.SetNonblock(tn.system, false)) }()
++	for {
++		frame := make([]byte, 2048)
++		n, err := unix.Read(tn.system, frame)
++		if err == unix.EAGAIN {
++			return
++		}
++		checkTransportError(t, err)
++		p, ok := parseForwardPacket(frame[PacketOffset:n])
++		checkTransportEqual(t, true, ok)
++		if !resent(p) {
++			packets = append(packets, p)
++		}
++	}
++}
++
++// answer reads the answer of one connection.
++func (tn restartTunnel) answer(t *testing.T, app flowKey) forwardPacket {
++	t.Helper()
++	for {
++		p := tn.read(t, "answer")
++		if p.flowKey() == app.reversed() {
++			return p
++		}
++		if !resent(p) {
++			t.Fatalf("unexpected packet %v, flags %v", p.flowKey(), p.tcpFlags)
++		}
++	}
++}
++
++// sent waits for the port to have count packets and returns the newest.
++func (h *restartStack) sent(t *testing.T, count int) forwardPacket {
++	t.Helper()
++	deadline := time.Now().Add(30 * time.Second)
++	for len(h.port.forwarded()) < count && time.Now().Before(deadline) {
++		time.Sleep(time.Millisecond)
++	}
++	packets := h.port.forwarded()
++	checkTransportEqual(t, count, len(packets))
++	p, ok := parseForwardPacket(packets[count-1])
++	checkTransportEqual(t, true, ok)
++	return p
++}
++
++// datagramPacket builds a UDP packet; the TCP helper can't, as it always names TCP in an IPv6 header.
++func datagramPacket(k flowKey, headroom int) []byte {
++	const n = header.UDPMinimumSize + 4
++	var raw, transport []byte
++	if k.source.Addr().Is4() {
++		raw = make([]byte, headroom+header.IPv4MinimumSize+n)
++		ip := header.IPv4(raw[headroom:])
++		ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(ip)), TTL: 64, Protocol: k.protocol, SrcAddr: k.source.Addr(), DstAddr: k.destination.Addr()})
++		transport = ip.Payload()
++	} else {
++		raw = make([]byte, headroom+header.IPv6MinimumSize+n)
++		ip := header.IPv6(raw[headroom:])
++		ip.Encode(&header.IPv6Fields{PayloadLength: n, HopLimit: 64, TransportProtocol: header.UDPProtocolNumber, SrcAddr: k.source.Addr(), DstAddr: k.destination.Addr()})
++		transport = ip.Payload()
++	}
++	header.UDP(transport).Encode(&header.UDPFields{SrcPort: k.source.Port(), DstPort: k.destination.Port(), Length: n})
++	p, _ := parseForwardPacket(raw[headroom:])
++	recomputeChecksums(&p)
++	return raw
++}
++
++// reply answers what reached the port, the way the server behind the route would.
++func (h *restartStack) reply(t *testing.T, server forwardPacket, s noticeSegment) {
++	t.Helper()
++	k := server.flowKey().reversed()
++	var raw []byte
++	if server.protocol == uint8(header.UDPProtocolNumber) {
++		raw = datagramPacket(k, 0)
++	} else {
++		raw = s.packet(k, 501, 0)
++	}
++	checkTransportEqual(t, 0, len(h.dispatcher.returnPath.ReturnPackets([][]byte{raw})))
++}
++
++func restartKey(v6 bool, protocol uint8, source uint16, port uint16) flowKey {
++	from, to := netip.MustParseAddr("172.19.0.1"), netip.MustParseAddr("198.51.100.1")
++	if v6 {
++		from, to = netip.MustParseAddr("fdfe:dcba:9876::1"), netip.MustParseAddr("2001:db8:1::1")
++	}
++	return flowKey{protocol, netip.AddrPortFrom(from, source), netip.AddrPortFrom(to, port)}
++}
++
++// passed opens a connection that is passed through, up to the server's answer, and returns what the app is owed.
++func (h *restartStack) passed(t *testing.T, app flowKey, count int) (seq uint32) {
++	t.Helper()
++	h.tunnel.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(app, 0, PacketOffset))
++	h.reply(t, h.sent(t, count), noticeSegment{seq: 900, flags: header.TCPFlagSyn | header.TCPFlagAck})
++	h.tunnel.answer(t, app)
++	return 901
++}
++
++// inEngine opens a connection that ends in the engine and returns what the app is owed.
++func (h *restartStack) inEngine(t *testing.T, app flowKey) (seq uint32) {
++	t.Helper()
++	h.tunnel.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(app, 0, PacketOffset))
++	answer := h.tunnel.answer(t, app)
++	seq = header.TCP(answer.transport).SequenceNumber() + 1
++	h.tunnel.app(t, noticeSegment{seq: 501, flags: header.TCPFlagAck}.packet(app, seq, PacketOffset))
++	testReceive(t, h.policy.ended)
++	return
++}
++
++// resets checks that exactly these connections were ended, each with the sequence number its app accepts.
++func resets(t *testing.T, packets []forwardPacket, owed map[flowKey]uint32) {
++	t.Helper()
++	ended := map[flowKey]bool{}
++	for _, p := range packets {
++		app := p.flowKey().reversed()
++		seq, known := owed[app]
++		if !known || ended[app] || p.tcpFlags&header.TCPFlagRst == 0 {
++			t.Fatalf("unexpected packet for %v, protocol %d, flags %v", app, app.protocol, p.tcpFlags)
++		}
++		ended[app] = true
++		checkTransportEqual(t, seq, header.TCP(p.transport).SequenceNumber())
++	}
++	if len(ended) != len(owed) {
++		for app := range owed {
++			if !ended[app] {
++				t.Errorf("%v not ended", app)
++			}
++		}
++		t.Fatalf("%d of %d connections were ended", len(ended), len(owed))
++	}
++}
++
++// ping sends an echo request.
++func (tn restartTunnel) ping(t *testing.T, v6 bool) {
++	t.Helper()
++	k := restartKey(v6, 0, 0, 0)
++	var raw []byte
++	if v6 {
++		raw = make([]byte, PacketOffset+header.IPv6MinimumSize+header.ICMPv6MinimumSize)
++		ip := header.IPv6(raw[PacketOffset:])
++		ip.Encode(&header.IPv6Fields{PayloadLength: header.ICMPv6MinimumSize, HopLimit: 64,
++			TransportProtocol: header.ICMPv6ProtocolNumber, SrcAddr: k.source.Addr(), DstAddr: k.destination.Addr()})
++		icmp := header.ICMPv6(ip.Payload())
++		icmp.SetType(header.ICMPv6EchoRequest)
++		icmp.SetIdent(7)
++	} else {
++		raw = make([]byte, PacketOffset+header.IPv4MinimumSize+header.ICMPv4MinimumSize)
++		ip := header.IPv4(raw[PacketOffset:])
++		ip.Encode(&header.IPv4Fields{TotalLength: uint16(len(ip)), TTL: 64, Protocol: uint8(header.ICMPv4ProtocolNumber),
++			SrcAddr: k.source.Addr(), DstAddr: k.destination.Addr()})
++		icmp := header.ICMPv4(ip.Payload())
++		icmp.SetType(header.ICMPv4Echo)
++		icmp.SetIdent(7)
++	}
++	p, ok := parseForwardPacket(raw[PacketOffset:])
++	checkTransportEqual(t, true, ok)
++	recomputeChecksums(&p)
++	tn.app(t, raw)
++}
++
++// One connection of each kind, and next to them everything that gets nothing.
++func TestDarwinRestartEndsConnections(t *testing.T) {
++	for _, v6 := range []bool{false, true} {
++		t.Run(map[bool]string{false: "IPv4", true: "IPv6"}[v6], func(t *testing.T) {
++			h := newRestartTunnel(t).start(t, true)
++			tcp, udp := uint8(header.TCPProtocolNumber), uint8(header.UDPProtocolNumber)
++			passed, ended := restartKey(v6, tcp, 40000, 443), restartKey(v6, tcp, 40001, 80)
++			owed := map[flowKey]uint32{passed: h.passed(t, passed, 1)}
++			owed[ended] = h.inEngine(t, ended)
++			h.tunnel.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(restartKey(v6, tcp, 40002, 443), 0, PacketOffset))
++			h.sent(t, 2) // no answer yet: the app sends its SYN again, to whoever reads then
++			datagram := restartKey(v6, udp, 40003, 443)
++			h.tunnel.app(t, datagramPacket(datagram, PacketOffset))
++			h.reply(t, h.sent(t, 3), noticeSegment{data: 4})
++			checkTransportEqual(t, datagram.reversed().destination, h.tunnel.read(t, "datagram").destination)
++			h.tunnel.ping(t, v6)
++			h.sent(t, 4)
++			checkTransportEqual(t, 0, len(h.tunnel.rest(t)))
++
++			checkTransportError(t, h.Close())
++			resets(t, h.tunnel.rest(t), owed)
++			checkTransportError(t, h.Close())
++			checkTransportEqual(t, 0, len(h.tunnel.rest(t)))
++		})
++	}
++}
++
++// On an interface the engine made itself, nothing is added: it goes away with the engine.
++func TestDarwinRestartOwnInterfaceUnchanged(t *testing.T) {
++	h := newRestartTunnel(t).start(t, false)
++	tcp := uint8(header.TCPProtocolNumber)
++	h.passed(t, restartKey(false, tcp, 40000, 443), 1)
++	ended := restartKey(false, tcp, 40001, 80)
++	owed := map[flowKey]uint32{ended: h.inEngine(t, ended)}
++	checkTransportError(t, h.Close())
++	resets(t, h.tunnel.rest(t), owed)
++}
++
++// 300 of each kind, all open at once.
++func TestDarwinRestartEndsManyConnections(t *testing.T) {
++	const count = 300
++	h := newRestartTunnel(t).start(t, true)
++	tcp := uint8(header.TCPProtocolNumber)
++	owed := map[flowKey]uint32{}
++	for i := range count {
++		app := restartKey(i%2 == 1, tcp, uint16(10000+i), 443)
++		h.tunnel.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(app, 0, PacketOffset))
++		owed[app] = 901
++	}
++	h.sent(t, count)
++	for _, raw := range h.port.forwarded() {
++		server, ok := parseForwardPacket(raw)
++		checkTransportEqual(t, true, ok)
++		h.reply(t, server, noticeSegment{seq: 900, flags: header.TCPFlagSyn | header.TCPFlagAck})
++	}
++	for range count {
++		h.tunnel.read(t, "answer")
++	}
++	for i := range count {
++		app := restartKey(i%2 == 1, tcp, uint16(20000+i), 80)
++		h.tunnel.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(app, 0, PacketOffset))
++	}
++	for opened := 0; opened < count; {
++		answer := h.tunnel.read(t, "answer of the engine")
++		app := answer.flowKey().reversed()
++		if _, known := owed[app]; known {
++			continue // sent again
++		}
++		owed[app] = header.TCP(answer.transport).SequenceNumber() + 1
++		h.tunnel.app(t, noticeSegment{seq: 501, flags: header.TCPFlagAck}.packet(app, owed[app], PacketOffset))
++		opened++
++	}
++	for range count {
++		testReceive(t, h.policy.ended)
++	}
++	checkTransportError(t, h.Close())
++	resets(t, h.tunnel.rest(t), owed)
++}
++
++// What an app sends after its reset is for the next stack on the same descriptor: the old one no longer reads.
++func TestDarwinRestartReconnectWaitsForNextStack(t *testing.T) {
++	tn := newRestartTunnel(t)
++	old := tn.start(t, true)
++	tcp := uint8(header.TCPProtocolNumber)
++	passed, ended := restartKey(false, tcp, 40000, 443), restartKey(false, tcp, 40001, 80)
++	owed := map[flowKey]uint32{passed: old.passed(t, passed, 1)}
++	owed[ended] = old.inEngine(t, ended)
++	checkTransportError(t, old.Close())
++	resets(t, tn.rest(t), owed)
++
++	again := restartKey(false, tcp, 40010, 443)
++	tn.app(t, noticeSegment{seq: 500, flags: header.TCPFlagSyn}.packet(again, 0, PacketOffset))
++	time.Sleep(50 * time.Millisecond)
++	checkTransportEqual(t, 1, len(old.port.forwarded())) // only the connection it had
++	checkTransportEqual(t, 0, len(tn.rest(t)))
++
++	next := tn.start(t, true)
++	defer next.Close()
++	next.reply(t, next.sent(t, 1), noticeSegment{seq: 900, flags: header.TCPFlagSyn | header.TCPFlagAck})
++	answer := tn.answer(t, again)
++	checkTransportEqual(t, header.TCPFlagSyn|header.TCPFlagAck, answer.tcpFlags)
++}
++
++// The tunnel of the notice tests' harness, with the descriptor handed in.
++type handedInTun struct{ GVisorTun }
++
++func (handedInTun) handedIn() bool { return true }
++
++func newRestartResetTest(t *testing.T) (*noticeTest, *forwardFlow) {
++	h := newNoticeTest(t, false)
++	h.tun = handedInTun{}
++	return h, h.install(t, false)
++}
++
++func TestRestartResetOncePerConnection(t *testing.T) {
++	for mode, want := range map[string]int{"open": 1, "network change waiting": 1, "network change done": 1,
++		"reverse RST": 0, "both FINs": 0, "unanswered": 0, "closed by the engine": 0} {
++		t.Run(mode, func(t *testing.T) {
++			h, f := newRestartResetTest(t)
++			if mode != "unanswered" {
++				h.reply(t, f, noticeSegment{seq: 42, flags: header.TCPFlagAck})
++			}
++			switch mode {
++			case "network change waiting":
++				h.SuspendFlowDecisions()
++				h.ResetNetwork()
++			case "reverse RST":
++				h.reply(t, f, noticeSegment{seq: 42, flags: header.TCPFlagRst})
++			case "both FINs":
++				f.finForward.Store(true)
++				h.reply(t, f, noticeSegment{seq: 42, flags: header.TCPFlagFin})
++			case "closed by the engine":
++				f.CloseFlow()
++			}
++			before := len(h.writer.forwarded()) // the server's own reset has reached the app by now
++			if mode == "network change done" {
++				h.ResetNetwork()
++				h.ResumeFlowDecisions()
++			}
++			checkTransportError(t, h.Close())
++			checkTransportError(t, h.Close())
++			var count int
++			for _, raw := range h.writer.forwarded()[before:] {
++				p, ok := parseForwardPacket(raw[h.writer.ReturnHeadroom():])
++				checkTransportEqual(t, true, ok)
++				if p.tcpFlags == header.TCPFlagRst && p.destination == h.key.source {
++					count++
++				}
++			}
++			checkTransportEqual(t, want, count)
++		})
++	}
++}
++
++// Close waits for a reply that is being written, and the reset comes after it.
++func TestRestartResetAfterWriteUnderWay(t *testing.T) {
++	h, f := newRestartResetTest(t)
++	h.reply(t, f, noticeSegment{seq: 9, flags: header.TCPFlagSyn})
++	writing, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
++	held := true
++	h.writer.inject = func([]byte) {
++		if held {
++			held = false
++			close(writing)
++			<-release
++		}
++	}
++	raw := noticeSegment{seq: 10, data: 3, flags: header.TCPFlagAck}.packet(f.reverseKey, 1, h.writer.ReturnHeadroom())
++	go h.dispatcher.returnPath.ReturnPackets([][]byte{raw})
++	<-writing
++	go func() { h.Close(); close(closed) }()
++	select {
++	case <-closed:
++		t.Error("closed during a write")
++	case <-time.After(50 * time.Millisecond):
++	}
++	close(release)
++	<-closed
++	h.check(t, 2, 13)
++}
+diff --git a/tun_darwin_gvisor.go b/tun_darwin_gvisor.go
+index c74500d..e9321ed 100644
+--- a/tun_darwin_gvisor.go
++++ b/tun_darwin_gvisor.go
+@@ -14,6 +14,9 @@ import (
+ 
+ var _ GVisorTun = (*NativeTun)(nil)
+ 
++// handedIn says the descriptor came from the caller (the Mac's network extension) and was not made here.
++func (t *NativeTun) handedIn() bool { return t.options.FileDescriptor != 0 }
++
+ // Packets are written one list per call: the list of pieces belongs to the call and not to the tunnel. An empty piece is
+ // left out. Eight pieces need no allocation.
+ func (t *NativeTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {

@@ -12,7 +12,7 @@ configFiles:
 settings:
   base:
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "1.5.2"
+    MARKETING_VERSION: "1.6.4"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "6.0"
     SWIFT_APPROACHABLE_CONCURRENCY: YES
@@ -56,6 +56,8 @@ targets:
         copy: { destination: plugins, subpath: ../Library/SystemExtensions }
       - target: UnbraidWidgets
         embed: true
+      - target: UnbraidShare
+        embed: true
       - sdk: libsqlite3.tbd
     # Refuse to build with a Kyber library that isn't the one tools/build-kyber.sh recorded, from the sources in
     # tools/kyber. Outside the script sandbox, which can't list the framework's files.
@@ -85,6 +87,7 @@ targets:
     platform: macOS
     sources:
       - Tunnel
+      - App/Core/NetworkMark.swift
       - Shared/AppGroup.swift
       - Shared/Sealed.swift
       - Shared/Log.swift
@@ -92,12 +95,19 @@ targets:
       - Shared/CommandXPCProtocol.swift
       - Shared/Fail.swift
       - Shared/ConfigVet.swift
+      - Shared/PauseOnWifi.swift
       - Shared/InstalledManifest.swift
       - Shared/Staging.swift
       - Shared/SharedGate.swift
       - Shared/PublicationLock.swift
       - Shared/SiteMatch.swift
       - Shared/FakePool.swift
+      - Shared/KeptSettings.swift
+      - Shared/Inbound.swift
+      - Shared/Taildrop.swift
+      - Shared/LocalNetworks.swift
+      - Shared/TailnetServe.swift
+      - Shared/TaildropSend.swift
     dependencies:
       # A static library (gomobile): linked into the binary, nothing to embed.
       - framework: Frameworks/Libbox.xcframework
@@ -151,6 +161,26 @@ targets:
         CODE_SIGN_ENTITLEMENTS: Widgets/Widgets.entitlements
         ENABLE_APP_SANDBOX: YES
       # Its team-prefixed app group needs no profile.
+      configs:
+        Release: { CODE_SIGN_STYLE: Manual, CODE_SIGN_IDENTITY: Developer ID Application, PROVISIONING_PROFILE_SPECIFIER: "" }
+  UnbraidShare:
+    type: app-extension
+    platform: macOS
+    sources:
+      - Share
+      - Shared/AppGroup.swift
+      - Shared/ShareNote.swift
+      - path: Resources/Assets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(BUNDLE_PREFIX).share
+        INFOPLIST_FILE: Share/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Share/Share.entitlements
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        APPLICATION_EXTENSION_API_ONLY: YES
+        ENABLE_APP_SANDBOX: YES
+      # Like the widgets, the team-prefixed app group needs no profile.
       configs:
         Release: { CODE_SIGN_STYLE: Manual, CODE_SIGN_IDENTITY: Developer ID Application, PROVISIONING_PROFILE_SPECIFIER: "" }
   UnbraidTests:
@@ -207,10 +237,12 @@ targets:
       - Shared/Log.swift
       - Shared/Sealed.swift
       - Shared/AppGroup.swift
+      - Shared/ShareNote.swift
       - Shared/Snapshot.swift
       - Shared/Units.swift
       - Shared/CountryFlag.swift
       - Shared/ConfigVet.swift
+      - Shared/PauseOnWifi.swift
       - Shared/InstalledManifest.swift
       - Shared/Staging.swift
       - Shared/SharedGate.swift
@@ -219,6 +251,13 @@ targets:
       - Shared/CommandXPCProtocol.swift
       - Shared/SiteMatch.swift
       - Shared/FakePool.swift
+      - Shared/KeptSettings.swift
+      - Shared/Inbound.swift
+      - Shared/Taildrop.swift
+      - Shared/LocalNetworks.swift
+      - Shared/TailnetServe.swift
+      - Shared/TaildropSend.swift
+      - App/UI/FilesViews.swift
     dependencies:
       - framework: Frameworks/Kyber.xcframework
         embed: false

@@ -172,7 +172,7 @@ final class BackupFileTests: XCTestCase {
             refreshSum(&d)
             let t = Date()
             XCTAssertEqual(failure(d), .damaged, h.why)
-            XCTAssertLessThan(Date().timeIntervalSince(t), 0.05, h.why)
+            XCTAssertLessThan(Date().timeIntervalSince(t), 0.05 * SpeedLimit.slower, h.why)
         }
         // The edges that are allowed: 128 MiB at one pass, and exactly twice the default's work.
         XCTAssertTrue(BackupFile.allowed(logN: 20, r: 1, p: 2))

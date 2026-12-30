@@ -79,6 +79,27 @@ nonisolated struct Sealed: Sendable {
     /// The key can be read right now. A file that won't open while this is false may be perfectly fine.
     var keyAvailable: Bool { key != nil }
 
+    /// The first account owns choices made before there was a record. Only advance it after all four are off.
+    func prepareSharing(_ uid: uid_t, account: String, stop: () throws -> Void) -> Bool {
+        let name = "sharing-\(uid)", next = Data(account.utf8)
+        do {
+            if try (open(name) ?? Data()) == next { return true }
+        } catch {
+            // An unreadable choice cannot authorize sharing.
+        }
+        do { try stop() } catch { return false }
+        return write(name, next)
+    }
+
+    func removeSharing(_ uid: uid_t, account: String?, stop: () throws -> Void) throws {
+        let name = "sharing-\(uid)"
+        // An erase owed by another account must leave the new choices alone. A record that can't be read may be this
+        // account's: sharing goes off and the record goes, and the erase is never held up by it.
+        if let account, let kept = try? open(name) ?? Data(), kept != Data(account.utf8) { return }
+        try stop()
+        guard write(name, nil) else { throw Fail("Could not remove sharing choice") }
+    }
+
     func read(_ name: String) -> Data? {
         guard let key, let blob = try? Data(contentsOf: dir.appending(path: name)) else { return nil }
         return try? AES.GCM.open(AES.GCM.SealedBox(combined: blob), using: key)
@@ -108,11 +129,15 @@ nonisolated struct Sealed: Sendable {
         (try? Data(contentsOf: dir.appending(path: name))) == snapshot.ciphertext
     }
 
-    /// Atomic replace with the file and directory synced before success is reported. Nil deletes.
+    /// Atomic replace with the file and directory synced before success is reported. Nil deletes: true once the file is
+    /// gone, also when there was none.
     @discardableResult
     func write(_ name: String, _ data: Data?) -> Bool {
         guard let data else {
-            return (try? FileManager.default.removeItem(at: dir.appending(path: name))) != nil
+            do { try FileManager.default.removeItem(at: dir.appending(path: name)) }
+            catch let e as CocoaError where e.code == .fileNoSuchFile {}
+            catch { return false }
+            return true
         }
         return write(name, data, committing: { rename in rename() })
     }
@@ -167,7 +192,7 @@ nonisolated struct Sealed: Sendable {
             #if UNBRAID_TESTS
             PublicationTestBoundary.hit(.beforeDirectorySync)
             #endif
-            if !syncDirectoryImpl() { Log.error("sealed: directory not synced", facts: name) }
+            if !syncDirectoryImpl() { Log.error("sealed: directory not synced", facts: name.hasPrefix("sharing-") ? "sharing" : name.hasPrefix("tailscale-") ? "tailscale" : name) }
             #if UNBRAID_TESTS
             PublicationTestBoundary.hit(.afterDirectorySync)
             #endif

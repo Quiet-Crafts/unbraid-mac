@@ -87,33 +87,31 @@ final class Importer {
     func commit(_ model: AppModel, target: String?) -> Bool {
         guard let prompt else { return false }
         func named(_ fallback: String) -> String {
-            let n = String(name.trimmingCharacters(in: .whitespacesAndNewlines).prefix(40))
+            let n = Manual.cleanName(name)
             return n.isEmpty ? fallback : n
         }
         do {
             let server: OwnServer
             let secrets: [String]
-            let weakness: String?
             switch prompt {
             case .wg(let text):
                 server = OwnServer(id: "", wg: try WgConf.parse(text, name: named("WireGuard")))
                 secrets = [text]
-                weakness = nil
             case .ovpn(let text):
                 let login = user.trimmingCharacters(in: .whitespacesAndNewlines)
                 let profile = try Manual.parseOvpn(text, name: named("OpenVPN"), username: login, password: pass)
                 server = OwnServer(id: "", ovpn: profile)
-                weakness = try Manual.weakness(profile)
                 secrets = [text, pass]
             case .ss:
                 var p = try Manual.parseSs(link.trimmingCharacters(in: .whitespacesAndNewlines))
                 p.name = named(p.name.isEmpty ? p.server : p.name)
                 server = OwnServer(id: "", ss: p)
                 secrets = [link]
-                weakness = Manual.weakness(p)
             }
-            if !confirmation.allows(weakness), let weakness {
-                promptError = "Weak security: \(weakness) Import anyway?"
+            let saved = refilling.flatMap { r in model.setup.servers.first { $0.id == r.id } }
+            let notice = Manual.importNotice(saved: saved, next: server)
+            if !confirmation.allows(notice), let notice {
+                promptError = "\(notice) Import anyway?"
                 return false
             }
             if let r = refilling {

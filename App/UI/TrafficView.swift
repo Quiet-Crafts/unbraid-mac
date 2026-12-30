@@ -142,19 +142,21 @@ struct TrafficView: View {
 
     private func tunnels(_ v: StatsView) -> some View {
         func speed(_ id: String) -> Int64 { v.tests[id]?.down ?? 0 }
+        func name(_ id: String) -> String {
+            if let t = v.tests[id], let ex = v.exits[id]?.forTest(t) { return ex.name }
+            return v.exits[id]?.name ?? model.setup.route(id)?.choiceName ?? id
+        }
         let ids = Set(model.vpn.tags.keys.map { StatsMath.idOf($0, setup: model.setup) }).union(v.tests.keys).union(v.byExit.map(\.exit)).filter { $0 != DIRECT }.sorted {
-            speed($0) != speed($1) ? speed($0) > speed($1) : (v.exits[$0]?.name ?? $0) < (v.exits[$1]?.name ?? $1)
+            speed($0) != speed($1) ? speed($0) > speed($1) : name($0) < name($1)
         }
         let markWidth = Slash.columnWidth(for: ids) { v.exits[$0]?.viaMark == true }
         return Card {
             Text("Route speeds").overline()
-            if ids.allSatisfy({ speed($0) == 0 }) {
-                Text("No speeds yet. Run a speed test.").foregroundStyle(Ink.dim)
-            }
+            if let note = StatsMath.speedsNote(ids.map(speed)) { Text(note).foregroundStyle(Ink.dim) }
             ForEach(ids, id: \.self) { id in
                 HStack(spacing: 12) {
                     RouteDot(color: v.exits[id]?.color ?? .gray, via: v.exits[id]?.viaMark == true, columnWidth: markWidth)
-                    Button(v.exits[id]?.name ?? model.setup.route(id)?.name ?? id) { detail = id }.buttonStyle(.plain)
+                    Button(name(id)) { detail = id }.buttonStyle(.plain)
                     Spacer()
                     VStack(alignment: .trailing, spacing: 8) {
                         if let t = v.tests[id] { Text("Test ↓\(Units.mbps(Double(t.down))) ↑\(Units.mbps(Double(t.up))) Mbps") }
@@ -162,7 +164,7 @@ struct TrafficView: View {
                     }
                     .font(.system(size: 12, design: .monospaced))
                     Button { detail = id } label: { Image(systemName: "info.circle").frame(width: 28, height: 28) }
-                        .buttonStyle(.quiet).help("Route Details").accessibilityLabel("Details for \(v.exits[id]?.name ?? id)")
+                        .buttonStyle(.quiet).help("Route Details").accessibilityLabel("Details for \(name(id))")
                 }
             }
             Text("Speed-test results: download (↓) and upload (↑).")
@@ -296,8 +298,9 @@ private struct ExitRow: View {
     let info: () -> Void
     private func laneLabel(_ name: String?, _ top: [AppBytes], _ rest: Int, _ restBytes: Int64) -> String {
         let apps = top.map { spoken($0.app, $0.bytes) }.joined(separator: ", ")
-        let more = rest == 0 ? "" : ", \(rest) other apps, \(Units.bytes(restBytes))"
-        return "Filter by \(name ?? "Route"), \(Units.bytes(bytes)). " + apps + more
+        let more = rest == 0 ? "" : ", \(StatsMath.otherApps(rest)), \(Units.bytes(restBytes))"
+        let test = v.tests[exit].map { "Speed test: \(Units.mbps(Double($0.down))) megabits per second down, \(Units.mbps(Double($0.up))) up. " } ?? ""
+        return "Filter by \(name ?? "Route"), \(Units.bytes(bytes)). " + test + apps + more
     }
 
     /// "3 apps", or "3 apps and 1 website" when websites with a route of their own sent data too.
@@ -409,16 +412,19 @@ private struct ExitDetail: View {
     }
 
     var body: some View {
-        let ex = v.exits[exit]
-        let top = servers.first?.name
         let test = v.tests[exit]
+        let ex = v.exits[exit].map { e in test.map { e.forTest($0) } ?? e }
+        let top = servers.first?.name
         SheetFrame(title: ex?.name ?? "Route", subtitle: [ex?.via, period.label].compactMap { $0?.isEmpty == false ? $0 : nil }.joined(separator: " · "), width: SheetWidth.form) {
             VStack(alignment: .leading, spacing: 16) {
                 Card {
                     Text("Speed test download").overline()
                     Figure(value: test.map { Units.mbps(Double($0.down)) } ?? "–", unit: "Mbps")
-                    Text("↑ \(test.map { Units.mbps(Double($0.up)) } ?? "–") Mbps upload")
+                    Text(test.map { "↑ \(Units.mbps(Double($0.up))) Mbps upload" } ?? StatsMath.noSoloTest)
                         .font(.system(size: 12)).foregroundStyle(Ink.dim)
+                    if let test, !test.server.isEmpty {
+                        Text(ex?.label(test.server) ?? test.server).font(.system(size: 12)).foregroundStyle(Ink.dim)
+                    }
                 }
                 Card {
                     Text("Servers · share of this route's data").overline()

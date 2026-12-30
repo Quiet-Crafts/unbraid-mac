@@ -3,7 +3,8 @@
 # Go modules are the ones actually linked into libbox, for the same build tags, and into the Kyber library.
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-SB=${WORK:-$HOME/Development/unbraid/mac-deps}/sing-box
+WORK=${WORK:-$HOME/Development/unbraid/mac-deps}
+SB=$WORK/sing-box
 TAGS=$(sed -n 's/.*-tags \([^ ]*\).*/\1/p' "$ROOT/tools/build-libbox.sh")
 export GOTOOLCHAIN=go1.26.12 GOFLAGS=-mod=mod GOWORK=off GOSUMDB=sum.golang.org \
   GOPROXY=https://proxy.golang.org,direct GONOSUMDB= GONOSUMCHECK= GOPRIVATE= GOINSECURE= GONOPROXY=
@@ -26,7 +27,10 @@ PKGS=$(mktemp); MOD=$(mktemp -d); trap 'rm -f "$PKGS"; rm -rf "$MOD"' EXIT
 # their place: those folders are gone once the build ends. The modules, their imports and their licences are the same
 # unpatched; the checkout isn't written.
 cp "$SB/go.mod" "$SB/go.sum" "$MOD/"
-for m in sing-openvpn sing-tun gvisor; do go mod edit -dropreplace github.com/sagernet/"$m" "$MOD/go.mod"; done
+for m in sing-openvpn sing-tun gvisor wireguard-go tailscale; do go mod edit -dropreplace github.com/sagernet/"$m" "$MOD/go.mod"; done
+# NetBird's client is not a download go.sum knows: its source is written again, as the build had it.
+"$ROOT/tools/netbird-source.sh" "$MOD/netbird" "$ROOT/tools" "$WORK"
+go mod edit -dropreplace github.com/netbirdio/wireguard-go -replace github.com/netbirdio/netbird="$MOD/netbird" "$MOD/go.mod"
 deps '{{.Dir}}' > "$PKGS" # folders of the packages actually linked
 {
   echo "=== unbraid"

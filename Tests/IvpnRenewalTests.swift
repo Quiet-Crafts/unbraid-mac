@@ -561,15 +561,24 @@ final class IvpnRenewalTests: XCTestCase {
                 spy.onSend = { _ in sent = try f.receiptBytes() }
                 await f.run(spy, expect: result)
                 XCTAssertNotNil(sent)
-                XCTAssertEqual(try f.receiptBytes(), sent)
+                // A sign-out postpones the same candidate: health rounds leave it, a connect still finishes it.
+                let signedOut = result == .accountProblem
+                if signedOut {
+                    let postponed = try XCTUnwrap(f.note())
+                    XCTAssertEqual(postponed.phase, .observed)
+                    XCTAssertEqual(try f.candidate(postponed).privateKey, Self.candidate.privateKey)
+                } else {
+                    XCTAssertEqual(try f.receiptBytes(), sent)
+                }
+                let left = try f.receiptBytes()
                 XCTAssertEqual(try f.accountBytes(), accounts)
                 let health = Spy([.noReply])
                 // As Android (IvpnTest.kt ~440): while the request isn't yet observed by the server, a health check replays
                 // the identical pending request; once observed it waits for the next connect. Nothing pending changes.
-                let replays = phase != .observed
+                let replays = !signedOut && phase != .observed
                 await f.run(health, trigger: .healthCheck, expect: replays ? .lostReply : .notDue)
                 XCTAssertEqual(health.requests.count, replays ? 1 : 0, "\(phase.map { "\($0)" } ?? "none") \(result)")
-                XCTAssertEqual(try f.receiptBytes(), sent)
+                XCTAssertEqual(try f.receiptBytes(), left)
                 await f.run(spy, expect: .installed)
                 XCTAssertEqual(spy.requests.count, 2)
                 XCTAssertEqual(spy.requests.first, spy.requests.last)

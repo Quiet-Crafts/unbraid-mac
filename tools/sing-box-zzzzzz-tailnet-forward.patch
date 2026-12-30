@@ -1,0 +1,2227 @@
+Changes to sing-box v1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-25:
+This Mac as an exit node, and as a subnet router, for the devices of its tailnet, off until the app opens a switch: one
+for the exit node (SetTailnetForwardAllowed), and one for each network in `advertise_routes` (SetTailnetForwardRoutes),
+which also says what Tailscale is offered now. While one is open, a connection or a lookup a peer sends through this Mac
+leaves straight for the network, beside the router (forward.go), when the engine offers this Mac and the destination may
+be reached: IPv4, never this Mac, another peer, or a private network that isn't shared. Everything else goes to the
+router as before. Closing a switch ends what it let through, on both sides, and nothing else. Who gets a peer's flow is
+decided in one place, flows.go, and is in place before Tailscale's stack starts. There is a limit on what is carried at a
+time, and a lookup of a peer never uses what this Mac remembers of its own.
+
+Tests: TestTailnetForwardRouteIsTheSmallestOpenOne, TestWatchTailnetForwardRoutes, TestForwardable,
+TestForwardTCPLeavesByTheDialer, TestForwardUDPLeavesByTheDialer, TestForwardWithinARoute,
+TestClosedSwitchGoesToTheRouter, TestClosingTheSwitchEndsTheFlows, TestClosingTheSwitchClosesTheServersSide,
+TestClosingTheSwitchEndsADial, TestForwardFlowsHaveALimit, TestForwardedLookupsEndSoon,
+TestForwardFlowThatIsOverDialsNothing, TestForwardOnlyTheNetworksThisMacIsOn, TestForwardEachNetworkHasItsOwnSwitch,
+TestForwardAnswersWithTheNetworksThisMacIsOn, TestOffersTheNetworksThisMacIsOn, TestOffersEndWithTheEndpoint,
+TestApprovedNetworks, TestForwardPeerDNSQuery, TestForwardLookupEndsWithTheSwitch,
+TestForwardPeerDNSAnswersOnlyPublicAddresses
+
+diff --git a/adapter/forward_gate.go b/adapter/forward_gate.go
+new file mode 100644
+index 0000000..b4a943c
+--- /dev/null
++++ b/adapter/forward_gate.go
+@@ -0,0 +1,148 @@
++package adapter
++
++import (
++	"context"
++	"net/netip"
++	"slices"
++	"sync"
++)
++
++// Unbraid: the process-wide tailnet forward switch, closed when the process starts. While it is open, the Tailscale
++// endpoint hands the flows and lookups of its peers straight to the network, instead of the router, for the addresses
++// and names it is told it may serve.
++var (
++	forwardAccess sync.Mutex
++	forwardCtx    context.Context
++	forwardCancel context.CancelFunc
++)
++
++// TailnetForwardContext: the context the flows opened by the switch live in, and whether it is open. Once the switch
++// is closed, the context it returned is already cancelled.
++func TailnetForwardContext() (context.Context, bool) {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	return forwardCtx, forwardCtx != nil
++}
++
++// SetTailnetForwardAllowed opens or closes the switch. Closing cancels the context of every flow open, and returns
++// only after that: nothing it admitted outlives it.
++func SetTailnetForwardAllowed(allowed bool) {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	if !allowed {
++		if forwardCancel != nil {
++			forwardCancel()
++			forwardCancel = nil
++			forwardCtx = nil
++		}
++		return
++	}
++	if forwardCtx != nil {
++		return
++	}
++	forwardCtx, forwardCancel = context.WithCancel(context.Background())
++}
++
++// Unbraid: the networks this Mac shares with its peers. The configuration names them (`advertise_routes`), and this tells
++// which of them this Mac is on now. Each is a switch of its own: one that is not told any more is closed, and what it
++// opened is ended, while the others keep theirs. All are closed when the process starts.
++type forwardRoute struct {
++	ctx    context.Context
++	cancel context.CancelFunc
++}
++
++var (
++	forwardRoutes         = make(map[netip.Prefix]forwardRoute)
++	forwardRoutesWatchers = make(map[chan struct{}]struct{})
++	forwardRoutesApproved []netip.Prefix
++)
++
++// SetTailnetForwardRoutes opens the switches of these networks and closes all others. It returns only after the contexts
++// of the closed ones are cancelled.
++func SetTailnetForwardRoutes(routes []netip.Prefix) {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	changed := false
++	for route, open := range forwardRoutes {
++		if !slices.Contains(routes, route) {
++			open.cancel()
++			delete(forwardRoutes, route)
++			changed = true
++		}
++	}
++	for _, route := range routes {
++		if _, open := forwardRoutes[route]; !open {
++			ctx, cancel := context.WithCancel(context.Background())
++			forwardRoutes[route] = forwardRoute{ctx, cancel}
++			changed = true
++		}
++	}
++	if !changed {
++		return
++	}
++	for watcher := range forwardRoutesWatchers {
++		select {
++		case watcher <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// TailnetForwardRoute: the smallest of these networks that is open and holds this address, and the context the flows it
++// opens live in.
++func TailnetForwardRoute(routes []netip.Prefix, address netip.Addr) (ctx context.Context, route netip.Prefix, open bool) {
++	if len(routes) == 0 {
++		return nil, netip.Prefix{}, false
++	}
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	for _, candidate := range routes {
++		if !candidate.Contains(address) || open && candidate.Bits() <= route.Bits() {
++			continue
++		}
++		if found, loaded := forwardRoutes[candidate]; loaded {
++			ctx, route, open = found.ctx, candidate, true
++		}
++	}
++	return ctx, route, open
++}
++
++// OpenTailnetForwardRoutes: those of these networks that are open.
++func OpenTailnetForwardRoutes(routes []netip.Prefix) []netip.Prefix {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	var opened []netip.Prefix
++	for _, route := range routes {
++		if _, open := forwardRoutes[route]; open {
++			opened = append(opened, route)
++		}
++	}
++	return opened
++}
++
++// WatchTailnetForwardRoutes: changed gets a value after the open networks changed, one for any number of changes nobody
++// has read yet.
++func WatchTailnetForwardRoutes() (changed <-chan struct{}, stop func()) {
++	watcher := make(chan struct{}, 1)
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	forwardRoutesWatchers[watcher] = struct{}{}
++	return watcher, func() {
++		forwardAccess.Lock()
++		defer forwardAccess.Unlock()
++		delete(forwardRoutesWatchers, watcher)
++	}
++}
++
++// SetTailnetApprovedRoutes keeps the networks Tailscale lets this Mac share, as of the last status.
++func SetTailnetApprovedRoutes(routes []netip.Prefix) {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	forwardRoutesApproved = slices.Clone(routes)
++}
++
++func TailnetApprovedRoutes() []netip.Prefix {
++	forwardAccess.Lock()
++	defer forwardAccess.Unlock()
++	return slices.Clone(forwardRoutesApproved)
++}
+diff --git a/adapter/forward_gate_test.go b/adapter/forward_gate_test.go
+new file mode 100644
+index 0000000..848baf7
+--- /dev/null
++++ b/adapter/forward_gate_test.go
+@@ -0,0 +1,66 @@
++package adapter
++
++import (
++	"net/netip"
++	"slices"
++	"testing"
++)
++
++// Of the open networks that hold an address, the smallest one's switch counts; a closed one never does.
++func TestTailnetForwardRouteIsTheSmallestOpenOne(t *testing.T) {
++	t.Cleanup(func() { SetTailnetForwardRoutes(nil) })
++	wide, narrow := netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("10.1.0.0/16")
++	address := netip.MustParseAddr("10.1.2.3")
++	both := []netip.Prefix{narrow, wide}
++	if _, _, open := TailnetForwardRoute(both, address); open {
++		t.Error("open before anything was told")
++	}
++	SetTailnetForwardRoutes(both)
++	ctx, route, open := TailnetForwardRoute([]netip.Prefix{wide, narrow}, address)
++	if !open || route != narrow || ctx.Err() != nil {
++		t.Error("not the smallest: ", route, open)
++	}
++	SetTailnetForwardRoutes([]netip.Prefix{wide})
++	if ctx.Err() == nil {
++		t.Error("the closed network's flows go on")
++	}
++	if ctx, route, open = TailnetForwardRoute(both, address); !open || route != wide || ctx.Err() != nil {
++		t.Error("not the open one: ", route, open)
++	}
++	if _, _, open = TailnetForwardRoute(both, netip.MustParseAddr("192.168.1.1")); open {
++		t.Error("open for an address in neither")
++	}
++	if opened := OpenTailnetForwardRoutes(both); !slices.Equal(opened, []netip.Prefix{wide}) {
++		t.Error("open: ", opened)
++	}
++}
++
++// Whoever watches hears of a change once, however many there were, and of nothing when nothing changed.
++func TestWatchTailnetForwardRoutes(t *testing.T) {
++	t.Cleanup(func() { SetTailnetForwardRoutes(nil) })
++	SetTailnetForwardRoutes(nil)
++	changed, stop := WatchTailnetForwardRoutes()
++	heard := func() bool {
++		select {
++		case <-changed:
++			return true
++		default:
++			return false
++		}
++	}
++	first, second := netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("192.168.1.0/24")
++	SetTailnetForwardRoutes([]netip.Prefix{first})
++	SetTailnetForwardRoutes([]netip.Prefix{first, second})
++	if !heard() || heard() {
++		t.Error("two changes were not told as one")
++	}
++	SetTailnetForwardRoutes([]netip.Prefix{second, first})
++	if heard() {
++		t.Error("told of a change without one")
++	}
++	stop()
++	SetTailnetForwardRoutes(nil)
++	if heard() {
++		t.Error("told after the end")
++	}
++}
+diff --git a/experimental/libbox/config.go b/experimental/libbox/config.go
+index 0b28a5e..6650816 100644
+--- a/experimental/libbox/config.go
++++ b/experimental/libbox/config.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"reflect"
+ 	"slices"
++	"strings"
+ 
+ 	box "github.com/sagernet/sing-box"
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -19,6 +20,7 @@ import (
+ 	tun "github.com/sagernet/sing-tun"
+ 	"github.com/sagernet/sing/common/control"
+ 	E "github.com/sagernet/sing/common/exceptions"
++	F "github.com/sagernet/sing/common/format"
+ 	"github.com/sagernet/sing/common/json"
+ 	"github.com/sagernet/sing/common/logger"
+ 	"github.com/sagernet/sing/common/x/list"
+@@ -51,6 +53,32 @@ func parseConfig(ctx context.Context, configContent string) (option.Options, err
+ // Unbraid: the app's Taildrop receive switch. Off takes effect at once, without a reload.
+ func SetTaildropReceiveAllowed(allowed bool) { adapter.SetTaildropReceiveAllowed(allowed) }
+ 
++// Unbraid: the app's tailnet forward switch: this Mac as an exit node and as a subnet router for its peers, off the
++// router. Off takes effect at once, and ends what it opened, without a reload.
++func SetTailnetForwardAllowed(allowed bool) { adapter.SetTailnetForwardAllowed(allowed) }
++
++// Unbraid: which of the networks in `advertise_routes` this Mac is on now, separated by commas. The others are closed, and
++// what they opened is ended, before this returns. None, or one that can't be read (false), closes them all.
++func SetTailnetForwardRoutes(routes string) bool {
++	var prefixes []netip.Prefix
++	for _, route := range strings.FieldsFunc(routes, func(r rune) bool { return r == ',' }) {
++		prefix, err := netip.ParsePrefix(route)
++		if err != nil || prefix != prefix.Masked() {
++			adapter.SetTailnetForwardRoutes(nil)
++			return false
++		}
++		prefixes = append(prefixes, prefix)
++	}
++	adapter.SetTailnetForwardRoutes(prefixes)
++	return true
++}
++
++// Unbraid: the networks in `advertise_routes` that Tailscale lets this Mac share, separated by commas, as of the last
++// status.
++func TailnetApprovedRoutes() string {
++	return strings.Join(F.MapToString(adapter.TailnetApprovedRoutes()), ",")
++}
++
+ func ParseConfig(configContent string) error {
+ 	_, err := parseConfig(baseContext(nil), configContent)
+ 	return err
+diff --git a/protocol/tailscale/endpoint.go b/protocol/tailscale/endpoint.go
+index 141d682..88f63bc 100644
+--- a/protocol/tailscale/endpoint.go
++++ b/protocol/tailscale/endpoint.go
+@@ -23,7 +23,6 @@ import (
+ 	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
+ 	"github.com/sagernet/gvisor/pkg/tcpip/header"
+ 	"github.com/sagernet/gvisor/pkg/tcpip/stack"
+-	"github.com/sagernet/gvisor/pkg/tcpip/transport/icmp"
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/endpoint"
+ 	"github.com/sagernet/sing-box/common/dialer"
+@@ -111,6 +110,7 @@ type Endpoint struct {
+ 	exitNodeAllowLANAccess     bool
+ 	advertiseRoutes            []netip.Prefix
+ 	advertiseExitNode          bool
++	offerAccess                sync.Mutex // from reading what is offered now until Tailscale has it
+ 	advertiseTags              []string
+ 	relayServerPort            *uint16
+ 	relayServerStaticEndpoints []netip.AddrPort
+@@ -133,6 +133,12 @@ type Endpoint struct {
+ 	inbound      bool
+ 	inboundHost  atomic.Pointer[inboundHost]
+ 	inboundSends sync.RWMutex // see sendInbound
++
++	// Unbraid: forwards go out by this dialer, made as the direct outbound makes one.
++	forwardDialer N.Dialer
++	forwardLoad   forwardLoad
++	// Unbraid: forwardOwn answers for the addresses of this Mac; nil looks them up.
++	forwardOwn func(netip.Addr) bool
+ }
+ 
+ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
+@@ -517,7 +523,17 @@ func (t *Endpoint) listenPacket(ctx context.Context, network string, address str
+ }
+ 
+ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+-	err := t.server.Start()
++	// Unbraid: forwards go out by a dialer of their own, as the direct outbound makes it (large UDP packets may be split on
++	// the way out). See flows.go.
++	var direct option.DialerOptions
++	direct.UDPFragmentDefault = true
++	var err error
++	t.forwardDialer, err = dialer.New(t.ctx, direct, false)
++	if err != nil {
++		return E.Cause(err, "create forward dialer")
++	}
++	flowsCloser := t.takeFlowsFromStart(t.ownAddress)
++	err = t.server.Start()
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -541,21 +557,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 			return nil
+ 		})
+ 	}
+-	fallbackTCPCloser := t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
+-		if t.ownAddress(dst.Addr()) {
+-			return nil, false
+-		}
+-		return func(conn net.Conn) {
+-			ctx := log.ContextWithNewID(t.ctx)
+-			source := M.SocksaddrFrom(src.Addr(), src.Port())
+-			destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
+-			t.NewConnectionEx(ctx, conn, source, destination, nil)
+-		}, true
+-	})
+-	scope.Add(func() error {
+-		fallbackTCPCloser()
+-		return nil
+-	})
++	scope.Add(flowsCloser)
+ 	localBackend := t.server.ExportLocalBackend()
+ 	scope.Add(func() error {
+ 		t.taildrop.close()
+@@ -574,55 +576,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 	t.wgEngine = wgEngine
+ 	t.prepareInbound(localBackend)
+ 
+-	ipStack := t.server.ExportNetstack().ExportIPStack()
+-	gErr := ipStack.SetSpoofing(tun.DefaultNIC, true)
+-	if gErr != nil {
+-		return gonet.TranslateNetstackError(gErr)
+-	}
+-	gErr = ipStack.SetPromiscuousMode(tun.DefaultNIC, true)
+-	if gErr != nil {
+-		return gonet.TranslateNetstackError(gErr)
+-	}
+-	icmpForwarder := tun.NewICMPForwarder(ipStack, t, t.logger)
+-	scope.Add(icmpForwarder.Close)
+-	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
+-	ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber6, icmpForwarder.HandlePacket)
+-	t.stack = ipStack
+-	netstack := t.server.ExportNetstack()
+-	if netstack != nil {
+-		previousTCP := netstack.GetTCPHandlerForFlow
+-		netstack.GetTCPHandlerForFlow = refuseOwn(t.ownAddress, previousTCP, func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
+-			if previousTCP != nil {
+-				handler, intercept = previousTCP(src, dst)
+-				if handler != nil || !intercept {
+-					return handler, intercept
+-				}
+-			}
+-			return func(conn net.Conn) {
+-				ctx := log.ContextWithNewID(t.ctx)
+-				source := M.SocksaddrFrom(src.Addr(), src.Port())
+-				destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
+-				t.NewConnectionEx(ctx, conn, source, destination, nil)
+-			}, true
+-		})
+-
+-		previousUDP := netstack.GetUDPHandlerForFlow
+-		netstack.GetUDPHandlerForFlow = refuseOwn(t.ownAddress, previousUDP, func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+-			if previousUDP != nil {
+-				handler, intercept = previousUDP(src, dst)
+-				if handler != nil || !intercept {
+-					return handler, intercept
+-				}
+-			}
+-			return func(conn nettype.ConnPacketConn) {
+-				ctx := log.ContextWithNewID(t.ctx)
+-				source := M.SocksaddrFrom(src.Addr(), src.Port())
+-				destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
+-				packetConn := bufio.NewUnbindPacketConnWithAddr(conn, destination)
+-				t.NewPacketConnectionEx(ctx, packetConn, source, destination, nil)
+-			}, true
+-		})
+-	}
++	t.stack = t.server.ExportNetstack().ExportIPStack()
+ 
+ 	sshEnabled := t.sshServerOptions != nil && t.sshServerOptions.Enabled
+ 	if sshEnabled {
+@@ -656,6 +610,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 		return err
+ 	}
+ 	go t.watchState(scope.Context())
++	t.startRoutes(scope)
+ 	t.started.Store(true)
+ 	scope.Add(t.stop)
+ 	return nil
+@@ -738,10 +693,12 @@ func (t *Endpoint) watchState(ctx context.Context) {
+ }
+ 
+ func (t *Endpoint) editPrefs(sshEnabled bool) error {
++	t.offerAccess.Lock()
++	defer t.offerAccess.Unlock()
+ 	perfs := &ipn.MaskedPrefs{
+ 		Prefs: ipn.Prefs{
+ 			RouteAll:        t.acceptRoutes,
+-			AdvertiseRoutes: t.advertiseRoutes,
++			AdvertiseRoutes: t.advertisedRoutes(),
+ 			RunSSH:          sshEnabled,
+ 		},
+ 		RouteAllSet:                   true,
+@@ -751,9 +708,6 @@ func (t *Endpoint) editPrefs(sshEnabled bool) error {
+ 		RelayServerPortSet:            true,
+ 		RelayServerStaticEndpointsSet: true,
+ 	}
+-	if t.advertiseExitNode {
+-		perfs.AdvertiseRoutes = append(perfs.AdvertiseRoutes, tsaddr.ExitRoutes()...)
+-	}
+ 	if t.relayServerPort != nil {
+ 		perfs.RelayServerPort = t.relayServerPort
+ 	}
+@@ -1185,6 +1139,14 @@ func (t *peerDNSQueryHandler) HandlePeerDNSQuery(ctx context.Context, query []by
+ 			return dns.FixedResponseStatus(&message, mDNS.RcodeRefused).Pack()
+ 		}
+ 	}
++	// Unbraid: a public name is answered from the network itself while the switch is open and this Mac is an exit node.
++	forwarded, handled, err := (*Endpoint)(t).forwardQuery(ctx, &message)
++	if handled {
++		if err != nil {
++			t.logger.ErrorContext(ctx, E.Cause(err, "forward peer DNS query"))
++		}
++		return forwarded, err
++	}
+ 	var metadata adapter.InboundContext
+ 	metadata.Inbound = t.Tag()
+ 	metadata.InboundType = t.Type()
+diff --git a/protocol/tailscale/flows.go b/protocol/tailscale/flows.go
+new file mode 100644
+index 0000000..66ee317
+--- /dev/null
++++ b/protocol/tailscale/flows.go
+@@ -0,0 +1,104 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"net"
++	"net/netip"
++
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/transport/icmp"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	"github.com/sagernet/tailscale/types/nettype"
++	"github.com/sagernet/tailscale/wgengine/netstack"
++)
++
++// Unbraid: who gets a flow a peer makes. tsnet's listeners come first, for this device's own addresses only. Every
++// other flow is forwarded when this Mac may do that (forward.go), and the router's otherwise. In one place, so the tests
++// install exactly what the endpoint does. own says which addresses are this device's.
++
++// fallbackTCP is tsnet's last handler. tsnet asks it for every TCP flow without a listener, before takeFlows' own.
++func (t *Endpoint) fallbackTCP(own func(netip.Addr) bool) func(src, dst netip.AddrPort) (func(net.Conn), bool) {
++	return func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
++		if own(dst.Addr()) {
++			return nil, false
++		}
++		return t.takeTCP(src, dst), true
++	}
++}
++
++// takeFlowsFromStart puts everything that takes a peer's flow or ping in place before Tailscale's stack starts: a peer's
++// packet can come the moment it does. The stack takes packets to every address, and answers from it. A forwarded ping is
++// answered only for the addresses this Mac may forward; the others are refused by the rule, as the other packets are.
++// What it returns is for the end of the server.
++func (t *Endpoint) takeFlowsFromStart(own func(netip.Addr) bool) func() error {
++	var icmpForwarder *tun.ICMPForwarder
++	t.server.PrepareNetstack = func(stack *netstack.Impl) error {
++		ipStack := stack.ExportIPStack()
++		if gErr := ipStack.SetSpoofing(tun.DefaultNIC, true); gErr != nil {
++			return gonet.TranslateNetstackError(gErr)
++		}
++		if gErr := ipStack.SetPromiscuousMode(tun.DefaultNIC, true); gErr != nil {
++			return gonet.TranslateNetstackError(gErr)
++		}
++		icmpForwarder = tun.NewICMPForwarder(ipStack, t, t.logger)
++		ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber4, icmpForwarder.HandlePacket)
++		ipStack.SetTransportProtocolHandler(icmp.ProtocolNumber6, icmpForwarder.HandlePacket)
++		stack.ForwardPingAllowed = t.forwardPingAllowed
++		t.takeFlows(stack, own)
++		return nil
++	}
++	fallbackTCPCloser := t.server.RegisterFallbackTCPHandler(t.fallbackTCP(own))
++	return func() error {
++		fallbackTCPCloser()
++		if icmpForwarder == nil {
++			return nil
++		}
++		return icmpForwarder.Close()
++	}
++}
++
++func (t *Endpoint) takeFlows(stack *netstack.Impl, own func(netip.Addr) bool) {
++	listenersTCP := stack.GetTCPHandlerForFlow
++	stack.GetTCPHandlerForFlow = refuseOwn(own, listenersTCP, func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
++		if listenersTCP != nil {
++			handler, intercept = listenersTCP(src, dst)
++			if handler != nil || !intercept {
++				return handler, intercept
++			}
++		}
++		return t.takeTCP(src, dst), true
++	})
++	listenersUDP := stack.GetUDPHandlerForFlow
++	stack.GetUDPHandlerForFlow = refuseOwn(own, listenersUDP, func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
++		if listenersUDP != nil {
++			handler, intercept = listenersUDP(src, dst)
++			if handler != nil || !intercept {
++				return handler, intercept
++			}
++		}
++		return t.takeUDP(src, dst), true
++	})
++}
++
++func (t *Endpoint) takeTCP(src, dst netip.AddrPort) func(net.Conn) {
++	return func(conn net.Conn) {
++		ctx := log.ContextWithNewID(t.ctx)
++		if !t.forwardConnection(ctx, conn, src, dst) {
++			t.NewConnectionEx(ctx, conn, M.SocksaddrFromNetIP(src), M.SocksaddrFromNetIP(dst), nil)
++		}
++	}
++}
++
++func (t *Endpoint) takeUDP(src, dst netip.AddrPort) func(nettype.ConnPacketConn) {
++	return func(conn nettype.ConnPacketConn) {
++		ctx := log.ContextWithNewID(t.ctx)
++		if !t.forwardPacketConnection(ctx, conn, src, dst) {
++			source, destination := M.SocksaddrFromNetIP(src), M.SocksaddrFromNetIP(dst)
++			t.NewPacketConnectionEx(ctx, bufio.NewUnbindPacketConnWithAddr(conn, destination), source, destination, nil)
++		}
++	}
++}
+diff --git a/protocol/tailscale/forward.go b/protocol/tailscale/forward.go
+new file mode 100644
+index 0000000..311b28f
+--- /dev/null
++++ b/protocol/tailscale/forward.go
+@@ -0,0 +1,413 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"io"
++	"net"
++	"net/netip"
++	"slices"
++	"strings"
++	"sync"
++	"sync/atomic"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/dns"
++	"github.com/sagernet/sing/common"
++	"github.com/sagernet/sing/common/bufio"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/ipn/ipnstate"
++	"github.com/sagernet/tailscale/net/tsaddr"
++	"github.com/sagernet/tailscale/types/nettype"
++	"github.com/sagernet/tailscale/types/views"
++
++	mDNS "github.com/miekg/dns"
++)
++
++// Unbraid: this Mac as an exit node and as a subnet router for its peers, without the router: while the switch is
++// open, the flows and lookups a peer sends to an address this Mac may reach leave straight for the network. Everything
++// else is the router's, as before.
++
++const forwardDNSTransport = "local"
++
++// What one engine carries for its peers at a time, all of them together. Above it a flow is closed and a lookup refused:
++// a peer can't take what this process may open away from this Mac's own connections. Variables for the tests.
++var (
++	forwardMaxFlows   int64 = 2048
++	forwardMaxLookups int64 = 128
++)
++
++// forwardLoad is what is carried now.
++type forwardLoad struct {
++	flows, lookups atomic.Int64
++}
++
++var (
++	// Ranges no flow of a peer leaves this Mac for: nothing there is a network this Mac may reach for it.
++	forwardRefused = forwardPrefixes("0.0.0.0/8", "127.0.0.0/8", "169.254.0.0/16", "100.64.0.0/10",
++		"192.0.0.0/24", "198.18.0.0/15", "172.19.0.0/30", "224.0.0.0/4", "240.0.0.0/4")
++	// The home networks: a route opens one, the exit node alone does not.
++	forwardPrivate = forwardPrefixes("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
++	// Names only the networks here can answer, and the reverse zones of their addresses.
++	forwardRefusedDNS = []string{"local", "lan", "home.arpa", "fritz.box", "localhost", "internal", "ts.net", "in-addr.arpa", "ip6.arpa"}
++)
++
++func forwardPrefixes(prefixes ...string) []netip.Prefix {
++	list := make([]netip.Prefix, 0, len(prefixes))
++	for _, prefix := range prefixes {
++		list = append(list, netip.MustParsePrefix(prefix))
++	}
++	return list
++}
++
++// forwardable: whether a flow to destination may leave this Mac directly. IPv4 only: 4via6 addresses stay the router's,
++// and so do 4-in-6 ones, except that Tailscale's stack hands a TCP flow to one over as the plain address, which is then
++// judged as that. own says which addresses are this Mac's.
++func forwardable(destination netip.Addr, exitNode bool, routes []netip.Prefix, own func(netip.Addr) bool) bool {
++	if !destination.Is4() {
++		return false
++	}
++	for _, refused := range forwardRefused {
++		if refused.Contains(destination) {
++			return false
++		}
++	}
++	if own(destination) {
++		return false
++	}
++	for _, route := range routes {
++		if route.Contains(destination) {
++			return true
++		}
++	}
++	for _, private := range forwardPrivate {
++		if private.Contains(destination) {
++			return false
++		}
++	}
++	return exitNode
++}
++
++// forwardOwnAddress: an address of this Mac, Tailscale's own or one of its interfaces as they are now. A flow is never
++// forwarded to one of them.
++func (t *Endpoint) forwardOwnAddress(address netip.Addr) bool {
++	if t.forwardOwn != nil {
++		return t.forwardOwn(address)
++	}
++	if t.ownAddress(address) {
++		return true
++	}
++	interfaceAddresses, err := net.InterfaceAddrs()
++	if err != nil {
++		return true
++	}
++	for _, interfaceAddress := range interfaceAddresses {
++		prefix, err := netip.ParsePrefix(interfaceAddress.String())
++		if err == nil && prefix.Addr().Unmap() == address {
++			return true
++		}
++	}
++	return false
++}
++
++// forwardAllowed: the context of the switch that lets this destination be forwarded, if one does: that of the shared
++// network it is in, or the exit node's.
++func (t *Endpoint) forwardAllowed(destination netip.Addr) (context.Context, bool) {
++	forwardContext, route, open := adapter.TailnetForwardRoute(t.advertiseRoutes, destination)
++	var routes []netip.Prefix
++	if open {
++		routes = []netip.Prefix{route}
++	} else if forwardContext, open = adapter.TailnetForwardContext(); !open {
++		return nil, false
++	}
++	if !forwardable(destination, t.advertiseExitNode, routes, t.forwardOwnAddress) {
++		return nil, false
++	}
++	return forwardContext, true
++}
++
++// forwardFlow is the dialer of one forwarded flow. The flow's context ends with the switch at the latest, and with it a
++// dial that is still going on and the connection that was dialed: the copies alone would keep a server's side open for as
++// long as the server does.
++type forwardFlow struct {
++	N.Dialer
++	context context.Context
++}
++
++func (f forwardFlow) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	// Over already: nothing leaves any more, not even the first packet of a UDP flow.
++	if err := f.context.Err(); err != nil {
++		return nil, err
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	defer context.AfterFunc(f.context, cancel)()
++	conn, err := f.Dialer.DialContext(ctx, network, destination)
++	if err != nil {
++		return nil, err
++	}
++	context.AfterFunc(f.context, func() { conn.Close() })
++	return conn, nil
++}
++
++// beginForward opens a flow for conn, a peer's side of it; the caller calls end when the flow is over. A false answer:
++// as many flows are open as may be, and conn is closed.
++func (t *Endpoint) beginForward(forwardContext context.Context, conn io.Closer) (flow forwardFlow, end N.CloseHandlerFunc, loaded bool) {
++	if t.forwardLoad.flows.Add(1) > forwardMaxFlows {
++		t.forwardLoad.flows.Add(-1)
++		conn.Close()
++		return forwardFlow{}, nil, false
++	}
++	flowContext, cancel := context.WithCancel(forwardContext)
++	context.AfterFunc(flowContext, func() { conn.Close() })
++	over := sync.OnceFunc(func() {
++		cancel()
++		t.forwardLoad.flows.Add(-1)
++	})
++	return forwardFlow{t.forwardDialer, flowContext}, func(error) { over() }, true
++}
++
++// forwardConnection: hands a peer's TCP flow to the network. A false answer leaves it to the router.
++func (t *Endpoint) forwardConnection(ctx context.Context, conn net.Conn, source, destination netip.AddrPort) bool {
++	forwardContext, open := t.forwardAllowed(destination.Addr())
++	if !open {
++		return false
++	}
++	flow, end, loaded := t.beginForward(forwardContext, conn)
++	if !loaded {
++		return true
++	}
++	t.logger.InfoContext(ctx, "forward connection from ", M.SocksaddrFromNetIP(source), " to ", M.SocksaddrFromNetIP(destination))
++	service.FromContext[adapter.ConnectionManager](t.ctx).NewConnection(ctx, flow, conn, t.forwardMetadata(source, destination), end)
++	return true
++}
++
++// forwardPacketConnection: hands a peer's UDP flow to the network, connected to that one destination.
++func (t *Endpoint) forwardPacketConnection(ctx context.Context, conn nettype.ConnPacketConn, source, destination netip.AddrPort) bool {
++	forwardContext, open := t.forwardAllowed(destination.Addr())
++	if !open {
++		return false
++	}
++	flow, end, loaded := t.beginForward(forwardContext, conn)
++	if !loaded {
++		return true
++	}
++	t.logger.InfoContext(ctx, "forward packet connection from ", M.SocksaddrFromNetIP(source), " to ", M.SocksaddrFromNetIP(destination))
++	metadata := t.forwardMetadata(source, destination)
++	metadata.UDPConnect = true
++	metadata.UDPTimeout = t.forwardUDPTimeout(destination.Port())
++	packetConn := bufio.NewUnbindPacketConnWithAddr(conn, M.SocksaddrFromNetIP(destination))
++	service.FromContext[adapter.ConnectionManager](t.ctx).NewPacketConnection(ctx, flow, packetConn, metadata, end)
++	return true
++}
++
++// forwardUDPTimeout: how long a silent UDP flow is kept. A lookup is over in seconds, as for this Mac's own.
++func (t *Endpoint) forwardUDPTimeout(port uint16) time.Duration {
++	if timeout, loaded := C.ProtocolTimeouts[C.PortProtocols[port]]; loaded {
++		return timeout
++	}
++	return t.udpTimeout
++}
++
++func (t *Endpoint) forwardMetadata(source, destination netip.AddrPort) adapter.InboundContext {
++	var metadata adapter.InboundContext
++	metadata.Inbound = t.Tag()
++	metadata.InboundType = t.Type()
++	metadata.Source = M.SocksaddrFromNetIP(source)
++	metadata.Destination = M.SocksaddrFromNetIP(destination)
++	return metadata
++}
++
++// forwardQuery answers a peer's lookup from the network itself, when the switch is open, this Mac is an exit node and
++// the name is a public one. handled is false for every other case: the DNS rules answer those, as before.
++func (t *Endpoint) forwardQuery(ctx context.Context, message *mDNS.Msg) (response []byte, handled bool, err error) {
++	if !t.advertiseExitNode {
++		return nil, false, nil
++	}
++	forwardContext, open := adapter.TailnetForwardContext()
++	if !open {
++		return nil, false, nil
++	}
++	// A lookup still running ends with the switch too.
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	defer context.AfterFunc(forwardContext, cancel)()
++	if !t.forwardableQuestion(message) {
++		return forwardRefusedDNSResponse(message)
++	}
++	defer t.forwardLoad.lookups.Add(-1)
++	if t.forwardLoad.lookups.Add(1) > forwardMaxLookups {
++		return forwardRefusedDNSResponse(message)
++	}
++	transportManager := service.FromContext[adapter.DNSTransportManager](t.ctx)
++	if transportManager == nil {
++		return forwardRefusedDNSResponse(message)
++	}
++	transport, loaded := transportManager.Transport(forwardDNSTransport)
++	if !loaded || transport == nil {
++		return forwardRefusedDNSResponse(message)
++	}
++	// Never what this Mac remembers of its own lookups: a peer could read from it, and push it out.
++	answer, err := t.dnsRouter.Exchange(ctx, message, adapter.DNSQueryOptions{
++		Transport:              transport,
++		Strategy:               C.DomainStrategyIPv4Only,
++		DisableCache:           true,
++		DisableOptimisticCache: true,
++		DisableReverseMapping:  true,
++	})
++	if err != nil {
++		return nil, true, err
++	}
++	told := answer.Copy()
++	if !t.forwardableAnswer(told) {
++		return forwardRefusedDNSResponse(message)
++	}
++	told.Compress = true
++	packed, err := told.Pack()
++	return packed, true, err
++}
++
++// forwardableAnswer: every address the answer gives is one a flow of a peer may leave for. It takes out what an answer is
++// complete without: the address hints that are not, and the other sections but for the SOA that times a "no such name".
++func (t *Endpoint) forwardableAnswer(response *mDNS.Msg) bool {
++	routes := adapter.OpenTailnetForwardRoutes(t.advertiseRoutes)
++	refused := func(address net.IP) bool {
++		destination, loaded := netip.AddrFromSlice(address)
++		return !loaded || !forwardable(destination.Unmap(), t.advertiseExitNode, routes, t.forwardOwnAddress)
++	}
++	refusedHint := func(value mDNS.SVCBKeyValue) bool {
++		switch hint := value.(type) {
++		case *mDNS.SVCBIPv4Hint:
++			return slices.ContainsFunc(hint.Hint, refused)
++		case *mDNS.SVCBIPv6Hint:
++			return true
++		}
++		return false
++	}
++	for _, record := range response.Answer {
++		switch record := record.(type) {
++		case *mDNS.A:
++			if refused(record.A) {
++				return false
++			}
++		case *mDNS.AAAA:
++			return false
++		case *mDNS.HTTPS:
++			record.Value = slices.DeleteFunc(record.Value, refusedHint)
++		case *mDNS.SVCB:
++			record.Value = slices.DeleteFunc(record.Value, refusedHint)
++		}
++	}
++	response.Ns = slices.DeleteFunc(response.Ns, func(record mDNS.RR) bool { return record.Header().Rrtype != mDNS.TypeSOA })
++	response.Extra = nil
++	return true
++}
++
++// forwardableQuestion: one question, class IN, not for everything there is on a name, and a name no network here answers.
++func (t *Endpoint) forwardableQuestion(message *mDNS.Msg) bool {
++	if len(message.Question) != 1 {
++		return false
++	}
++	question := message.Question[0]
++	if question.Qclass != mDNS.ClassINET || question.Qtype == mDNS.TypeANY {
++		return false
++	}
++	name := strings.TrimSuffix(mDNS.CanonicalName(question.Name), ".")
++	if !strings.Contains(name, ".") {
++		return false
++	}
++	suffixes := forwardRefusedDNS
++	if domains := t.domains.Load(); domains != nil {
++		suffixes = append(slices.Clone(suffixes), domains.searchDomains...)
++	}
++	for _, suffix := range suffixes {
++		suffix = strings.TrimSuffix(suffix, ".")
++		if name == suffix || strings.HasSuffix(name, "."+suffix) {
++			return false
++		}
++	}
++	return true
++}
++
++// forwardRefusedDNSResponse: the peer is told nothing for this name.
++func forwardRefusedDNSResponse(message *mDNS.Msg) ([]byte, bool, error) {
++	packed, err := dns.FixedResponseStatus(message, mDNS.RcodeRefused).Pack()
++	return packed, true, err
++}
++
++// forwardPingAllowed: a ping to a forwarded address is answered from this process only when that address may be
++// forwarded. Any other ping goes on to the engine's own stack.
++func (t *Endpoint) forwardPingAllowed(destination netip.Addr) bool {
++	_, open := t.forwardAllowed(destination)
++	return open
++}
++
++// advertisedRoutes: what this Mac offers its peers now: the networks to share it is on, and the exit node.
++func (t *Endpoint) advertisedRoutes() []netip.Prefix {
++	routes := adapter.OpenTailnetForwardRoutes(t.advertiseRoutes)
++	if t.advertiseExitNode {
++		routes = append(routes, tsaddr.ExitRoutes()...)
++	}
++	return routes
++}
++
++// approvedRoutes: those of the networks to share that Tailscale lets this Mac share.
++func (t *Endpoint) approvedRoutes(self *ipnstate.PeerStatus) []netip.Prefix {
++	if self == nil || self.AllowedIPs == nil {
++		return nil
++	}
++	return common.Filter(t.advertiseRoutes, func(route netip.Prefix) bool {
++		return views.SliceContains(*self.AllowedIPs, route)
++	})
++}
++
++// startRoutes offers the networks this Mac is on, each time they change, for as long as scope lasts.
++func (t *Endpoint) startRoutes(scope *adapter.Scope) {
++	if len(t.advertiseRoutes) == 0 {
++		return
++	}
++	ctx, cancel := context.WithCancel(scope.Context())
++	over := make(chan struct{})
++	go func() {
++		defer close(over)
++		t.watchRoutes(ctx)
++	}()
++	// Before the server's own end: nothing changes the preferences of a server that is gone.
++	scope.Add(func() error {
++		cancel()
++		<-over
++		adapter.SetTailnetApprovedRoutes(nil)
++		return nil
++	})
++}
++
++// watchRoutes offers them once more at first: they may have changed since the preferences were set at the start.
++func (t *Endpoint) watchRoutes(ctx context.Context) {
++	changed, stop := adapter.WatchTailnetForwardRoutes()
++	defer stop()
++	for ctx.Err() == nil {
++		if err := t.editRoutes(); err != nil {
++			t.logger.Error("offer the shared networks: ", err)
++		}
++		select {
++		case <-ctx.Done():
++		case <-changed:
++		}
++	}
++}
++
++func (t *Endpoint) editRoutes() error {
++	t.offerAccess.Lock()
++	defer t.offerAccess.Unlock()
++	_, err := t.server.ExportLocalBackend().EditPrefs(&ipn.MaskedPrefs{
++		Prefs:              ipn.Prefs{AdvertiseRoutes: t.advertisedRoutes()},
++		AdvertiseRoutesSet: true,
++	})
++	return err
++}
+diff --git a/protocol/tailscale/forward_test.go b/protocol/tailscale/forward_test.go
+new file mode 100644
+index 0000000..0592132
+--- /dev/null
++++ b/protocol/tailscale/forward_test.go
+@@ -0,0 +1,1184 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"errors"
++	"io"
++	"net"
++	"net/netip"
++	"os"
++	"runtime"
++	"slices"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/route"
++	"github.com/sagernet/sing-tun"
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++	"github.com/sagernet/sing/service"
++	"github.com/sagernet/tailscale/ipn/ipnstate"
++	"github.com/sagernet/tailscale/ipn/store/mem"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsnet"
++	tsLogger "github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/types/views"
++
++	mDNS "github.com/miekg/dns"
++)
++
++var (
++	// forwardPublic is a public address, which only the exit node opens; forwardHost is one behind this Mac.
++	forwardPublic = netip.MustParseAddrPort("192.0.2.7:80")
++	forwardHost   = netip.MustParseAddrPort("192.168.50.9:80")
++	forwardHosts  = netip.MustParsePrefix("192.168.50.0/24")
++	// forwardAddresses are the addresses the stack holds: the last two stand in for the destinations behind this Mac,
++	// so that a flow to them is a flow a peer makes.
++	forwardAddresses = []netip.Addr{
++		netip.MustParseAddr("100.64.0.1"),
++		netip.MustParseAddr("fd7a:115c:a1e0::1"),
++		forwardPublic.Addr(),
++		forwardHost.Addr(),
++	}
++)
++
++// Every place a flow to it may not leave this Mac, and the two that open one: a route, and the exit node.
++func TestForwardable(t *testing.T) {
++	own := func(address netip.Addr) bool {
++		return address == netip.MustParseAddr("192.168.1.5") || address == netip.MustParseAddr("203.0.113.9")
++	}
++	routes := []netip.Prefix{netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("10.20.0.0/16")}
++	for _, testCase := range []struct {
++		address  string
++		exitNode bool
++		routes   []netip.Prefix
++		mayLeave bool
++	}{
++		{address: "0.0.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "127.0.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "127.1.2.3", exitNode: true, routes: routes, mayLeave: false},
++		{address: "169.254.1.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "100.64.0.2", exitNode: true, routes: routes, mayLeave: false},
++		{address: "100.127.255.254", exitNode: true, routes: routes, mayLeave: false},
++		{address: "192.0.0.5", exitNode: true, routes: routes, mayLeave: false},
++		{address: "198.18.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "198.19.255.254", exitNode: true, routes: routes, mayLeave: false},
++		{address: "172.19.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "172.19.0.2", exitNode: true, routes: routes, mayLeave: false},
++		{address: "224.0.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "240.0.0.1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "255.255.255.255", exitNode: true, routes: routes, mayLeave: false},
++		{address: "::", exitNode: true, routes: routes, mayLeave: false},
++		{address: "::1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "fd7a:115c:a1e0::1", exitNode: true, routes: routes, mayLeave: false},
++		{address: "2001:db8::7", exitNode: true, routes: []netip.Prefix{netip.MustParsePrefix("2001:db8::/32")}, mayLeave: false},
++		{address: "::ffff:192.0.2.7", exitNode: true, routes: routes, mayLeave: false},
++		{address: "::ffff:8.8.8.8", exitNode: true, routes: routes, mayLeave: false},
++		// An address of this Mac, inside a route and beside the exit node.
++		{address: "192.168.1.5", exitNode: true, routes: routes, mayLeave: false},
++		{address: "203.0.113.9", exitNode: true, routes: routes, mayLeave: false},
++		// Inside a route.
++		{address: "192.168.3.4", routes: routes, mayLeave: true},
++		{address: "10.20.0.9", exitNode: true, routes: routes, mayLeave: true},
++		// Private, outside every route: the exit node does not open the home networks.
++		{address: "10.1.0.9", exitNode: true, routes: routes, mayLeave: false},
++		{address: "172.16.5.5", exitNode: true, routes: routes, mayLeave: false},
++		{address: "192.168.9.9", exitNode: true, routes: nil, mayLeave: false},
++		// Elsewhere: only the exit node opens it.
++		{address: "8.8.8.8", exitNode: true, routes: routes, mayLeave: true},
++		{address: "8.8.8.8", routes: routes, mayLeave: false},
++		{address: "1.1.1.1", exitNode: true, mayLeave: true},
++		{address: "192.168.3.4", mayLeave: false},
++	} {
++		if mayLeave := forwardable(netip.MustParseAddr(testCase.address), testCase.exitNode, testCase.routes, own); mayLeave != testCase.mayLeave {
++			t.Errorf("%s (exit node %v, %d routes): may leave %v, wanted %v", testCase.address, testCase.exitNode, len(testCase.routes), mayLeave, testCase.mayLeave)
++		}
++	}
++}
++
++// forwardDialer is the direct dialer with a server behind it on loopback, whatever destination it is asked for.
++type forwardDialer struct {
++	tcp    netip.AddrPort
++	udp    netip.AddrPort
++	access sync.Mutex
++	asked  []netip.AddrPort
++	opened []*forwardDialedConn
++	// waiting, when set, is told of each dial, which then lasts until its context ends; gaveUp is told of that end.
++	waiting, gaveUp chan struct{}
++}
++
++// forwardDialedConn says when it is closed, so that a flow the switch ends is not left open.
++type forwardDialedConn struct {
++	net.Conn
++	closed chan struct{}
++	once   sync.Once
++}
++
++func (c *forwardDialedConn) Close() error {
++	c.once.Do(func() { close(c.closed) })
++	return c.Conn.Close()
++}
++
++// CloseWrite is there on every connection the real dialer opens.
++func (c *forwardDialedConn) CloseWrite() error {
++	if conn, isTCP := c.Conn.(*net.TCPConn); isTCP {
++		return conn.CloseWrite()
++	}
++	return nil
++}
++
++func (d *forwardDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	if d.waiting != nil {
++		d.waiting <- struct{}{}
++		<-ctx.Done()
++		d.gaveUp <- struct{}{}
++		return nil, ctx.Err()
++	}
++	address := d.tcp
++	if N.NetworkName(network) == N.NetworkUDP {
++		address = d.udp
++	}
++	conn, err := new(net.Dialer).DialContext(ctx, string(N.NetworkName(network)), address.String())
++	if err != nil {
++		return nil, err
++	}
++	dialed := &forwardDialedConn{Conn: conn, closed: make(chan struct{})}
++	d.access.Lock()
++	d.asked = append(d.asked, destination.AddrPort())
++	d.opened = append(d.opened, dialed)
++	d.access.Unlock()
++	return dialed, nil
++}
++
++func (d *forwardDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
++	return nil, errors.New("no listening")
++}
++
++func (d *forwardDialer) askedFor() []netip.AddrPort {
++	d.access.Lock()
++	defer d.access.Unlock()
++	return append([]netip.AddrPort(nil), d.asked...)
++}
++
++func (d *forwardDialer) connections() []*forwardDialedConn {
++	d.access.Lock()
++	defer d.access.Unlock()
++	return append([]*forwardDialedConn(nil), d.opened...)
++}
++
++// forwardRouter is the router of the app: it refuses every flow that reaches it, and says which one it was.
++type forwardRouter struct {
++	adapter.Router
++	routed chan netip.AddrPort
++}
++
++func (r *forwardRouter) RouteConnectionEx(_ context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.refuse(conn, metadata, onClose)
++}
++
++func (r *forwardRouter) RoutePacketConnectionEx(_ context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.refuse(conn, metadata, onClose)
++}
++
++func (r *forwardRouter) refuse(conn io.Closer, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) {
++	r.routed <- metadata.Destination.AddrPort()
++	conn.Close()
++	if onClose != nil {
++		onClose(net.ErrClosed)
++	}
++}
++
++// forwardRig is Tailscale's stack with the forward handlers in place, as the endpoint puts them there, and a server
++// behind the dialer on loopback.
++type forwardRig struct {
++	*testing.T
++	server   *tsnet.Server
++	endpoint *Endpoint
++	dialer   *forwardDialer
++	routed   chan netip.AddrPort
++}
++
++func newForwardRig(t *testing.T, exitNode bool, routes []netip.Prefix) *forwardRig {
++	t.Helper()
++	dialer := newForwardDialer(t)
++	server := &tsnet.Server{
++		Dir: t.TempDir(), Store: new(mem.Store), Ephemeral: true, Hostname: "engine", ControlURL: "http://127.0.0.1:1",
++		Dialer: noNetwork{}, Logf: tsLogger.Discard, UserLogf: tsLogger.Discard,
++	}
++	manager := route.NewConnectionManager(t.Context(), log.NewNOPFactory().Logger())
++	router := &forwardRouter{routed: make(chan netip.AddrPort, 8)}
++	ep := &Endpoint{
++		Adapter:           endpoint.NewAdapter(C.TypeTailscale, "tailscale", []string{N.NetworkTCP, N.NetworkUDP}, nil),
++		ctx:               service.ContextWith[adapter.ConnectionManager](t.Context(), manager),
++		router:            router,
++		logger:            log.NewNOPFactory().NewLogger("forward"),
++		server:            server,
++		advertiseExitNode: exitNode,
++		advertiseRoutes:   routes,
++		udpTimeout:        5 * time.Second,
++		forwardDialer:     dialer,
++		// These tests stand in for the flow a peer makes, so no destination is an address of this Mac.
++		forwardOwn: func(netip.Addr) bool { return false },
++	}
++	own := func(address netip.Addr) bool { return address == forwardAddresses[0] || address == forwardAddresses[1] }
++	done := ep.takeFlowsFromStart(own)
++	t.Cleanup(func() { _ = done() })
++	if err := server.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = server.Close() })
++	var prefixes []netip.Prefix
++	for _, address := range forwardAddresses {
++		prefixes = append(prefixes, netip.PrefixFrom(address, address.BitLen()))
++	}
++	server.ExportNetstack().UpdateNetstackIPs(&netmap.NetworkMap{SelfNode: (&tailcfg.Node{Addresses: prefixes}).View()})
++	return &forwardRig{T: t, server: server, endpoint: ep, dialer: dialer, routed: router.routed}
++}
++
++// newForwardDialer starts the server behind the dialer: it echoes on TCP and on UDP.
++func newForwardDialer(t *testing.T) *forwardDialer {
++	t.Helper()
++	tcpListener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = tcpListener.Close() })
++	go func() {
++		for {
++			conn, err := tcpListener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				_, _ = io.Copy(conn, conn)
++			}()
++		}
++	}()
++	udpListener, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = udpListener.Close() })
++	go func() {
++		payload := make([]byte, 2048)
++		for {
++			read, address, err := udpListener.ReadFromUDP(payload)
++			if err != nil {
++				return
++			}
++			_, _ = udpListener.WriteToUDP(payload[:read], address)
++		}
++	}()
++	return &forwardDialer{
++		tcp: netip.MustParseAddrPort(tcpListener.Addr().String()),
++		udp: netip.MustParseAddrPort(udpListener.LocalAddr().String()),
++	}
++}
++
++func (r *forwardRig) connectTCP(destination netip.AddrPort) (net.Conn, error) {
++	r.Helper()
++	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
++	defer cancel()
++	return gonet.DialContextTCP(ctx, r.server.ExportNetstack().ExportIPStack(), forwardFullAddress(destination), header.IPv4ProtocolNumber)
++}
++
++func (r *forwardRig) connectUDP(destination netip.AddrPort) (net.Conn, error) {
++	r.Helper()
++	to := forwardFullAddress(destination)
++	return gonet.DialUDP(r.server.ExportNetstack().ExportIPStack(), nil, &to, header.IPv4ProtocolNumber)
++}
++
++func forwardFullAddress(destination netip.AddrPort) tcpip.FullAddress {
++	return tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tcpip.AddrFromSlice(destination.Addr().AsSlice()), Port: destination.Port()}
++}
++
++func (r *forwardRig) exchangeTCP(destination netip.AddrPort, payload string) {
++	r.Helper()
++	conn, err := r.connectTCP(destination)
++	if err != nil {
++		r.Fatal(err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = conn.Write([]byte(payload)); err != nil {
++		r.Fatal(err)
++	}
++	response := make([]byte, len(payload))
++	if _, err = io.ReadFull(conn, response); err != nil {
++		r.Fatal(err)
++	}
++	if string(response) != payload {
++		r.Errorf("the server said %q, wanted %q", response, payload)
++	}
++}
++
++func (r *forwardRig) exchangeUDP(destination netip.AddrPort, payload string) {
++	r.Helper()
++	conn, err := r.connectUDP(destination)
++	if err != nil {
++		r.Fatal(err)
++	}
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = conn.Write([]byte(payload)); err != nil {
++		r.Fatal(err)
++	}
++	response := make([]byte, len(payload))
++	if _, err = conn.Read(response); err != nil {
++		r.Fatal(err)
++	}
++	if string(response) != payload {
++		r.Errorf("the server said %q, wanted %q", response, payload)
++	}
++}
++
++func (r *forwardRig) expectDialed(destination netip.AddrPort) {
++	r.Helper()
++	asked := r.dialer.askedFor()
++	if len(asked) == 0 {
++		r.Error("the dialer was not asked")
++		return
++	}
++	for _, askedFor := range asked {
++		if askedFor != destination {
++			r.Errorf("the dialer was asked for %v, wanted %v", askedFor, destination)
++		}
++	}
++}
++
++func (r *forwardRig) expectNothingRouted() {
++	r.Helper()
++	select {
++	case destination := <-r.routed:
++		r.Error("the router got a flow to ", destination)
++	case <-time.After(200 * time.Millisecond):
++	}
++}
++
++func (r *forwardRig) expectRouted(destination netip.AddrPort) {
++	r.Helper()
++	select {
++	case routed := <-r.routed:
++		if routed != destination {
++			r.Errorf("the router got a flow to %v, wanted %v", routed, destination)
++		}
++	case <-time.After(5 * time.Second):
++		r.Error("the router got nothing")
++	}
++}
++
++// openForward opens the switch for one test, and closes it again after.
++func openForward(t *testing.T) {
++	t.Helper()
++	adapter.SetTailnetForwardAllowed(true)
++	t.Cleanup(func() { adapter.SetTailnetForwardAllowed(false) })
++}
++
++// openForwardRoutes tells which networks this Mac is on for one test, and closes them all again after.
++func openForwardRoutes(t *testing.T, routes ...netip.Prefix) {
++	t.Helper()
++	adapter.SetTailnetForwardRoutes(routes)
++	t.Cleanup(func() { adapter.SetTailnetForwardRoutes(nil) })
++}
++
++// A peer's TCP flow to a public address leaves by the dialer, and the router hears nothing of it.
++func TestForwardTCPLeavesByTheDialer(t *testing.T) {
++	openForward(t)
++	rig := newForwardRig(t, true, nil)
++	rig.exchangeTCP(forwardPublic, "hello")
++	rig.expectDialed(forwardPublic)
++	rig.expectNothingRouted()
++}
++
++// A peer's UDP flow to a public address leaves by the dialer too, connected to that one destination.
++func TestForwardUDPLeavesByTheDialer(t *testing.T) {
++	openForward(t)
++	rig := newForwardRig(t, true, nil)
++	rig.exchangeUDP(forwardPublic, "query")
++	rig.expectDialed(forwardPublic)
++	rig.expectNothingRouted()
++}
++
++// A route, without the exit node: the networks given are reached, the rest is not.
++func TestForwardWithinARoute(t *testing.T) {
++	openForward(t)
++	openForwardRoutes(t, forwardHosts)
++	rig := newForwardRig(t, false, []netip.Prefix{forwardHosts})
++	rig.exchangeTCP(forwardHost, "hello")
++	rig.exchangeUDP(forwardHost, "query")
++	rig.expectDialed(forwardHost)
++	rig.expectNothingRouted()
++	if conn, err := rig.connectTCP(forwardPublic); err == nil {
++		conn.Close()
++	}
++	rig.expectRouted(forwardPublic)
++}
++
++// The switch closed: every flow is the router's, as before.
++func TestClosedSwitchGoesToTheRouter(t *testing.T) {
++	adapter.SetTailnetForwardAllowed(false)
++	rig := newForwardRig(t, true, []netip.Prefix{forwardHosts})
++	if conn, err := rig.connectTCP(forwardPublic); err == nil {
++		conn.Close()
++	}
++	rig.expectRouted(forwardPublic)
++	if conn, err := rig.connectUDP(forwardPublic); err == nil {
++		_, _ = conn.Write([]byte("query"))
++		defer conn.Close()
++	}
++	rig.expectRouted(forwardPublic)
++	if asked := rig.dialer.askedFor(); len(asked) != 0 {
++		t.Error("the dialer was asked for ", asked)
++	}
++}
++
++// Closing the switch ends an open TCP and a UDP flow at once, and keeps nothing of them.
++func TestClosingTheSwitchEndsTheFlows(t *testing.T) {
++	adapter.SetTailnetForwardAllowed(true)
++	rig := newForwardRig(t, true, nil)
++	tcpConn, err := rig.connectTCP(forwardPublic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer tcpConn.Close()
++	_ = tcpConn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = tcpConn.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = tcpConn.Read(make([]byte, 5)); err != nil {
++		t.Fatal(err)
++	}
++	udpConn, err := rig.connectUDP(forwardPublic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer udpConn.Close()
++	_ = udpConn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = udpConn.Write([]byte("query")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = udpConn.Read(make([]byte, 5)); err != nil {
++		t.Fatal(err)
++	}
++	dialed := rig.dialer.connections()
++	if len(dialed) != 2 {
++		t.Fatalf("the dialer opened %d connections", len(dialed))
++	}
++	before := runtime.NumGoroutine()
++	adapter.SetTailnetForwardAllowed(false)
++	_ = tcpConn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err = tcpConn.Read(make([]byte, 1)); err == nil {
++		t.Error("the TCP flow is still open")
++	}
++	for _, connection := range dialed {
++		select {
++		case <-connection.closed:
++		case <-time.After(5 * time.Second):
++			t.Error("a dialed connection is still open")
++		}
++	}
++	// Nothing is kept: the copies end with the connections.
++	tcpConn.Close()
++	udpConn.Close()
++	waitGoroutines(t, before)
++}
++
++// A server that keeps its side open does not keep a flow: closing the switch closes the connection to it too, also when
++// the peer had finished sending.
++func TestClosingTheSwitchClosesTheServersSide(t *testing.T) {
++	for name, finished := range map[string]bool{"both sides open": false, "the peer finished sending": true} {
++		t.Run(name, func(t *testing.T) {
++			adapter.SetTailnetForwardAllowed(true)
++			defer adapter.SetTailnetForwardAllowed(false)
++			rig := newForwardRig(t, true, nil)
++			listener, err := net.Listen("tcp4", "127.0.0.1:0")
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer listener.Close()
++			heard := make(chan struct{}, 2)
++			ctx, stop := context.WithCancel(context.Background())
++			defer stop()
++			go func() {
++				conn, err := listener.Accept()
++				if err != nil {
++					return
++				}
++				defer conn.Close()
++				_, _ = io.ReadFull(conn, make([]byte, 5))
++				heard <- struct{}{}
++				_, _ = io.Copy(io.Discard, conn)
++				heard <- struct{}{}
++				<-ctx.Done()
++			}()
++			rig.dialer.tcp = netip.MustParseAddrPort(listener.Addr().String())
++			conn, err := rig.connectTCP(forwardPublic)
++			if err != nil {
++				t.Fatal(err)
++			}
++			defer conn.Close()
++			if _, err = conn.Write([]byte("hello")); err != nil {
++				t.Fatal(err)
++			}
++			<-heard
++			if finished {
++				if err = conn.(*gonet.TCPConn).CloseWrite(); err != nil {
++					t.Fatal(err)
++				}
++				<-heard
++			}
++			adapter.SetTailnetForwardAllowed(false)
++			select {
++			case <-rig.dialer.connections()[0].closed:
++			case <-time.After(3 * time.Second):
++				t.Error("the connection to the server is still open")
++			}
++		})
++	}
++}
++
++// A connection still being opened when the switch closes is given up.
++func TestClosingTheSwitchEndsADial(t *testing.T) {
++	adapter.SetTailnetForwardAllowed(true)
++	defer adapter.SetTailnetForwardAllowed(false)
++	rig := newForwardRig(t, true, nil)
++	rig.dialer.waiting, rig.dialer.gaveUp = make(chan struct{}, 1), make(chan struct{}, 1)
++	conn, err := rig.connectTCP(forwardPublic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer conn.Close()
++	<-rig.dialer.waiting
++	adapter.SetTailnetForwardAllowed(false)
++	select {
++	case <-rig.dialer.gaveUp:
++	case <-time.After(3 * time.Second):
++		t.Error("the dial goes on")
++	}
++}
++
++// Above the limit a flow is closed, not the router's; the end of one makes room for the next.
++func TestForwardFlowsHaveALimit(t *testing.T) {
++	openForward(t)
++	most := forwardMaxFlows
++	forwardMaxFlows = 1
++	t.Cleanup(func() { forwardMaxFlows = most })
++	rig := newForwardRig(t, true, nil)
++	first, err := rig.connectTCP(forwardPublic)
++	if err != nil {
++		t.Fatal(err)
++	}
++	_ = first.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err = first.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = io.ReadFull(first, make([]byte, 5)); err != nil {
++		t.Fatal(err)
++	}
++	if second, err := rig.connectTCP(forwardPublic); err == nil {
++		_ = second.SetReadDeadline(time.Now().Add(5 * time.Second))
++		if _, err = second.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
++			t.Error("a flow above the limit is open: ", err)
++		}
++		second.Close()
++	}
++	if opened := len(rig.dialer.connections()); opened != 1 {
++		t.Errorf("%d connections were dialed", opened)
++	}
++	first.Close()
++	for deadline := time.Now().Add(5 * time.Second); rig.endpoint.forwardLoad.flows.Load() != 0; time.Sleep(10 * time.Millisecond) {
++		if time.Now().After(deadline) {
++			t.Fatal("the flow that ended still counts")
++		}
++	}
++	rig.exchangeTCP(forwardPublic, "again")
++	rig.expectNothingRouted()
++}
++
++// A lookup by UDP is not kept as long as another flow: a peer that asks a server on the internet itself makes one each time.
++func TestForwardedLookupsEndSoon(t *testing.T) {
++	ep := &Endpoint{udpTimeout: C.UDPTimeout}
++	if timeout := ep.forwardUDPTimeout(53); timeout != C.ProtocolTimeouts[C.ProtocolDNS] {
++		t.Error("port 53: ", timeout)
++	}
++	if timeout := ep.forwardUDPTimeout(27015); timeout != C.UDPTimeout {
++		t.Error("another port: ", timeout)
++	}
++}
++
++// A flow the switch has already ended dials nothing.
++func TestForwardFlowThatIsOverDialsNothing(t *testing.T) {
++	dialer := newForwardDialer(t)
++	over, cancel := context.WithCancel(t.Context())
++	cancel()
++	flow := forwardFlow{dialer, over}
++	if conn, err := flow.DialContext(t.Context(), N.NetworkUDP, M.SocksaddrFromNetIP(forwardPublic)); err == nil {
++		conn.Close()
++		t.Error("dialed")
++	}
++	if asked := dialer.askedFor(); len(asked) != 0 {
++		t.Error("the dialer was asked for ", asked)
++	}
++}
++
++func waitGoroutines(t *testing.T, before int) {
++	t.Helper()
++	deadline := time.Now().Add(5 * time.Second)
++	for {
++		running := runtime.NumGoroutine()
++		if running <= before {
++			return
++		}
++		if time.Now().After(deadline) {
++			t.Errorf("%d goroutines are still running, %d before", running, before)
++			return
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++}
++
++// forwardDNSRouter is the DNS router: it says what it was asked and answers what it was given.
++type forwardDNSRouter struct {
++	adapter.DNSRouter
++	access   sync.Mutex
++	options  []adapter.DNSQueryOptions
++	response []mDNS.RR
++	// authority and additional are the other two sections of the answer.
++	authority, additional []mDNS.RR
++	// waiting, when set, is told of each lookup, which then lasts until its context ends.
++	waiting chan struct{}
++}
++
++func (r *forwardDNSRouter) Exchange(ctx context.Context, message *mDNS.Msg, options adapter.DNSQueryOptions) (*mDNS.Msg, error) {
++	if r.waiting != nil {
++		r.waiting <- struct{}{}
++		<-ctx.Done()
++		return nil, ctx.Err()
++	}
++	r.access.Lock()
++	r.options = append(r.options, options)
++	answer := r.response
++	r.access.Unlock()
++	response := &mDNS.Msg{
++		MsgHdr:   mDNS.MsgHdr{Id: message.Id, Response: true, Rcode: mDNS.RcodeSuccess},
++		Question: message.Question,
++	}
++	response.Answer, response.Ns, response.Extra = answer, r.authority, r.additional
++	return response, nil
++}
++
++func (r *forwardDNSRouter) asked() []adapter.DNSQueryOptions {
++	r.access.Lock()
++	defer r.access.Unlock()
++	return append([]adapter.DNSQueryOptions(nil), r.options...)
++}
++
++// forwardTransports holds the transport with the tag this Mac answers public lookups with.
++type forwardTransports struct {
++	adapter.DNSTransportManager
++	transport adapter.DNSTransport
++}
++
++func (m forwardTransports) Transport(tag string) (adapter.DNSTransport, bool) {
++	if m.transport != nil && tag == forwardDNSTransport {
++		return m.transport, true
++	}
++	return nil, false
++}
++
++// openTCP opens a flow of a peer that has carried something both ways.
++func (r *forwardRig) openTCP(destination netip.AddrPort) net.Conn {
++	r.Helper()
++	conn, err := r.connectTCP(destination)
++	if err != nil {
++		r.Fatal(err)
++	}
++	r.Cleanup(func() { conn.Close() })
++	r.expectOpen(conn)
++	return conn
++}
++
++func (r *forwardRig) expectOpen(conn net.Conn) {
++	r.Helper()
++	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
++	if _, err := conn.Write([]byte("hello")); err != nil {
++		r.Error("the flow is over: ", err)
++		return
++	}
++	if _, err := io.ReadFull(conn, make([]byte, 5)); err != nil {
++		r.Error("the flow is over: ", err)
++	}
++}
++
++func (r *forwardRig) expectOver(conn net.Conn, dialed *forwardDialedConn) {
++	r.Helper()
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); err == nil || errors.Is(err, os.ErrDeadlineExceeded) {
++		r.Error("the flow is still open: ", err)
++	}
++	select {
++	case <-dialed.closed:
++	case <-time.After(5 * time.Second):
++		r.Error("the dialed connection is still open")
++	}
++}
++
++// A network in the configuration this Mac isn't on: nothing leaves for it, whatever else is open.
++func TestForwardOnlyTheNetworksThisMacIsOn(t *testing.T) {
++	openForward(t)
++	other := netip.MustParsePrefix("192.168.60.0/24")
++	openForwardRoutes(t, other)
++	rig := newForwardRig(t, true, []netip.Prefix{forwardHosts, other})
++	if conn, err := rig.connectTCP(forwardHost); err == nil {
++		conn.Close()
++	}
++	rig.expectRouted(forwardHost)
++	if asked := rig.dialer.askedFor(); len(asked) != 0 {
++		t.Error("the dialer was asked for ", asked)
++	}
++	if rig.endpoint.forwardPingAllowed(forwardHost.Addr()) {
++		t.Error("a ping to it is answered")
++	}
++	// Told, but not in the configuration: the same.
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{forwardHosts})
++	rig.endpoint.advertiseRoutes = []netip.Prefix{other}
++	if _, open := rig.endpoint.forwardAllowed(forwardHost.Addr()); open {
++		t.Error("a network that isn't in the configuration is open")
++	}
++}
++
++// Leaving a network ends its flows at once, and only those; so does the exit node's switch.
++func TestForwardEachNetworkHasItsOwnSwitch(t *testing.T) {
++	openForward(t)
++	other := netip.MustParsePrefix("192.168.60.0/24")
++	openForwardRoutes(t, forwardHosts, other)
++	rig := newForwardRig(t, true, []netip.Prefix{forwardHosts, other})
++	host := rig.openTCP(forwardHost)
++	public := rig.openTCP(forwardPublic)
++	dialed := rig.dialer.connections()
++	if len(dialed) != 2 {
++		t.Fatalf("the dialer opened %d connections", len(dialed))
++	}
++	// Another network gone, and the same ones told again: nothing happens to the others.
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{forwardHosts})
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{forwardHosts})
++	rig.expectOpen(host)
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{other})
++	rig.expectOver(host, dialed[0])
++	rig.expectOpen(public)
++
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{forwardHosts})
++	host = rig.openTCP(forwardHost)
++	adapter.SetTailnetForwardAllowed(false)
++	rig.expectOver(public, dialed[1])
++	rig.expectOpen(host)
++	if _, open := rig.endpoint.forwardAllowed(forwardPublic.Addr()); open {
++		t.Error("the exit node is still open")
++	}
++}
++
++// A lookup is answered with an address in a shared network only while this Mac is on it.
++func TestForwardAnswersWithTheNetworksThisMacIsOn(t *testing.T) {
++	ep := newForwardDNS(t)
++	ep.advertiseRoutes = []netip.Prefix{forwardHosts}
++	answer := func() *mDNS.Msg {
++		return &mDNS.Msg{Answer: []mDNS.RR{forwardAddressRecord(forwardHost.Addr().String())}}
++	}
++	if ep.forwardableAnswer(answer()) {
++		t.Error("an address in a network this Mac isn't on is given")
++	}
++	openForwardRoutes(t, forwardHosts)
++	if !ep.forwardableAnswer(answer()) {
++		t.Error("an address in a shared network is refused")
++	}
++}
++
++// Tailscale is offered the networks this Mac is on, and told again when they change.
++func TestOffersTheNetworksThisMacIsOn(t *testing.T) {
++	other := netip.MustParsePrefix("192.168.60.0/24")
++	openForwardRoutes(t, forwardHosts)
++	rig := newForwardRig(t, true, []netip.Prefix{forwardHosts, other})
++	ctx, cancel := context.WithCancel(t.Context())
++	over := make(chan struct{})
++	go func() {
++		rig.endpoint.watchRoutes(ctx)
++		close(over)
++	}()
++	expect := func(wanted ...string) {
++		t.Helper()
++		var offered []string
++		for range 100 {
++			prefs := rig.server.ExportLocalBackend().Prefs()
++			offered = nil
++			for _, route := range prefs.AdvertiseRoutes().All() {
++				offered = append(offered, route.String())
++			}
++			if slices.Equal(offered, wanted) {
++				return
++			}
++			time.Sleep(20 * time.Millisecond)
++		}
++		t.Errorf("offered %v, wanted %v", offered, wanted)
++	}
++	expect("192.168.50.0/24", "0.0.0.0/0", "::/0")
++	adapter.SetTailnetForwardRoutes([]netip.Prefix{forwardHosts, other})
++	expect("192.168.50.0/24", "192.168.60.0/24", "0.0.0.0/0", "::/0")
++	adapter.SetTailnetForwardRoutes(nil)
++	expect("0.0.0.0/0", "::/0")
++	cancel()
++	select {
++	case <-over:
++	case <-time.After(5 * time.Second):
++		t.Error("it goes on after the endpoint's end")
++	}
++}
++
++// The offers end with the endpoint, before its server does: a network this Mac comes to later is told to nobody.
++func TestOffersEndWithTheEndpoint(t *testing.T) {
++	openForwardRoutes(t, forwardHosts)
++	rig := newForwardRig(t, false, []netip.Prefix{forwardHosts})
++	scope := adapter.NewScope(t.Context(), log.NewNOPFactory().Logger())
++	rig.endpoint.startRoutes(scope)
++	offered := func() int { return rig.server.ExportLocalBackend().Prefs().AdvertiseRoutes().Len() }
++	for range 100 {
++		if offered() == 1 {
++			break
++		}
++		time.Sleep(20 * time.Millisecond)
++	}
++	if offered() != 1 {
++		t.Fatal("the network was not offered")
++	}
++	adapter.SetTailnetApprovedRoutes([]netip.Prefix{forwardHosts})
++	if err := scope.Close(); err != nil {
++		t.Fatal(err)
++	}
++	adapter.SetTailnetForwardRoutes(nil)
++	time.Sleep(100 * time.Millisecond)
++	if offered() != 1 {
++		t.Error("the preferences changed after the end")
++	}
++	if len(adapter.TailnetApprovedRoutes()) != 0 {
++		t.Error("the approval outlives the endpoint")
++	}
++}
++
++// Of what Tailscale lets this Mac answer for, the shared networks are told; its own addresses and anything else are not.
++func TestApprovedNetworks(t *testing.T) {
++	other := netip.MustParsePrefix("192.168.60.0/24")
++	ep := &Endpoint{advertiseRoutes: []netip.Prefix{forwardHosts, other}}
++	allowed := views.SliceOf([]netip.Prefix{netip.MustParsePrefix("100.64.0.1/32"), other, netip.MustParsePrefix("10.0.0.0/8")})
++	if approved := ep.approvedRoutes(&ipnstate.PeerStatus{AllowedIPs: &allowed}); !slices.Equal(approved, []netip.Prefix{other}) {
++		t.Error("approved: ", approved)
++	}
++	if ep.approvedRoutes(nil) != nil || ep.approvedRoutes(&ipnstate.PeerStatus{}) != nil {
++		t.Error("something is approved without a word of Tailscale's")
++	}
++}
++
++type forwardTransport struct {
++	adapter.DNSTransport
++	tag string
++}
++
++func (t forwardTransport) Tag() string  { return t.tag }
++func (t forwardTransport) Type() string { return C.DNSTypeLocal }
++
++// newForwardDNS is an endpoint answering for its peers, with the switch open, as an exit node.
++func newForwardDNS(t *testing.T) *Endpoint {
++	t.Helper()
++	openForward(t)
++	ep := &Endpoint{
++		Adapter:           endpoint.NewAdapter(C.TypeTailscale, "tailscale", []string{N.NetworkTCP, N.NetworkUDP}, nil),
++		ctx:               service.ContextWith[adapter.DNSTransportManager](t.Context(), forwardTransports{transport: forwardTransport{tag: forwardDNSTransport}}),
++		dnsRouter:         &forwardDNSRouter{response: []mDNS.RR{forwardAddressRecord("192.0.2.7")}},
++		logger:            log.NewNOPFactory().NewLogger("forward"),
++		advertiseExitNode: true,
++		forwardOwn:        func(netip.Addr) bool { return false },
++	}
++	domains := tailnetDomains{searchDomains: []string{"tailnet.example."}}
++	ep.domains.Store(&domains)
++	return ep
++}
++
++func forwardAddressRecord(address string) mDNS.RR {
++	return &mDNS.A{
++		Hdr: mDNS.RR_Header{Name: "public.example.", Rrtype: mDNS.TypeA, Class: mDNS.ClassINET, Ttl: 60},
++		A:   net.ParseIP(address),
++	}
++}
++
++func forwardQueryMessage(t *testing.T, questions ...mDNS.Question) []byte {
++	t.Helper()
++	message := &mDNS.Msg{
++		MsgHdr:   mDNS.MsgHdr{Id: 1, RecursionDesired: true},
++		Question: questions,
++	}
++	packed, err := message.Pack()
++	if err != nil {
++		t.Fatal(err)
++	}
++	return packed
++}
++
++func forwardQuestion(name string, qtype uint16) mDNS.Question {
++	return mDNS.Question{Name: mDNS.Fqdn(name), Qtype: qtype, Qclass: mDNS.ClassINET}
++}
++
++// forwardQueryResponse asks the endpoint for one name, and says what it answered.
++func (ep *Endpoint) forwardQueryResponse(t *testing.T, allowName func(string) bool, questions ...mDNS.Question) (mDNS.Msg, error) {
++	t.Helper()
++	handler := (*peerDNSQueryHandler)(ep)
++	response, err := handler.HandlePeerDNSQuery(t.Context(), forwardQueryMessage(t, questions...), netip.MustParseAddrPort("100.64.0.2:5353"), allowName)
++	if err != nil {
++		return mDNS.Msg{}, err
++	}
++	var message mDNS.Msg
++	if err = message.Unpack(response); err != nil {
++		t.Fatal(err)
++	}
++	return message, nil
++}
++
++// A public lookup from a peer leaves for "local"; a private one, and an answer that points home, is refused; with the
++// switch closed the rules answer, as before.
++func TestForwardPeerDNSQuery(t *testing.T) {
++	ep := newForwardDNS(t)
++	router := ep.dnsRouter.(*forwardDNSRouter)
++	message, err := ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeSuccess || len(message.Answer) != 1 {
++		t.Fatalf("answer %v, rcode %d", message.Answer, message.Rcode)
++	}
++	asked := router.asked()
++	if len(asked) != 1 {
++		t.Fatalf("the DNS router was asked %d times", len(asked))
++	}
++	if asked[0].Transport == nil || asked[0].Transport.Tag() != forwardDNSTransport {
++		t.Error("the lookup did not leave for ", forwardDNSTransport)
++	}
++	if asked[0].Strategy != C.DomainStrategyIPv4Only || !asked[0].DisableReverseMapping {
++		t.Errorf("strategy %v, reverse mapping disabled %v", asked[0].Strategy, asked[0].DisableReverseMapping)
++	}
++
++	// Every name a peer may not have answered from elsewhere.
++	for _, name := range []string{
++		"printer",
++		"printer.local",
++		"host.lan",
++		"router.home.arpa",
++		"fritz.box",
++		"nas.fritz.box",
++		"localhost",
++		"server.internal",
++		"peer.tailnet0.ts.net",
++		"peer.tailnet.example",
++		"1.0.0.100.in-addr.arpa",
++		"b.a.9.8.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.0.ip6.arpa",
++	} {
++		message, err = ep.forwardQueryResponse(t, nil, forwardQuestion(name, mDNS.TypeA))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if message.Rcode != mDNS.RcodeRefused {
++			t.Errorf("%s: rcode %d", name, message.Rcode)
++		}
++	}
++	if asked = router.asked(); len(asked) != 1 {
++		t.Errorf("the DNS router was asked %d times for refused names", len(asked))
++	}
++
++	// An answer that points into the home network.
++	router.response = []mDNS.RR{forwardAddressRecord("10.0.0.5")}
++	message, err = ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("a private answer: rcode %d", message.Rcode)
++	}
++
++	// One question, class IN.
++	message, err = ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA), forwardQuestion("other.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("two questions: rcode %d", message.Rcode)
++	}
++	message, err = ep.forwardQueryResponse(t, nil, mDNS.Question{Name: "public.example.", Qtype: mDNS.TypeA, Qclass: mDNS.ClassCHAOS})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("class CH: rcode %d", message.Rcode)
++	}
++
++	// The name filter of the app stays in force.
++	router.response = []mDNS.RR{forwardAddressRecord("192.0.2.7")}
++	message, err = ep.forwardQueryResponse(t, func(string) bool { return false }, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("a refused name: rcode %d", message.Rcode)
++	}
++
++	// No transport with this tag: refused.
++	ep.ctx = service.ContextWith[adapter.DNSTransportManager](t.Context(), forwardTransports{})
++	message, err = ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("no local transport: rcode %d", message.Rcode)
++	}
++
++	// Not an exit node: the rules answer.
++	ep.ctx = service.ContextWith[adapter.DNSTransportManager](t.Context(), forwardTransports{transport: forwardTransport{tag: forwardDNSTransport}})
++	ep.advertiseExitNode = false
++	asked = router.asked()
++	message, err = ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeSuccess {
++		t.Errorf("without the exit node: rcode %d", message.Rcode)
++	}
++	asked = router.asked()[len(asked):]
++	if len(asked) != 1 || asked[0].Transport != nil {
++		t.Error("the rules did not answer without the exit node")
++	}
++
++	// The switch closed: the rules answer, as before.
++	ep.advertiseExitNode = true
++	adapter.SetTailnetForwardAllowed(false)
++	asked = router.asked()
++	message, err = ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", mDNS.TypeA))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if message.Rcode != mDNS.RcodeSuccess {
++		t.Errorf("closed: rcode %d", message.Rcode)
++	}
++	asked = router.asked()[len(asked):]
++	if len(asked) != 1 || asked[0].Transport != nil {
++		t.Error("the rules did not answer with the switch closed")
++	}
++}
++
++// A lookup that still runs when the switch closes ends with it.
++func TestForwardLookupEndsWithTheSwitch(t *testing.T) {
++	ep := newForwardDNS(t)
++	router := ep.dnsRouter.(*forwardDNSRouter)
++	router.waiting = make(chan struct{}, 1)
++	ended := make(chan error, 1)
++	go func() {
++		message := &mDNS.Msg{MsgHdr: mDNS.MsgHdr{Id: 1}, Question: []mDNS.Question{forwardQuestion("public.example", mDNS.TypeA)}}
++		_, _, err := ep.forwardQuery(context.Background(), message)
++		ended <- err
++	}()
++	<-router.waiting
++	adapter.SetTailnetForwardAllowed(false)
++	select {
++	case err := <-ended:
++		if err == nil {
++			t.Error("the lookup was answered after the switch closed")
++		}
++	case <-time.After(2 * time.Second):
++		t.Fatal("the lookup outlived the switch")
++	}
++}
++
++// Whatever kind of record it comes in, an address a flow could not leave for is not told to a peer, and a peer's lookup
++// neither reads nor fills what this Mac remembers of its own.
++func TestForwardPeerDNSAnswersOnlyPublicAddresses(t *testing.T) {
++	ep := newForwardDNS(t)
++	router := ep.dnsRouter.(*forwardDNSRouter)
++	header := func(rrtype uint16) mDNS.RR_Header {
++		return mDNS.RR_Header{Name: "public.example.", Rrtype: rrtype, Class: mDNS.ClassINET, Ttl: 60}
++	}
++	hints := func(rrtype uint16, address string) mDNS.SVCB {
++		return mDNS.SVCB{Hdr: header(rrtype), Priority: 1, Target: ".", Value: []mDNS.SVCBKeyValue{
++			&mDNS.SVCBAlpn{Alpn: []string{"h2"}},
++			&mDNS.SVCBIPv4Hint{Hint: []net.IP{net.ParseIP("192.0.2.7"), net.ParseIP(address)}},
++			&mDNS.SVCBIPv6Hint{Hint: []net.IP{net.ParseIP("2001:db8::7")}},
++		}}
++	}
++	ask := func(qtype uint16) mDNS.Msg {
++		t.Helper()
++		message, err := ep.forwardQueryResponse(t, nil, forwardQuestion("public.example", qtype))
++		if err != nil {
++			t.Fatal(err)
++		}
++		return message
++	}
++
++	https := hints(mDNS.TypeHTTPS, "192.168.1.1")
++	router.response = []mDNS.RR{&mDNS.HTTPS{SVCB: https}}
++	message := ask(mDNS.TypeHTTPS)
++	if message.Rcode != mDNS.RcodeSuccess || len(message.Answer) != 1 {
++		t.Fatalf("HTTPS: rcode %d, answer %v", message.Rcode, message.Answer)
++	}
++	if values := message.Answer[0].(*mDNS.HTTPS).Value; len(values) != 1 || values[0].Key() != mDNS.SVCB_ALPN {
++		t.Error("HTTPS: hints that point home, or over IPv6, came along: ", values)
++	}
++	if len(https.Value) != 3 {
++		t.Error("the answer itself was changed")
++	}
++	service := hints(mDNS.TypeSVCB, "192.0.2.8")
++	router.response = []mDNS.RR{&service}
++	if values := ask(mDNS.TypeSVCB).Answer[0].(*mDNS.SVCB).Value; len(values) != 2 || values[1].Key() != mDNS.SVCB_IPV4HINT {
++		t.Error("SVCB: wanted the public IPv4 hints, got ", values)
++	}
++
++	// The other sections: only the record a "no such name" is remembered by.
++	router.response = []mDNS.RR{forwardAddressRecord("192.0.2.7")}
++	router.authority = []mDNS.RR{&mDNS.NS{Hdr: header(mDNS.TypeNS), Ns: "ns.example."}, &mDNS.SOA{Hdr: header(mDNS.TypeSOA), Ns: "ns.example.", Mbox: "m.example."}}
++	router.additional = []mDNS.RR{forwardAddressRecord("192.168.1.1")}
++	message = ask(mDNS.TypeA)
++	if len(message.Answer) != 1 || len(message.Ns) != 1 || message.Ns[0].Header().Rrtype != mDNS.TypeSOA || len(message.Extra) != 0 {
++		t.Errorf("sections: answer %v, authority %v, additional %v", message.Answer, message.Ns, message.Extra)
++	}
++	router.authority, router.additional = nil, nil
++
++	// Above the limit a lookup is refused, and the refused one doesn't count on.
++	most := forwardMaxLookups
++	forwardMaxLookups = 0
++	if message = ask(mDNS.TypeA); message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("above the limit: rcode %d", message.Rcode)
++	}
++	forwardMaxLookups = most
++	if message = ask(mDNS.TypeA); message.Rcode != mDNS.RcodeSuccess || ep.forwardLoad.lookups.Load() != 0 {
++		t.Errorf("below it again: rcode %d, %d lookups", message.Rcode, ep.forwardLoad.lookups.Load())
++	}
++
++	// Everything there is on a name isn't answered, nor an IPv6 address where none was asked for.
++	if message = ask(mDNS.TypeANY); message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("ANY: rcode %d", message.Rcode)
++	}
++	router.response = []mDNS.RR{&mDNS.AAAA{Hdr: header(mDNS.TypeAAAA), AAAA: net.ParseIP("::1")}}
++	if message = ask(mDNS.TypeMX); message.Rcode != mDNS.RcodeRefused {
++		t.Errorf("an IPv6 address: rcode %d", message.Rcode)
++	}
++
++	for _, asked := range router.asked() {
++		if !asked.DisableCache || !asked.DisableOptimisticCache {
++			t.Fatal("a peer's lookup uses this Mac's own cache")
++		}
++	}
++}
+diff --git a/protocol/tailscale/inbound.go b/protocol/tailscale/inbound.go
+index 34ab5bc..0f19861 100644
+--- a/protocol/tailscale/inbound.go
++++ b/protocol/tailscale/inbound.go
+@@ -62,8 +62,12 @@ type inboundHost struct {
+ 
+ func (t *Endpoint) TailnetInbound() bool { return t.inbound }
+ 
+-// checksSources: the node table is asked about the source of every packet, for the apps and for files that arrive.
+-func (t *Endpoint) checksSources() bool { return t.inbound || t.taildrop.receive }
++// checksSources: the node table is asked about the source of every packet, for the apps, for files that arrive, and for
++// what this Mac forwards for its peers.
++// Unbraid: forwarding needs the sources checked too.
++func (t *Endpoint) checksSources() bool {
++	return t.inbound || t.taildrop.receive || t.advertiseExitNode || len(t.advertiseRoutes) > 0
++}
+ 
+ // keepsListCurrent: the timer for nodes that expire works on the current list, whatever the options are.
+ func (t *Endpoint) keepsListCurrent() bool { return true }
+diff --git a/protocol/tailscale/status.go b/protocol/tailscale/status.go
+index 88fe2b7..3f6cd2c 100644
+--- a/protocol/tailscale/status.go
++++ b/protocol/tailscale/status.go
+@@ -44,6 +44,7 @@ func (t *Endpoint) SubscribeTailscaleStatus(ctx context.Context, fn func(*adapte
+ 			result.UnreadFileCount = t.taildrop.unreadFileCount()
+ 			result.CertDomains = t.server.CertDomains()
+ 			result.Inbound = t.inboundStatus()
++			adapter.SetTailnetApprovedRoutes(t.approvedRoutes(status.Self))
+ 			if len(taildropTargets) > 0 {
+ 				for _, group := range result.UserGroups {
+ 					for _, peer := range group.Peers {

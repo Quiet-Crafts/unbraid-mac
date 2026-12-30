@@ -9,13 +9,25 @@ nonisolated struct RouteRetry<Key: Equatable> {
     }
     private var entries: [String: Entry] = [:]
     private let delays: [TimeInterval] = [5, 15, 30, 60, 300]
+    /// On a network just joined the waits stop at a minute: behind a hotel's sign-in page nothing answers until the user
+    /// has signed in, in a browser too, and macOS doesn't always say when.
+    private let settling: TimeInterval = 15 * 60, settlingWait: TimeInterval = 60
+    private var joined: Date?
+
+    mutating func networkChanged(now: Date) { joined = now }
+
+    private func wait(_ attempts: Int, now: Date) -> TimeInterval {
+        let delay = delays[min(attempts, delays.count - 1)]
+        guard let joined, now >= joined, now < joined.addingTimeInterval(settling) else { return delay }
+        return min(delay, settlingWait)
+    }
 
     mutating func update(_ blocked: [String: LinkPicker.Blocked], setup: Setup, removedPins: LinkPicker.RemovedPins,
                          revision: Key, attempted: Set<String>, now: Date) {
         let eligible = blocked.filter { id, reason in
             guard let route = setup.route(id), removedPins.reason(for: route) == nil,
                   removedPins.nativeEntryReason(for: route, in: setup) == nil else { return false }
-            switch reason { case .signedOut, .refused, .removed, .keyLeftOut: return false; default: return true }
+            switch reason { case .signedOut, .refused, .removed, .keyLeftOut, .otherExit: return false; default: return true }
         }.mapValues { _ in revision }
         update(eligible, attempted: attempted, now: now)
     }
@@ -26,7 +38,7 @@ nonisolated struct RouteRetry<Key: Equatable> {
             if entries[id] == nil { entries[id] = Entry(key: key, attempts: 0, next: now.addingTimeInterval(delays[0])); continue }
             guard attempted.contains(id), var entry = entries[id] else { continue }
             entry.attempts += 1
-            entry.next = now.addingTimeInterval(delays[min(entry.attempts, delays.count - 1)])
+            entry.next = now.addingTimeInterval(wait(entry.attempts, now: now))
             entries[id] = entry
         }
     }

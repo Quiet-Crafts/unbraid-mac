@@ -31,6 +31,16 @@ struct UnbraidApp: App {
         .windowToolbarStyle(.unified)
         .commands { if let model { UnbraidCommands(model: model) } }
 
+        Window("Send Files", id: "send-files") {
+            if let request = ShareFiles.shared.request {
+                SendFilesWindow(request: request).id(request.id)
+            }
+        }
+        .defaultLaunchBehavior(.suppressed)
+        .restorationBehavior(.disabled)
+        .windowResizability(.contentSize)
+        .commandsRemoved()
+
         MenuBarExtra(isInserted: .constant(model != nil)) {
             if let model { MenuBarPanel().environment(model) }
         } label: {
@@ -113,7 +123,7 @@ struct MenuBarIcon: View {
     var body: some View {
         let state = Connection.shared.state
         let phase = state.phase
-        let protection = state.runState.protection(blocked: Set(state.blocked.keys))
+        let protection = state.runState.protection(blocked: Set(state.blocked.keys), tailscale: TailscaleStatus(state.tsState))
         let status = phase == .on ? "unbraid, \(protection.map { $0 ? "protected" : "connected" } ?? "connected")"
             : phase == .paused ? "unbraid, paused" : "unbraid, not connected"
         let active = MenuRates.active(phase: phase, recording: Store.shared.setup.prefs.stats, enabled: enabled && room)
@@ -154,6 +164,8 @@ struct MenuBarIcon: View {
             .task {
                 AppDelegate.openWindow = { openWindow(id: "main") }
                 AppDelegate.openSettings = { openSettings() }
+                AppDelegate.openShareWindow = { openWindow(id: "send-files") }
+                AppDelegate.showShareWindow()
             }
     }
 
@@ -198,6 +210,7 @@ struct UnbraidCommands: Commands {
             Button("Add App…") { actions?.addApp?() }.keyboardShortcut("n", modifiers: [.command, .shift]).disabled(actions?.addApp == nil)
             // From any page of the window; a route's page starts it on that route.
             Button("Add Website…") { Presentation.shared.addSite = .fromPage }.disabled(goTo == nil)
+            Button("Import List…") { Presentation.shared.addSite = SiteTarget(list: true) }.disabled(goTo == nil)
         }
         CommandGroup(after: .saveItem) {
             Section {
@@ -239,7 +252,7 @@ struct UnbraidCommands: Commands {
 
             Button(model.vpn.state.phase == .off ? "Connect" : model.vpn.state.phase == .paused ? "Resume" : "Disconnect") {
                 model.vpn.state.phase == .on || model.vpn.state.phase == .connecting ? model.disconnect() : model.connect(observeKey: true)
-            }.keyboardShortcut("k")
+            }.keyboardShortcut("k").disabled(model.vpn.state.phase == .off && !model.canConnect)
             if model.vpn.state.phase == .paused {
                 Button("Disconnect") { model.disconnect() }
             }
@@ -293,10 +306,12 @@ extension FocusedValues {
 /// Launch at login, the tunnel extension, widget actions, and the Dock icon only while the window is open.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let widgetRouteColdDeadline = ContinuousClock.now.advanced(by: .seconds(6))
+    private var receivedShare = false
 
     /// Set by the menu bar icon once SwiftUI is up.
     static var openWindow: (() -> Void)?
     static var openSettings: (() -> Void)?
+    static var openShareWindow: (() -> Void)?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Appearance.current.apply()
@@ -326,7 +341,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // Started to act on a widget, Control or Shortcut request: it runs without taking the screen, unless there is
         // nothing set up yet or a question waits in the window.
         let model = AppModel.shared
-        if (!atLogin && !widgetRequest) || !model.signedIn || model.disclosure { Task { try? await Task.sleep(for: .milliseconds(200)); Self.openMain() } }
+        if (!atLogin && !widgetRequest) || !model.signedIn || model.disclosure {
+            Task {
+                try? await Task.sleep(for: .milliseconds(200))
+                guard !receivedShare else { return }
+                if !AutomationApp.asked || !model.signedIn || model.disclosure { Self.openMain() }
+            }
+        }
         NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { _ in
             // The Dock icon goes with the last regular window: unbraid lives on in the menu bar. A minimized window
             // still counts, since the Dock is how it comes back.
@@ -336,6 +357,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
+        AutomationApp.launched = model
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
@@ -346,6 +368,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        AutomationApp.launched = nil
         // Before anything awaits: the widgets' snapshot is no longer vouched for (their reload request then has the
         // whole quit to go out), nothing freshens it again, and no widget request is acted on from here on.
         Snapshot.retire()
@@ -367,6 +390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             Running.retryOwed()
             // Saves still queued (setup, accounts, records), bounded too: a write stuck on a stalled disk can't hold up the quit.
             _ = await bounded(10) { await FileWork.shared.drain() }
+            await InboundControl.shared.quit()
             sender.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -376,6 +400,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// A backup file still opens the restore flow and needs its passphrase and an explicit Restore.
     func application(_ application: NSApplication, open urls: [URL]) {
         guard !SingleCopy.outsideApplications else { return }
+        if urls.first?.isFileURL == true, let directory = ShareNote.directory, ShareNote.consume(urls, in: directory) {
+            receivedShare = true
+            ShareFiles.shared.request = .init(urls: urls)
+            Self.showShareWindow()
+            return
+        }
         let presentation = Presentation.shared
         let wantsWindow = urls.contains { $0.scheme?.lowercased() == "unbraid" }
         if let file = urls.first(where: { $0.isFileURL && BackupFile.named($0) }) {
@@ -398,6 +428,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate()
         openSettings?()
+    }
+
+    /// On a cold share the note may arrive before the menu bar icon has supplied SwiftUI's window action.
+    static func showShareWindow() {
+        guard ShareFiles.shared.request != nil, let openShareWindow else { return }
+        NSApp.setActivationPolicy(.regular)
+        openShareWindow()
+        NSApp.activate()
     }
 
     /// Static, and not reached through NSApp.delegate: that is SwiftUI's own delegate, which only forwards to this one,
@@ -472,9 +510,10 @@ enum WidgetActions {
         guard !stopped, let action = WidgetAction.take() else { return false }
         waiting?.cancel()
         waiting = nil
+        if action != WidgetAction.askPause { PauseAsk.shared.close() }
         switch action {
         case "connect": AppModel.shared.connect()
-        case "pause":
+        case "pause", WidgetAction.askPause:
             // Only a tunnel that is on pauses; at launch it is taken over a moment later, so wait for that, briefly.
             // Pause never connects.
             waiting = Task {
@@ -484,7 +523,7 @@ enum WidgetActions {
                     if Task.isCancelled { return }
                 }
                 guard !Task.isCancelled, !stopped, Connection.shared.state.phase == .on else { return }
-                AppModel.shared.pause(15)
+                if action == WidgetAction.askPause { PauseAsk.shared.ask() } else { AppModel.shared.pause(PauseQuestion.minutes) }
             }
         default:
             // The profile in use pauses a running tunnel and connects an off one. At launch a running tunnel is taken
@@ -524,5 +563,68 @@ enum WidgetActions {
     }
 
     /// Quitting: a Pause still waiting is dropped, and later requests are not read.
-    static func stop() { stopped = true; waiting?.cancel(); waiting = nil }
+    static func stop() { stopped = true; waiting?.cancel(); waiting = nil; PauseAsk.shared.close() }
+}
+
+/// Shows `PauseQuestion` in the system's own alert, with no other window of the app needed. Not run as a modal alert
+/// (`runModal`, SwiftUI's `AlertScene`): that would hold up every other window of the app and the quit until someone
+/// answers, and couldn't close by itself when the VPN stops.
+final class PauseAsk: NSObject {
+    static let shared = PauseAsk()
+    private var question = PauseQuestion()
+    private var alert: NSAlert?
+    private var on: Bool { Connection.shared.state.phase == .on }
+
+    func ask() {
+        question.ask(on: on)
+        guard question.open else { return close() }
+        if let open = alert { return show(open) }
+        let alert = NSAlert()
+        alert.messageText = PauseQuestion.title
+        alert.informativeText = PauseQuestion.text
+        for (title, action) in [("Pause", #selector(pause)), ("Cancel", #selector(cancel))] {
+            let button = alert.addButton(withTitle: title)
+            button.target = self
+            button.action = action
+            // The alert takes the keyboard: Return meant for the app before it must not pause. Escape still cancels.
+            if action == #selector(pause) { button.keyEquivalent = "" }
+        }
+        alert.layout()
+        alert.window.level = .modalPanel
+        alert.window.collectionBehavior = [.moveToActiveSpace, .fullScreenAuxiliary]
+        alert.window.center()
+        self.alert = alert
+        show(alert)
+        follow(alert)
+    }
+
+    private func show(_ alert: NSAlert) {
+        NSApp.activate()
+        alert.window.makeKeyAndOrderFront(nil)
+    }
+
+    /// Also called when a Disconnect or a sign-out starts: the phase still reads as on while macOS stops the tunnel.
+    func close() {
+        question = PauseQuestion()
+        guard let window = alert?.window else { return }
+        alert = nil
+        window.orderOut(nil)
+        // With no other window of the app, the keyboard goes back to the app that had it.
+        if NSApp.isActive, !NSApp.windows.contains(where: { $0.isVisible && $0.canBecomeMain }) { NSApp.hide(nil) }
+    }
+
+    /// Until `asked` is answered.
+    private func follow(_ asked: NSAlert?) {
+        guard let asked, alert === asked else { return }
+        question.follow(on: withObservationTracking { on } onChange: { [weak asked] in Task { @MainActor in self.follow(asked) } })
+        if !question.open { close() }
+    }
+
+    @objc private func pause() { answer(true) }
+    @objc private func cancel() { answer(false) }
+    private func answer(_ pause: Bool) {
+        let go = question.answer(pause: pause, on: on)
+        close()
+        if go { AppModel.shared.pause(PauseQuestion.minutes) }
+    }
 }

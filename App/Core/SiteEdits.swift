@@ -22,7 +22,7 @@ nonisolated enum SiteEdits {
     }
 
     /// Why no website can be added at the limit, in the sheet and on the buttons that open it.
-    static let full = "A profile holds up to \(Sites.max) websites"
+    static let full = "A profile holds up to \(Units.number(Sites.max)) websites"
 
     /// An address under `name`, to show what "every address under it" means: "www.netflix.com".
     static func also(_ name: String) -> String { "www." + name }
@@ -79,8 +79,8 @@ nonisolated enum SiteEdits {
         return setup.routes.first { $0.id != setup.defaultRoute }?.id ?? DIRECT
     }
 
-    /// The remove-route confirmation's sentence on websites, nil when none use it.
+    /// A removal confirmation's sentence on website rules, nil when none go.
     static func losing(_ n: Int) -> String? {
-        n == 0 ? nil : n == 1 ? "1 website follows its app again." : "\(n) websites follow their apps again."
+        n == 0 ? nil : "\(n == 1 ? "1 website rule is" : "\(Units.number(n)) website rules are") removed. A broader rule like Direct or Block takes over. Otherwise the app's route applies."
     }
 }

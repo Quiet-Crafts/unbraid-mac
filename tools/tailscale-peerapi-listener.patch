@@ -1,0 +1,68 @@
+Changes to Tailscale v1.102.1-sing-box-1.14-mod.5.0.20261019070639-79c1732442a9 (BSD-3-Clause),
+made by the unbraid authors on 2026-12-25:
+With netstack for everything, the PeerAPI has no listener of the system any more, as on Android already: peers are answered
+in netstack, before the system.
+
+Tests: TestPeerAPIListensOnlyInNetstack
+
+diff --git a/ipn/ipnlocal/peerapi.go b/ipn/ipnlocal/peerapi.go
+index 9d3f26b..4eaf9e3 100644
+--- a/ipn/ipnlocal/peerapi.go
++++ b/ipn/ipnlocal/peerapi.go
+@@ -58,8 +58,8 @@ func (s *peerAPIServer) listen(ip netip.Addr, tunIfIndex int) (ln net.Listener,
+ 	// Android for whatever reason often has problems creating the peerapi listener.
+ 	// But since we started intercepting it with netstack, it's not even important that
+ 	// we have a real kernel-level listener. So just create a dummy listener on Android
+-	// and let netstack intercept it.
+-	if runtime.GOOS == "android" {
++	// and let netstack intercept it. The same wherever netstack has all traffic.
++	if runtime.GOOS == "android" || s.b.sys.IsNetstack() {
+ 		return newFakePeerAPIListener(ip), nil
+ 	}
+ 
+@@ -85,10 +85,6 @@ func (s *peerAPIServer) listen(ip netip.Addr, tunIfIndex int) (ln net.Listener,
+ 		}
+ 	}
+ 
+-	if s.b.sys.IsNetstack() {
+-		ipStr = ""
+-	}
+-
+ 	tcp4or6 := "tcp4"
+ 	if ip.Is6() {
+ 		tcp4or6 = "tcp6"
+diff --git a/ipn/ipnlocal/peerapi_listen_test.go b/ipn/ipnlocal/peerapi_listen_test.go
+new file mode 100644
+index 0000000..237bd84
+--- /dev/null
++++ b/ipn/ipnlocal/peerapi_listen_test.go
+@@ -0,0 +1,29 @@
++package ipnlocal
++
++import (
++	"net/netip"
++	"testing"
++
++	"github.com/sagernet/tailscale/net/tstun"
++	"github.com/sagernet/tailscale/tsd"
++	"github.com/sagernet/tailscale/types/logger"
++)
++
++// With netstack the connections of peers never reach the system, so nothing listens there.
++func TestPeerAPIListensOnlyInNetstack(t *testing.T) {
++	sys := tsd.NewSystem()
++	tun := tstun.Wrap(logger.Discard, tstun.NewFake(), sys.UserMetricsRegistry(), sys.Bus.Get())
++	defer tun.Close()
++	sys.Set(tun)
++	server := &peerAPIServer{b: &LocalBackend{sys: sys, logf: logger.Discard}}
++	for _, address := range []string{"100.64.0.1", "fd7a:115c:a1e0::1"} {
++		ln, err := server.listen(netip.MustParseAddr(address), 0)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer ln.Close()
++		if _, standIn := ln.(*fakePeerAPIListener); !standIn {
++			t.Errorf("%s: listens on %v", address, ln.Addr())
++		}
++	}
++}

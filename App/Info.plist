@@ -22,6 +22,20 @@
 				<string>app.unbraid.backup</string>
 			</array>
 		</dict>
+		<!-- Finder's Share menu: macOS lets the sandboxed Share extension open files only in an app that claims their type.
+		     Rank None claims every file without offering unbraid in Open With. -->
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>File</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>None</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>public.data</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -54,6 +68,12 @@
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSLocationUsageDescription</key>
+	<string>unbraid reads the name of your Wi-Fi only if you turn on profiles by Wi-Fi name or pause on trusted Wi-Fi. macOS counts that name as location. It stays on this Mac; profile names are also in backups you save.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>unbraid reads the name of your Wi-Fi only if you turn on profiles by Wi-Fi name or pause on trusted Wi-Fi. macOS counts that name as location. It stays on this Mac; profile names are also in backups you save.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>unbraid saves files your other devices send you into your Downloads folder.</string>
 	<key>LSUIElement</key>
 	<true/>
 	<key>UTExportedTypeDeclarations</key>

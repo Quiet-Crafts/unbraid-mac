@@ -1,0 +1,247 @@
+Changes to sing-box v1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-25:
+What a peer sends to this device's own Tailscale addresses, and no listener of tsnet takes, is refused at the first packet
+(own_address.go), before a connection is made for it; without an address (signed out) everything is. Every other destination
+goes to the router as before.
+
+Tests: TestOwnAddressIsRefusedAtTheFirstPacket, TestOtherDestinationsReachTheRouter, TestOwnListenerIsAskedFirst,
+TestNoAddressIsRefusedToo
+
+diff --git a/protocol/tailscale/endpoint.go b/protocol/tailscale/endpoint.go
+index 72663fa..141d682 100644
+--- a/protocol/tailscale/endpoint.go
++++ b/protocol/tailscale/endpoint.go
+@@ -542,6 +542,9 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 		})
+ 	}
+ 	fallbackTCPCloser := t.server.RegisterFallbackTCPHandler(func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
++		if t.ownAddress(dst.Addr()) {
++			return nil, false
++		}
+ 		return func(conn net.Conn) {
+ 			ctx := log.ContextWithNewID(t.ctx)
+ 			source := M.SocksaddrFrom(src.Addr(), src.Port())
+@@ -588,7 +591,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 	netstack := t.server.ExportNetstack()
+ 	if netstack != nil {
+ 		previousTCP := netstack.GetTCPHandlerForFlow
+-		netstack.GetTCPHandlerForFlow = func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
++		netstack.GetTCPHandlerForFlow = refuseOwn(t.ownAddress, previousTCP, func(src, dst netip.AddrPort) (handler func(net.Conn), intercept bool) {
+ 			if previousTCP != nil {
+ 				handler, intercept = previousTCP(src, dst)
+ 				if handler != nil || !intercept {
+@@ -601,10 +604,10 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 				destination := M.SocksaddrFrom(dst.Addr(), dst.Port())
+ 				t.NewConnectionEx(ctx, conn, source, destination, nil)
+ 			}, true
+-		}
++		})
+ 
+ 		previousUDP := netstack.GetUDPHandlerForFlow
+-		netstack.GetUDPHandlerForFlow = func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
++		netstack.GetUDPHandlerForFlow = refuseOwn(t.ownAddress, previousUDP, func(src, dst netip.AddrPort) (handler func(nettype.ConnPacketConn), intercept bool) {
+ 			if previousUDP != nil {
+ 				handler, intercept = previousUDP(src, dst)
+ 				if handler != nil || !intercept {
+@@ -618,7 +621,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 				packetConn := bufio.NewUnbindPacketConnWithAddr(conn, destination)
+ 				t.NewPacketConnectionEx(ctx, packetConn, source, destination, nil)
+ 			}, true
+-		}
++		})
+ 	}
+ 
+ 	sshEnabled := t.sshServerOptions != nil && t.sshServerOptions.Enabled
+diff --git a/protocol/tailscale/own_address.go b/protocol/tailscale/own_address.go
+new file mode 100644
+index 0000000..a259a3b
+--- /dev/null
++++ b/protocol/tailscale/own_address.go
+@@ -0,0 +1,25 @@
++//go:build with_gvisor
++
++package tailscale
++
++import "net/netip"
++
++// ownAddress: one of this device's addresses. Without any (signed out), every address counts as one.
++func (t *Endpoint) ownAddress(address netip.Addr) bool {
++	addr4, addr6 := t.server.TailscaleIPs()
++	return !addr4.IsValid() && !addr6.IsValid() || address.IsValid() && (address == addr4 || address == addr6)
++}
++
++// refuseOwn: what a peer sends to this device itself is for tsnet's own listeners; anything else is refused at the
++// first packet, so no connection is made for it. All other destinations go on to the router.
++func refuseOwn[H any](own func(netip.Addr) bool, listeners, router func(src, dst netip.AddrPort) (H, bool)) func(src, dst netip.AddrPort) (H, bool) {
++	return func(src, dst netip.AddrPort) (handler H, intercept bool) {
++		if !own(dst.Addr()) {
++			return router(src, dst)
++		}
++		if listeners != nil {
++			return listeners(src, dst)
++		}
++		return handler, true
++	}
++}
+diff --git a/protocol/tailscale/own_address_test.go b/protocol/tailscale/own_address_test.go
+new file mode 100644
+index 0000000..3afd276
+--- /dev/null
++++ b/protocol/tailscale/own_address_test.go
+@@ -0,0 +1,157 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++	"syscall"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/tailscale/ipn/store/mem"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsnet"
++	tsLogger "github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/types/nettype"
++)
++
++var ownAddresses = []netip.Addr{netip.MustParseAddr("100.64.0.1"), netip.MustParseAddr("fd7a:115c:a1e0::1")}
++
++// ownRig is Tailscale's network stack with this device's addresses, hooked up as the endpoint does it, and what reaches
++// the router.
++type ownRig struct {
++	*testing.T
++	server  *tsnet.Server
++	routed  chan netip.AddrPort
++	connect func(address netip.Addr, port uint16) (net.Conn, error)
++	send    func(address netip.Addr, port uint16)
++	handler func(destination netip.AddrPort) (tcp, udp bool)
++}
++
++func newOwnRig(t *testing.T) *ownRig {
++	server := &tsnet.Server{
++		Dir: t.TempDir(), Store: new(mem.Store), Ephemeral: true, Hostname: "engine", ControlURL: "http://127.0.0.1:1",
++		Dialer: noNetwork{}, Logf: tsLogger.Discard, UserLogf: tsLogger.Discard,
++	}
++	if err := server.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = server.Close() })
++	ns := server.ExportNetstack()
++	var prefixes []netip.Prefix
++	for _, own := range ownAddresses {
++		prefixes = append(prefixes, netip.PrefixFrom(own, own.BitLen()))
++	}
++	ns.UpdateNetstackIPs(&netmap.NetworkMap{SelfNode: (&tailcfg.Node{Addresses: prefixes}).View()})
++	r := &ownRig{T: t, server: server, routed: make(chan netip.AddrPort, 8)}
++	own := func(address netip.Addr) bool { return address == ownAddresses[0] || address == ownAddresses[1] }
++	ns.GetTCPHandlerForFlow = refuseOwn(own, ns.GetTCPHandlerForFlow, func(_, dst netip.AddrPort) (func(net.Conn), bool) {
++		return func(conn net.Conn) { r.routed <- dst; conn.Close() }, true
++	})
++	ns.GetUDPHandlerForFlow = refuseOwn(own, ns.GetUDPHandlerForFlow, func(_, dst netip.AddrPort) (func(nettype.ConnPacketConn), bool) {
++		return func(conn nettype.ConnPacketConn) { r.routed <- dst; conn.Close() }, true
++	})
++	remote := func(address netip.Addr, port uint16) (tcpip.FullAddress, tcpip.NetworkProtocolNumber) {
++		protocol := tcpip.NetworkProtocolNumber(header.IPv6ProtocolNumber)
++		if address.Is4() {
++			protocol = header.IPv4ProtocolNumber
++		}
++		return tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tcpip.AddrFromSlice(address.AsSlice()), Port: port}, protocol
++	}
++	r.connect = func(address netip.Addr, port uint16) (net.Conn, error) {
++		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
++		defer cancel()
++		to, protocol := remote(address, port)
++		return gonet.DialContextTCP(ctx, ns.ExportIPStack(), to, protocol)
++	}
++	r.send = func(address netip.Addr, port uint16) {
++		to, protocol := remote(address, port)
++		conn, err := gonet.DialUDP(ns.ExportIPStack(), nil, &to, protocol)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer conn.Close()
++		_, _ = conn.Write([]byte("query"))
++		time.Sleep(50 * time.Millisecond)
++	}
++	r.handler = func(destination netip.AddrPort) (bool, bool) {
++		source := netip.MustParseAddrPort("100.64.0.2:4000")
++		tcp, _ := ns.GetTCPHandlerForFlow(source, destination)
++		udp, _ := ns.GetUDPHandlerForFlow(source, destination)
++		return tcp != nil, udp != nil
++	}
++	return r
++}
++
++// A port of this device that nothing serves: a reset at once, and the router hears nothing.
++func TestOwnAddressIsRefusedAtTheFirstPacket(t *testing.T) {
++	r := newOwnRig(t)
++	for _, own := range ownAddresses {
++		if conn, err := r.connect(own, 80); err == nil {
++			conn.Close()
++			t.Errorf("%v: accepted", own)
++		} else if !errors.Is(err, syscall.ECONNREFUSED) {
++			t.Errorf("%v: %v", own, err)
++		}
++		r.send(own, 5353)
++	}
++	select {
++	case destination := <-r.routed:
++		t.Error("the router got a flow to ", destination)
++	default:
++	}
++}
++
++// What is behind this device, or beyond it, stays the router's.
++func TestOtherDestinationsReachTheRouter(t *testing.T) {
++	r := newOwnRig(t)
++	for _, other := range []string{"192.0.2.7:80", "[2001:db8::7]:80", "100.64.0.9:80"} {
++		if tcp, udp := r.handler(netip.MustParseAddrPort(other)); !tcp || !udp {
++			t.Errorf("%s: TCP %v, UDP %v", other, tcp, udp)
++		}
++	}
++}
++
++// A listener of Tailscale's own keeps its port.
++func TestOwnListenerIsAskedFirst(t *testing.T) {
++	r := newOwnRig(t)
++	for _, own := range ownAddresses {
++		listener, err := r.server.Listen("tcp", netip.AddrPortFrom(own, 8080).String())
++		if err != nil {
++			t.Fatal(err)
++		}
++		conn, err := r.connect(own, 8080)
++		if err != nil {
++			t.Fatalf("%v: %v", own, err)
++		}
++		// Accept waits for ever when the router got it: the close ends that.
++		late := time.AfterFunc(5*time.Second, func() { listener.Close() })
++		accepted, err := listener.Accept()
++		late.Stop()
++		if err != nil {
++			t.Fatalf("%v: the listener got nothing: %v", own, err)
++		}
++		accepted.Close()
++		conn.Close()
++		listener.Close()
++	}
++}
++
++// Signed out, or not signed in yet: there is no address to compare with, and nothing for the router either.
++func TestNoAddressIsRefusedToo(t *testing.T) {
++	endpoint := &Endpoint{server: newOwnRig(t).server}
++	if addr4, addr6 := endpoint.server.TailscaleIPs(); addr4.IsValid() || addr6.IsValid() {
++		t.Fatal("this server has an address")
++	}
++	if !endpoint.ownAddress(ownAddresses[0]) || !endpoint.ownAddress(ownAddresses[1]) {
++		t.Error("goes to the router")
++	}
++}

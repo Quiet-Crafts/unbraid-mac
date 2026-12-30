@@ -15,7 +15,8 @@ struct SpeedTestView: View {
     }()
     @State private var selected: Set<String> = []
     @State private var nearest: Set<String> = []
-    @State private var pastTests: [TestResult] = []
+    /// This month's solo speed tests, for the data a combined run may use on a metered network.
+    @State private var month: StatsView?
     @State private var consent = false
     @State private var confirmNode = false
     /// Set while the consent sheet closes after "Agree and Test", so the node warning appears once it is gone.
@@ -110,13 +111,12 @@ struct SpeedTestView: View {
                     if test.all?.metered == true {
                         let going = (test.all?.legs ?? []).filter { $0.server != nil && !$0.limited && $0.error == nil && (!$0.missing || nearest.contains($0.exit)) }
                         let setup = Connection.shared.running ?? model.setup
-                        let best = going.compactMap { leg in pastTests.filter { $0.exit == StatsMath.idOf(leg.exit, setup: setup) }.max { $0.down + $0.up < $1.down + $1.up } }
-                        if best.count == going.count && !best.isEmpty {
-                            let gb = best.reduce(0.0) { $0 + Double($1.down + $1.up) * 10 / 8 / 1_000_000_000 }
-                            Text("On a metered connection: about \(gb.formatted(.number.precision(.fractionLength(1)))) GB in 20 seconds, from each route's best test. Actual use may differ.")
-                        } else { Text("This network is metered. Data use can't be estimated for every route and may be several GB.") }
+                        if let month, !going.isEmpty {
+                            Text(StatsMath.meteredEstimate(going.map { month.tests[StatsMath.idOf($0.exit, setup: setup)] }, from: month.from, to: month.to))
+                        }
                     }
-                    Text("Up to \(max(0, SpeedTest.perDay - Store.shared.testsToday)) tests left today.")
+                    let left = max(0, SpeedTest.perDay - Store.shared.testsToday)
+                    Text(left == 0 ? "No tests left today." : "Up to \(left) test\(left == 1 ? "" : "s") left today.")
                     ForEach(test.all?.legs ?? [], id: \.exit) { leg in
                         let name = options.first(where: { $0.id == leg.exit })?.name ?? leg.exit
                         if leg.missing && leg.server != nil {
@@ -131,7 +131,7 @@ struct SpeedTestView: View {
                 Button("Cancel") { test.cancel() }.keyboardShortcut(.cancelAction).contentButton()
                 Button("Start Test") { test.goAll(nearest: nearest) }.keyboardShortcut(.defaultAction).contentButton(prominent: true)
             }
-            .task { pastTests = await Stats.shared.tests() }
+            .task { month = await Stats.shared.view(.month) }
         }
         .sheet(isPresented: $history) { HistorySheet().environment(model) }
         .sheet(isPresented: $consent, onDismiss: {
@@ -139,7 +139,7 @@ struct SpeedTestView: View {
         }) {
             ConsentSheet(title: Text("Speed tests use M-Lab").font(.system(size: 15, weight: .semibold)), rows: [
                 ("speedometer", "Measurement Lab (M-Lab) is an open platform run by researchers. A test asks for one of its servers in your route's country; for your own servers and Tailscale nodes M-Lab picks a nearby one. Ten seconds each way."),
-                ("clock.arrow.circlepath", "M-Lab publishes every test's results openly and keeps them, with the public IP address of the route you test: a VPN server's, or your home's for a home route or a Tailscale exit node at home."),
+                ("clock.arrow.circlepath", "M-Lab publishes every test's results openly and keeps them, with the public IP address it sees for each route. This can differ from the server or node address saved on this Mac."),
                 ("nosign", "Also sent: the time, the app's name and version, the route's country when it's known, and, when routes are tested together, how many. Nothing about your Mac or accounts. Up to \(SpeedTest.perDay) tests a day."),
             ], action: "Agree and Test", width: 480, buttonSpacing: 12, footerTop: 8, accept: {
                 test.consented = true
@@ -185,7 +185,7 @@ struct SpeedTestView: View {
     }
 
     private func choice(_ id: String, _ r: Route?, label: String? = nil) -> Choice {
-        Choice(id: id, name: r.map { route in label ?? route.name } ?? id, via: r?.source ?? "", node: false, mark: r.map { Ink.mark($0.hue) } ?? Palette.direct,
+        Choice(id: id, name: r.map { route in label ?? route.choiceName } ?? id, via: r?.source ?? "", node: false, mark: r.map { Ink.mark($0.hue) } ?? Palette.direct,
                text: r.map { Ink.route($0.hue) } ?? Palette.direct, viaMark: r?.viaMark == true)
     }
 
@@ -267,7 +267,7 @@ struct SpeedTestView: View {
                     ProgressView().controlSize(.small)
                 } else {
                     Button(phase == .paused ? "Resume" : "Connect") { model.connect(observeKey: true) }
-                        .contentButton(prominent: true)
+                        .contentButton(prominent: true).disabled(!model.canConnect)
                 }
             }
         }
@@ -305,6 +305,10 @@ struct SpeedTestView: View {
                     }
                 }
 
+                if Connection.shared.offersExitNode {
+                    Text("Tailscale exit nodes are left out while this Mac is offered as an exit node.")
+                        .foregroundStyle(Ink.dim).frame(maxWidth: .infinity, alignment: .leading)
+                }
                 if !testing, let startBlock {
                     Label(startBlock, systemImage: "exclamationmark.triangle.fill").foregroundStyle(Ink.failedText)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -388,7 +392,7 @@ struct SpeedTestView: View {
             ForEach(setup.routes) { route in
                 Toggle(isOn: Binding(get: { selected.contains(route.id) }, set: { if $0 { selected.insert(route.id) } else { selected.remove(route.id) } })) {
                     VStack(alignment: .leading) {
-                        Text(route.name)
+                        Text(route.choiceName)
                         if !running.contains(route.id) { Text("connects for the test").font(.system(size: 12)).foregroundStyle(Ink.dim) }
                     }
                 }.disabled(test.testing)
@@ -690,11 +694,21 @@ private struct HistorySheet: View {
     private let model = AppModel.shared
     @Environment(\.dismiss) private var dismiss
     @State private var tests: [TestResult]?
+    @State private var exits: [String: ExitInfo] = [:]
 
     private struct Row: Identifiable { var id: Int; var t: TestResult }
     /// "21 Oct, 14:05" or "Oct 21, 2:05 PM": the day, month and clock as the user's locale writes them.
     private func date(_ t: TestResult) -> String {
         Date(timeIntervalSince1970: Double(t.at) / 1000).formatted(.dateTime.day().month(.abbreviated).hour().minute())
+    }
+    private func name(_ t: TestResult) -> String {
+        if let ex = exits[t.exit]?.forTest(t) { return ex.name }
+        return t.server.isEmpty ? t.exit : t.server
+    }
+    private func detail(_ t: TestResult) -> String {
+        let ex = exits[t.exit]?.forTest(t)
+        let server = t.server.isEmpty ? (ex?.title ?? t.exit) : t.server
+        return [t.via, ex?.label(server) ?? server].filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     var body: some View {
@@ -708,7 +722,7 @@ private struct HistorySheet: View {
                         VStack(alignment: .leading, spacing: 8) {
                             Text("Best download").overline()
                             Figure(value: Units.mbps(Double(best.down)), unit: "Mbps")
-                            Text("\(StatsMath.matchingRoute(best.exit, setup: model.setup)?.name ?? best.server) · \(date(best)) · download").font(.system(size: 12)).foregroundStyle(Ink.text)
+                            Text("\(name(best)) · \(date(best)) · download").font(.system(size: 12)).foregroundStyle(Ink.text)
                         }
                         .accessibilityElement(children: .combine)
                     }
@@ -724,10 +738,10 @@ private struct HistorySheet: View {
                             VStack(alignment: .leading) {
                                 Text("All · \(row.t.n) exits")
                                 ForEach(StatsMath.historyLegs(row.t, rows: tests ?? []), id: \.at) { leg in
-                                    Text("\(StatsMath.matchingRoute(leg.exit, setup: model.setup)?.name ?? leg.server) · with \(max(0, leg.n - 1)) others")
+                                    Text("\(name(leg)) · \(StatsMath.withOthers(leg.n))")
                                 }
                             }
-                        } else { Text([row.t.via, row.t.server].filter { !$0.isEmpty }.joined(separator: " · ")).lineLimit(1) }
+                        } else { Text(detail(row.t)).lineLimit(1) }
                     }
                 }
                 .tableStyle(.inset(alternatesRowBackgrounds: false)).scrollContentBackground(.hidden).background(Ink.surface)
@@ -741,6 +755,11 @@ private struct HistorySheet: View {
         .onExitCommand { dismiss() }
         .font(.system(size: 13)).monospacedDigit()
         .frame(height: 520)
-        .task { let t = await Stats.shared.tests(); if !Task.isCancelled { tests = t } }
+        .task {
+            let t = await Stats.shared.tests()
+            let stored = await Stats.shared.exits()
+            let ex = StatsMath.statsExits(setup: model.setup, running: Connection.shared.running, stored: stored)
+            if !Task.isCancelled { tests = t; exits = ex }
+        }
     }
 }

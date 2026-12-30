@@ -91,7 +91,9 @@ struct EngineWalk {
                     XCTFail("unsupported resolve strategy"); return false
                 }
             case "port": hit = hit && network != "icmp" && ((v as? [Int])?.contains(port) ?? ((v as? Int) == port))
-            case "ip_cidr": hit = hit && ip.map { ip in Self.strings(v).contains { Self.inCidr(ip, $0) } } == true
+            case "ip_cidr":
+                let addresses = dns?.answer?.addresses ?? [ip].compactMap { $0 }
+                hit = hit && addresses.contains { ip in Self.strings(v).contains { Self.inCidr(ip, $0) } }
             case "process_path_regex":
                 hit = hit && process.map { p in
                     Self.strings(v).contains { (try? NSRegularExpression(pattern: $0))?.firstMatch(in: p, range: NSRange(p.startIndex..., in: p)) != nil }

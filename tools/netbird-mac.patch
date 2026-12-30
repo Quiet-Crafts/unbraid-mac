@@ -1,0 +1,790 @@
+Changes to NetBird v0.86.0's client (BSD-3-Clause), made by the unbraid authors on 2026-12-28, on top of
+netbird-embed.patch, for macOS:
+The client looks its own servers, relays and sign-in pages up through the resolver the app gives it (client/net).
+It tells the management server no serial number, model, hardware ID or hardware address, and which files exist or which
+programs run is never answered. It starts no other program to describe this computer.
+No keychain is read or helper program started for a server's certificate check, and a company's device policy for NetBird's own app is not read.
+It never touches the files of an installed NetBird app's updater.
+A record that points outside NetBird's zones is left to the app's own DNS rules, as on Android.
+
+diff --git a/client/embed/embed.go b/client/embed/embed.go
+index 3d32c09..c89cefb 100644
+--- a/client/embed/embed.go
++++ b/client/embed/embed.go
+@@ -21,7 +21,6 @@ import (
+ 	"github.com/netbirdio/netbird/client/internal/auth"
+ 	"github.com/netbirdio/netbird/client/internal/peer"
+ 	"github.com/netbirdio/netbird/client/internal/profilemanager"
+-	"github.com/netbirdio/netbird/client/mdm"
+ 	"github.com/netbirdio/netbird/client/netevents"
+ 	nbssh "github.com/netbirdio/netbird/client/ssh"
+ 	"github.com/netbirdio/netbird/client/system"
+@@ -262,10 +261,8 @@ func New(opts Options) (*Client, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("create config: %w", err)
+ 	}
+-	// Embedded path runs without the daemon Server: apply the active
+-	// MDM policy explicitly so a forced ManagementURL / PSK / other
+-	// managed key takes effect on this embedded engine instance.
+-	config.ApplyMDMPolicy(mdm.NewLoader(nil).Load())
++	// A company's device policy for NetBird's own app is not read: it is not meant for unbraid, and could switch on
++	// servers and remote jobs here.
+ 
+ 	if opts.PrivateKey != "" && opts.PrivateKey != config.PrivateKey {
+ 		config.PrivateKey = opts.PrivateKey
+diff --git a/client/internal/auth/device_flow.go b/client/internal/auth/device_flow.go
+index d4d3fc7..615351b 100644
+--- a/client/internal/auth/device_flow.go
++++ b/client/internal/auth/device_flow.go
+@@ -15,6 +15,7 @@ import (
+ 
+ 	log "github.com/sirupsen/logrus"
+ 
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/util/embeddedroots"
+ )
+ 
+@@ -104,7 +105,7 @@ func NewDeviceAuthorizationFlow(config DeviceAuthProviderConfig) (*DeviceAuthori
+ 	if !signInHTTPS(config.DeviceAuthEndpoint) || !signInHTTPS(config.TokenEndpoint) {
+ 		return nil, ErrSignInHTTPS
+ 	}
+-	httpTransport := http.DefaultTransport.(*http.Transport).Clone()
++	httpTransport := nbnet.HTTPTransport()
+ 	httpTransport.MaxIdleConns = 5
+ 
+ 	certPool, err := x509.SystemCertPool()
+diff --git a/client/internal/auth/pkce_flow.go b/client/internal/auth/pkce_flow.go
+index 8731590..b59bb86 100644
+--- a/client/internal/auth/pkce_flow.go
++++ b/client/internal/auth/pkce_flow.go
+@@ -21,6 +21,7 @@ import (
+ 	"golang.org/x/oauth2"
+ 
+ 	"github.com/netbirdio/netbird/client/internal/templates"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/shared/management/client/common"
+ )
+ 
+@@ -269,13 +270,10 @@ func (p *PKCEAuthorizationFlow) startServer(server *http.Server, path string, to
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc(path, func(w http.ResponseWriter, req *http.Request) {
+ 		log.Infof("pkce flow: received authorization callback from IdP")
+-		client := &http.Client{CheckRedirect: signInRedirect}
++		transport := nbnet.HTTPTransport()
++		client := &http.Client{CheckRedirect: signInRedirect, Transport: transport}
+ 		if cert := p.providerConfig.ClientCertPair; cert != nil {
+-			client.Transport = &http.Transport{
+-				TLSClientConfig: &tls.Config{
+-					Certificates: []tls.Certificate{*cert},
+-				},
+-			}
++			transport.TLSClientConfig = &tls.Config{Certificates: []tls.Certificate{*cert}}
+ 		}
+ 
+ 		ctx := context.WithValue(req.Context(), oauth2.HTTPClient, client)
+@@ -424,7 +422,7 @@ func isRedirectURLPortUsed(redirectURL string, excludedRanges []excludedPortRang
+ 		return true
+ 	}
+ 
+-	return isPortListening(parsedURL.Hostname(), port)
++	return isPortListening(callbackListenAddr(parsedURL))
+ }
+ 
+ // canBindCallbackPort probes the port with the bind the callback server makes. A dial alone
+@@ -452,13 +450,8 @@ func callbackListenAddr(parsedURL *url.URL) string {
+ 	return net.JoinHostPort(host, parsedURL.Port())
+ }
+ 
+-func isPortListening(host, port string) bool {
+-	// FreeBSD 15 disables connecting to INADDR_ANY (0.0.0.0) as a localhost
+-	// alias by default, ensure explicit ip for localhost.
+-	if host == "" {
+-		host = "127.0.0.1"
+-	}
+-	addr := net.JoinHostPort(host, port)
++// isPortListening asks the numeric address the callback server binds, so no name is looked up.
++func isPortListening(addr string) bool {
+ 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+ 	if err != nil {
+ 		return false
+diff --git a/client/internal/certproof/collect_darwin.go b/client/internal/certproof/collect_darwin.go
+index cc21563..ccddc94 100644
+--- a/client/internal/certproof/collect_darwin.go
++++ b/client/internal/certproof/collect_darwin.go
+@@ -23,48 +23,18 @@ const helperTimeout = 30 * time.Second
+ // userHelperBackoff holds off asking a user's keychain again after it proved nothing.
+ var userHelperBackoff = newHelperBackoff()
+ 
+-// CollectProofs answers the certificate challenges in checks from every store this Mac
+-// can reach. The root daemon reads the System keychain itself, which is where MDM
+-// installs device identities, and reaches the console user's login keychain only by
+-// launching a helper into that user's session. A Mac sitting at the login window
+-// therefore yields device proofs alone.
+-func CollectProofs(ctx context.Context, checks []*proto.Checks, peerKey []byte, cfg Config) []certposture.Proof {
+-	challenges := certificateChallenges(checks)
+-	if len(challenges) == 0 {
++// CollectProofs proves nothing here: inside unbraid no keychain is read for the account's server, and no helper program is
++// started in a user's session. A server that asks for a device certificate gets none.
++func CollectProofs(_ context.Context, checks []*proto.Checks, _ []byte, _ Config) []certposture.Proof {
++	if len(certificateChallenges(checks)) == 0 {
+ 		logNoChallenges(checks)
+-		return nil
+ 	}
+-
+-	// A helper already runs inside the user's session, so it reads its own keychain
+-	// directly and must never launch another one.
+-	if os.Geteuid() != 0 {
+-		return CollectChallenges(ctx, DefaultStore(), challenges, peerKey)
+-	}
+-
+-	proofs := CollectChallenges(ctx, DefaultStore(), challenges, peerKey)
+-	if cfg.OwnerUnknown {
+-		return proofs
+-	}
+-
+-	userProofs, err := collectAsConsoleUser(ctx, cfg.ProfileOwner, challenges, peerKey)
+-	if err != nil {
+-		log.Debugf("certificate posture: console user keychain unavailable: %v", err)
+-	}
+-	return mergeProofs(proofs, userProofs)
++	return nil
+ }
+ 
+-// UserContext identifies the user whose keychain a collection would include: the console
+-// user when it owns the active profile, or empty when no user keychain would be asked. A
+-// change means a collection made earlier no longer reflects what this Mac can prove.
+-func UserContext(cfg Config) string {
+-	if os.Geteuid() != 0 || cfg.OwnerUnknown {
+-		return ""
+-	}
+-	user, ok := currentConsoleUser()
+-	if !ok || !user.isOwner(cfg.ProfileOwner) {
+-		return ""
+-	}
+-	return strconv.FormatUint(uint64(user.UID), 10) + ":" + user.Name
++// UserContext names no user: none is ever asked.
++func UserContext(Config) string {
++	return ""
+ }
+ 
+ // collectAsConsoleUser runs the helper inside the desktop session of the logged-in
+diff --git a/client/internal/certproof/collect_mac_test.go b/client/internal/certproof/collect_mac_test.go
+new file mode 100644
+index 0000000..e865027
+--- /dev/null
++++ b/client/internal/certproof/collect_mac_test.go
+@@ -0,0 +1,21 @@
++//go:build darwin && !ios
++
++package certproof
++
++import (
++	"context"
++	"testing"
++
++	"github.com/netbirdio/netbird/shared/management/proto"
++)
++
++// A server that asks for a certificate gets nothing from this Mac's keychains, and no user is asked.
++func TestNoKeychainIsRead(t *testing.T) {
++	checks := []*proto.Checks{{CertificateChallenge: &proto.CertificateChallenge{Nonce: []byte("nonce"), CaCertificates: []string{"ca"}}}}
++	if got := CollectProofs(context.Background(), checks, []byte("key"), Config{}); got != nil {
++		t.Fatalf("proofs were collected: %v", got)
++	}
++	if got := UserContext(Config{}); got != "" {
++		t.Fatalf("a user was named: %q", got)
++	}
++}
+diff --git a/client/internal/connect.go b/client/internal/connect.go
+index 2fdbdec..abd2d6e 100644
+--- a/client/internal/connect.go
++++ b/client/internal/connect.go
+@@ -241,6 +241,19 @@ func (c *ConnectClient) RunOniOS(
+ 	return c.run(mobileDependency, nil, logFilePath)
+ }
+ 
++var cleanUpInstallerFiles = func() error { return installer.New().CleanUpInstallerFiles() }
++
++// cleanUpInstaller removes what NetBird's own updater left. A client inside another app has no updater: those files are
++// the NetBird app's, if one is installed.
++func (c *ConnectClient) cleanUpInstaller() {
++	if c.inMemoryState {
++		return
++	}
++	if err := cleanUpInstallerFiles(); err != nil {
++		log.Errorf("failed to clean up temporary installer file: %v", err)
++	}
++}
++
+ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan struct{}, logPath string) error {
+ 	// Mark the loop as started and signal exit on return so Stop can wait for
+ 	// the loop to finish (and skip the wait if the loop never ran).
+@@ -358,10 +371,7 @@ func (c *ConnectClient) run(mobileDependency MobileDependency, runningChan chan
+ 		c.updateManager.CheckUpdateSuccess(c.ctx)
+ 	}
+ 
+-	inst := installer.New()
+-	if err := inst.CleanUpInstallerFiles(); err != nil {
+-		log.Errorf("failed to clean up temporary installer file: %v", err)
+-	}
++	c.cleanUpInstaller()
+ 
+ 	defer func() {
+ 		c.statusRecorder.SetSessionExpiresAt(time.Time{})
+diff --git a/client/internal/connect_installer_test.go b/client/internal/connect_installer_test.go
+new file mode 100644
+index 0000000..c076cc8
+--- /dev/null
++++ b/client/internal/connect_installer_test.go
+@@ -0,0 +1,17 @@
++package internal
++
++import "testing"
++
++func TestAnEmbeddedClientLeavesTheInstallersFiles(t *testing.T) {
++	was, cleaned := cleanUpInstallerFiles, 0
++	defer func() { cleanUpInstallerFiles = was }()
++	cleanUpInstallerFiles = func() error { cleaned++; return nil }
++	(&ConnectClient{inMemoryState: true}).cleanUpInstaller()
++	if cleaned != 0 {
++		t.Fatal("a client inside another app removed the NetBird app's files")
++	}
++	(&ConnectClient{}).cleanUpInstaller()
++	if cleaned != 1 {
++		t.Fatal("NetBird's own client no longer cleans up")
++	}
++}
+diff --git a/client/internal/dns/mgmt/mgmt.go b/client/internal/dns/mgmt/mgmt.go
+index ddc8cf5..e5784f1 100644
+--- a/client/internal/dns/mgmt/mgmt.go
++++ b/client/internal/dns/mgmt/mgmt.go
+@@ -4,7 +4,6 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
+-	"net"
+ 	"net/url"
+ 	"os"
+ 	"slices"
+@@ -19,6 +18,7 @@ import (
+ 
+ 	dnsconfig "github.com/netbirdio/netbird/client/internal/dns/config"
+ 	"github.com/netbirdio/netbird/client/internal/dns/resutil"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ )
+ 
+@@ -420,7 +420,7 @@ func (m *Resolver) osLookup(ctx context.Context, d domain.Domain, dnsName string
+ 	log.Infof("looking up IP for mgmt domain=%s type=%s", d.SafeString(), dns.TypeToString[qtype])
+ 	defer log.Infof("done looking up IP for mgmt domain=%s type=%s", d.SafeString(), dns.TypeToString[qtype])
+ 
+-	result := resutil.LookupIP(ctx, net.DefaultResolver, network, d.PunycodeString(), qtype)
++	result := resutil.LookupIP(ctx, nbnet.Resolver(), network, d.PunycodeString(), qtype)
+ 	if result.Rcode == dns.RcodeSuccess {
+ 		return resutil.IPsToRRs(dnsName, result.IPs, uint32(m.cacheTTL.Seconds())), nil
+ 	}
+diff --git a/client/internal/dns/local_answer_desktop_test.go b/client/internal/dns/local_answer_desktop_test.go
+new file mode 100644
+index 0000000..999f665
+--- /dev/null
++++ b/client/internal/dns/local_answer_desktop_test.go
+@@ -0,0 +1,50 @@
++package dns
++
++import (
++	"context"
++	"testing"
++
++	"github.com/miekg/dns"
++	"github.com/stretchr/testify/require"
++
++	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbdns "github.com/netbirdio/netbird/dns"
++)
++
++type userspaceWGIface struct{ mocWGIface }
++
++func (*userspaceWGIface) IsUserspaceBind() bool { return true }
++
++// The server a desktop system gets (engine.go, newDnsServer) leaves an outside CNAME to the app too.
++func TestLocalAnswerDesktop(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "true")
++	s, err := NewDefaultServer(context.Background(), DefaultServerConfig{WgInterface: &userspaceWGIface{}})
++	require.NoError(t, err)
++	s.localResolver.Update([]nbdns.CustomZone{{Domain: "example.com", Records: []nbdns.SimpleRecord{
++		{Name: "app.example.com.", Type: int(dns.TypeA), Class: nbdns.DefaultClass, TTL: 60, RData: "10.0.0.1"},
++		{Name: "alias.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "app.example.com."},
++		{Name: "out.example.com.", Type: int(dns.TypeCNAME), Class: nbdns.DefaultClass, TTL: 60, RData: "elsewhere.test."},
++	}}})
++	ask := func(name string) *dns.Msg { return s.LocalAnswer(new(dns.Msg).SetQuestion(name, dns.TypeA)) }
++
++	app := ask("app.example.com.")
++	require.Equal(t, dns.RcodeSuccess, app.Rcode)
++	require.Equal(t, "10.0.0.1", app.Answer[0].(*dns.A).A.String())
++	alias := ask("alias.example.com.")
++	require.Equal(t, dns.RcodeSuccess, alias.Rcode)
++	require.Len(t, alias.Answer, 2)
++	require.Equal(t, dns.RcodeNameError, ask("missing.example.com.").Rcode)
++
++	out := ask("out.example.com.")
++	require.Equal(t, dns.RcodeServerFailure, out.Rcode)
++	require.Len(t, out.Answer, 1)
++	require.Equal(t, "elsewhere.test.", out.Answer[0].(*dns.CNAME).Target)
++}
++
++// NetBird's own client, with a network interface of its own, still resolves the target itself.
++func TestDesktopServerWithoutNetstackResolvesOutside(t *testing.T) {
++	t.Setenv(netstack.EnvUseNetstackMode, "false")
++	s, err := NewDefaultServer(context.Background(), DefaultServerConfig{WgInterface: &userspaceWGIface{}})
++	require.NoError(t, err)
++	require.False(t, s.localResolver.NoExternal)
++}
+diff --git a/client/internal/dns/server.go b/client/internal/dns/server.go
+index 2f55231..d667b11 100644
+--- a/client/internal/dns/server.go
++++ b/client/internal/dns/server.go
+@@ -235,6 +235,8 @@ func NewDefaultServer(ctx context.Context, config DefaultServerConfig) (*Default
+ 	}
+ 
+ 	server := newDefaultServer(ctx, config.WgInterface, dnsService, config.StatusRecorder, config.StateManager, config.DisableSys)
++	// As in NewDefaultServerPermanentUpstream: inside an app, a record's outside target is for the app's own DNS rules.
++	server.localResolver.NoExternal = netstack.IsEnabled()
+ 	return server, nil
+ }
+ 
+diff --git a/client/internal/routemanager/dynamic/route.go b/client/internal/routemanager/dynamic/route.go
+index bb3b1c5..24bd0f0 100644
+--- a/client/internal/routemanager/dynamic/route.go
++++ b/client/internal/routemanager/dynamic/route.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/iface"
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/refcounter"
+ 	"github.com/netbirdio/netbird/client/internal/routemanager/util"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ 	"github.com/netbirdio/netbird/route"
+ 	"github.com/netbirdio/netbird/shared/management/domain"
+ )
+@@ -366,7 +367,7 @@ func determinePrefixChanges(oldPrefixes, newPrefixes []netip.Prefix) (toAdd, toR
+ 
+ // lookupHostIPs resolves d via the system resolver, honoring ctx cancellation.
+ func lookupHostIPs(ctx context.Context, d domain.Domain) ([]net.IP, error) {
+-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, d.PunycodeString())
++	addrs, err := nbnet.Resolver().LookupIPAddr(ctx, d.PunycodeString())
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/client/internal/routemanager/manager.go b/client/internal/routemanager/manager.go
+index 84fc5bf..9b2e57f 100644
+--- a/client/internal/routemanager/manager.go
++++ b/client/internal/routemanager/manager.go
+@@ -737,7 +737,7 @@ func resolveURLsToIPs(urls []string) []net.IP {
+ 			log.Errorf("Failed to parse url %s: %v", rawurl, err)
+ 			continue
+ 		}
+-		ipAddrs, err := net.LookupIP(u.Hostname())
++		ipAddrs, err := nbnet.Resolver().LookupIP(context.Background(), "ip", u.Hostname())
+ 		if err != nil {
+ 			log.Errorf("Failed to resolve host %s: %v", u.Hostname(), err)
+ 			continue
+diff --git a/client/internal/stdnet/stdnet.go b/client/internal/stdnet/stdnet.go
+index 9ddf016..ddcc32a 100644
+--- a/client/internal/stdnet/stdnet.go
++++ b/client/internal/stdnet/stdnet.go
+@@ -18,6 +18,7 @@ import (
+ 	"github.com/pion/transport/v3/stdnet"
+ 
+ 	"github.com/netbirdio/netbird/client/iface/netstack"
++	nbnet "github.com/netbirdio/netbird/client/net"
+ )
+ 
+ const (
+@@ -44,7 +45,7 @@ type Net struct {
+ 	ctx context.Context
+ 
+ 	// resolver looks up the hosts given to ResolveUDPAddr and ResolveTCPAddr; nil
+-	// means net.DefaultResolver.
++	// means nbnet.Resolver.
+ 	resolver *net.Resolver
+ }
+ 
+@@ -122,7 +123,11 @@ func (n *Net) resolveAddr(network, address string) (netip.AddrPort, error) {
+ 	if ipNet == "ip6" {
+ 		lookupNet = "ip"
+ 	}
+-	addrs, err := n.resolver.LookupNetIP(ctx, lookupNet, host)
++	resolver := n.resolver
++	if resolver == nil {
++		resolver = nbnet.Resolver()
++	}
++	addrs, err := resolver.LookupNetIP(ctx, lookupNet, host)
+ 	if err != nil {
+ 		return netip.AddrPort{}, err
+ 	}
+diff --git a/client/net/dialer_dial.go b/client/net/dialer_dial.go
+index 1e27501..1bd3547 100644
+--- a/client/net/dialer_dial.go
++++ b/client/net/dialer_dial.go
+@@ -19,16 +19,22 @@ import (
+ func (d *Dialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+ 	log.Debugf("Dialing %s %s", network, address)
+ 
++	// A dialer can outlive the engine it was made in: each connection asks the resolver in use now.
++	dialer := *d.Dialer
++	if dialer.Resolver == nil {
++		dialer.Resolver = lookups.Load()
++	}
++
+ 	if CustomRoutingDisabled() || AdvancedRouting() {
+-		return d.Dialer.DialContext(ctx, network, address)
++		return dialer.DialContext(ctx, network, address)
+ 	}
+ 
+ 	connID := hooks.GenerateConnID()
+-	if err := callDialerHooks(ctx, connID, address, d.Resolver); err != nil {
++	if err := callDialerHooks(ctx, connID, address, dialer.Resolver); err != nil {
+ 		log.Errorf("Failed to call dialer hooks: %v", err)
+ 	}
+ 
+-	conn, err := d.Dialer.DialContext(ctx, network, address)
++	conn, err := dialer.DialContext(ctx, network, address)
+ 	if err != nil {
+ 		cleanupConnID(connID)
+ 		return nil, fmt.Errorf("d.Dialer.DialContext: %w", err)
+diff --git a/client/net/resolver.go b/client/net/resolver.go
+new file mode 100644
+index 0000000..0911038
+--- /dev/null
++++ b/client/net/resolver.go
+@@ -0,0 +1,82 @@
++package net
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"net/netip"
++	"slices"
++	"strconv"
++	"sync"
++	"sync/atomic"
++)
++
++// lookups answers the names the client itself looks up (its servers, relays and sign-in pages). An app that is this
++// device's DNS server sets it: the system would send those questions back to it. nil: the system's resolver.
++var (
++	lookups atomic.Pointer[net.Resolver]
++	access  sync.Mutex
++	inUse   []*net.Resolver
++)
++
++// SetResolver makes r, the newest one still in use, answer the client's own lookups until the returned function runs.
++func SetResolver(r *net.Resolver) (reset func()) {
++	access.Lock()
++	defer access.Unlock()
++	inUse = append(inUse, r)
++	lookups.Store(r)
++	return func() {
++		access.Lock()
++		defer access.Unlock()
++		inUse = slices.DeleteFunc(inUse, func(other *net.Resolver) bool { return other == r })
++		if n := len(inUse); n > 0 {
++			lookups.Store(inUse[n-1])
++		} else {
++			lookups.Store(nil)
++		}
++	}
++}
++
++// Resolver is the one to ask now.
++func Resolver() *net.Resolver {
++	if r := lookups.Load(); r != nil {
++		return r
++	}
++	return net.DefaultResolver
++}
++
++// ResolveUDPAddr is net.ResolveUDPAddr through [Resolver], an IPv4 address first.
++func ResolveUDPAddr(ctx context.Context, address string) (*net.UDPAddr, error) {
++	host, service, err := net.SplitHostPort(address)
++	if err != nil {
++		return nil, err
++	}
++	port, err := strconv.ParseUint(service, 10, 16)
++	if err != nil {
++		return nil, err
++	}
++	found, err := Resolver().LookupNetIP(ctx, "ip", host)
++	if err != nil {
++		return nil, err
++	}
++	if len(found) == 0 {
++		return nil, &net.DNSError{Err: "no address", Name: host, IsNotFound: true}
++	}
++	best := found[0].Unmap()
++	for _, a := range found {
++		if a = a.Unmap(); a.Is4() {
++			best = a
++			break
++		}
++	}
++	return net.UDPAddrFromAddrPort(netip.AddrPortFrom(best, uint16(port))), nil
++}
++
++// HTTPTransport is the default transport, its names looked up through [Resolver].
++func HTTPTransport() *http.Transport {
++	transport := http.DefaultTransport.(*http.Transport).Clone()
++	transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
++		return (&net.Dialer{Resolver: Resolver()}).DialContext(ctx, network, address)
++	}
++	return transport
++}
+diff --git a/client/net/resolver_test.go b/client/net/resolver_test.go
+new file mode 100644
+index 0000000..02eecec
+--- /dev/null
++++ b/client/net/resolver_test.go
+@@ -0,0 +1,45 @@
++package net
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/http"
++	"sync/atomic"
++	"testing"
++)
++
++// Every way the client looks a name up goes to the resolver in use, never to the system's.
++func TestOwnLookups(t *testing.T) {
++	refused := errors.New("asked")
++	var asked atomic.Int32
++	mine := &net.Resolver{PreferGo: true, Dial: func(context.Context, string, string) (net.Conn, error) { asked.Add(1); return nil, refused }}
++	kept := NewDialer() // made before this engine
++	older := SetResolver(&net.Resolver{PreferGo: true})
++	reset := SetResolver(mine)
++	older()
++	if Resolver() != mine {
++		t.Fatal("an older engine's end took the newer one's resolver away")
++	}
++	for name, ask := range map[string]func() error{
++		"dialer":      func() error { _, err := NewDialer().DialContext(t.Context(), "tcp", "nb.example.org:1"); return err },
++		"kept dialer": func() error { _, err := kept.DialContext(t.Context(), "tcp", "nb.example.org:1"); return err },
++		"address":     func() error { _, err := ResolveUDPAddr(t.Context(), "nb.example.org:1"); return err },
++		"http": func() error {
++			_, err := (&http.Client{Transport: HTTPTransport()}).Get("http://nb.example.org:1/")
++			return err
++		},
++	} {
++		before := asked.Load()
++		if err := ask(); err == nil || asked.Load() == before {
++			t.Errorf("%s: %v, not asked", name, err)
++		}
++	}
++	reset()
++	if Resolver() != net.DefaultResolver {
++		t.Fatal("the resolver outlived its engine")
++	}
++	if a, err := ResolveUDPAddr(t.Context(), "192.0.2.1:53"); err != nil || a.String() != "192.0.2.1:53" {
++		t.Fatal(a, err)
++	}
++}
+diff --git a/client/system/info_darwin.go b/client/system/info_darwin.go
+index deb2b95..c57bee3 100644
+--- a/client/system/info_darwin.go
++++ b/client/system/info_darwin.go
+@@ -5,11 +5,9 @@ package system
+ import (
+ 	"bytes"
+ 	"context"
+-	"os"
+ 	"os/exec"
+ 	"runtime"
+ 	"strings"
+-	"time"
+ 
+ 	"golang.org/x/sys/unix"
+ 
+@@ -18,59 +16,45 @@ import (
+ 	"github.com/netbirdio/netbird/version"
+ )
+ 
+-func UpdateStaticInfoAsync() {
+-	go updateStaticInfo()
+-}
++// UpdateStaticInfoAsync does nothing: the client reads no serial number, model or hardware ID, and asks no cloud service.
++func UpdateStaticInfoAsync() {}
+ 
+-// GetInfo retrieves and parses the system information
++// GetInfo tells the management server what the Android client tells it about a device, without what names the hardware.
++// It starts no other program.
+ func GetInfo(ctx context.Context) *Info {
+ 	utsname := unix.Utsname{}
+-	err := unix.Uname(&utsname)
+-	if err != nil {
++	if err := unix.Uname(&utsname); err != nil {
+ 		log.Warnf("getInfo: %s", err)
+ 	}
+ 	sysName := string(bytes.Split(utsname.Sysname[:], []byte{0})[0])
+ 	machine := string(bytes.Split(utsname.Machine[:], []byte{0})[0])
+ 	release := string(bytes.Split(utsname.Release[:], []byte{0})[0])
+-	swVersion, err := exec.CommandContext(ctx, "sw_vers", "-productVersion").Output()
++	swVersion, err := unix.Sysctl("kern.osproductversion")
+ 	if err != nil {
+-		log.Warnf("got an error while retrieving macOS version with sw_vers, error: %s. Using darwin version instead.\n", err)
+-		swVersion = []byte(release)
++		swVersion = release
+ 	}
+ 
+ 	addrs, err := networkAddresses()
+ 	if err != nil {
+ 		log.Warnf("failed to discover network addresses: %s", err)
+ 	}
+-
+-	start := time.Now()
+-	si := getStaticInfo()
+-	if time.Since(start) > 1*time.Second {
+-		log.Warnf("updateStaticInfo took %s", time.Since(start))
++	for i := range addrs {
++		addrs[i].Mac = ""
+ 	}
+ 
+-	gio := &Info{
+-		Kernel:             sysName,
+-		OSVersion:          strings.TrimSpace(string(swVersion)),
+-		Platform:           machine,
+-		OS:                 sysName,
+-		GoOS:               runtime.GOOS,
+-		CPUs:               runtime.NumCPU(),
+-		KernelVersion:      release,
+-		NetworkAddresses:   addrs,
+-		SystemSerialNumber: si.SystemSerialNumber,
+-		SystemProductName:  si.SystemProductName,
+-		SystemManufacturer: si.SystemManufacturer,
+-		SystemHardwareUUID: si.SystemHardwareUUID,
+-		Environment:        si.Environment,
++	return &Info{
++		Kernel:           sysName,
++		OSVersion:        swVersion,
++		Platform:         machine,
++		OS:               sysName,
++		GoOS:             runtime.GOOS,
++		CPUs:             runtime.NumCPU(),
++		KernelVersion:    release,
++		NetworkAddresses: addrs,
++		Hostname:         extractDeviceName(ctx, "mac"),
++		NetbirdVersion:   version.NetbirdVersion(),
++		UIVersion:        extractUserAgent(ctx),
+ 	}
+-
+-	systemHostname, _ := os.Hostname()
+-	gio.Hostname = extractDeviceName(ctx, systemHostname)
+-	gio.NetbirdVersion = version.NetbirdVersion()
+-	gio.UIVersion = extractUserAgent(ctx)
+-
+-	return gio
+ }
+ 
+ func sysInfo() (serialNumber string, productName string, manufacturer string) {
+@@ -120,3 +104,8 @@ func trimIoRegLine(l string) string {
+ 	s := strings.TrimSpace(kv[1])
+ 	return strings.Trim(s, `"`)
+ }
++
++// checkFileAndProcess reports no file and no program of this computer to a server that asks, as on Android and iOS.
++func checkFileAndProcess(_ context.Context, _ []string) ([]File, error) {
++	return []File{}, nil
++}
+diff --git a/client/system/info_mac_test.go b/client/system/info_mac_test.go
+new file mode 100644
+index 0000000..b7e186f
+--- /dev/null
++++ b/client/system/info_mac_test.go
+@@ -0,0 +1,32 @@
++//go:build darwin && !ios
++
++package system
++
++import (
++	"context"
++	"os"
++	"testing"
++)
++
++func TestInfoNamesNoHardware(t *testing.T) {
++	t.Setenv("PATH", t.TempDir())
++	info := GetInfo(context.WithValue(context.Background(), DeviceNameCtxKey, "desk")) //nolint
++	if info.SystemSerialNumber+info.SystemProductName+info.SystemManufacturer+info.SystemHardwareUUID != "" || info.Environment != (Environment{}) {
++		t.Fatal("the hardware is named")
++	}
++	for _, a := range info.NetworkAddresses {
++		if a.Mac != "" {
++			t.Fatal("a hardware address is reported")
++		}
++	}
++	if real, _ := os.Hostname(); info.Hostname != "desk" || info.OSVersion == "" {
++		t.Fatalf("hostname %q (this computer's is not to be used: %v), system %q", info.Hostname, info.Hostname == real, info.OSVersion)
++	}
++	if GetInfo(context.Background()).Hostname != "mac" {
++		t.Fatal("this computer's own name is reported")
++	}
++	files, err := checkFileAndProcess(context.Background(), []string{"/etc/hosts"})
++	if err != nil || len(files) != 0 {
++		t.Fatal("a file of this computer is reported")
++	}
++}
+diff --git a/client/system/info_source_test.go b/client/system/info_source_test.go
+index 29183e1..716b126 100644
+--- a/client/system/info_source_test.go
++++ b/client/system/info_source_test.go
+@@ -5,6 +5,7 @@ import (
+ 	"net/netip"
+ 	"os"
+ 	"path/filepath"
++	"runtime"
+ 	"testing"
+ 	"time"
+ 
+@@ -23,6 +24,9 @@ func TestInfoSource_CurrentBeforeRefresh(t *testing.T) {
+ }
+ 
+ func TestInfoSource_CurrentReusesRefreshedFiles(t *testing.T) {
++	if runtime.GOOS == "darwin" {
++		t.Skip("no file is reported on macOS")
++	}
+ 	path := filepath.Join(t.TempDir(), "agent")
+ 	require.NoError(t, os.WriteFile(path, nil, 0o600))
+ 	checks := []*proto.Checks{{Files: []string{path}}}
+diff --git a/client/system/process.go b/client/system/process.go
+index fefa7d9..46aef9a 100644
+--- a/client/system/process.go
++++ b/client/system/process.go
+@@ -1,4 +1,4 @@
+-//go:build windows || (linux && !android) || (darwin && !ios) || freebsd
++//go:build windows || (linux && !android) || freebsd
+ 
+ package system
+ 
+diff --git a/client/system/process_test.go b/client/system/process_test.go
+index de1cfc1..7bff2ab 100644
+--- a/client/system/process_test.go
++++ b/client/system/process_test.go
+@@ -1,4 +1,4 @@
+-//go:build windows || (linux && !android) || (darwin && !ios) || freebsd
++//go:build windows || (linux && !android) || freebsd
+ 
+ package system
+ 
+diff --git a/shared/relay/client/dialer/quic/quic.go b/shared/relay/client/dialer/quic/quic.go
+index c11b3b6..567963b 100644
+--- a/shared/relay/client/dialer/quic/quic.go
++++ b/shared/relay/client/dialer/quic/quic.go
+@@ -65,7 +65,7 @@ func (d Dialer) Dial(ctx context.Context, address, serverName string) (dialer.Co
+ 		return nil, fmt.Errorf("listen udp: %w", err)
+ 	}
+ 
+-	udpAddr, err := net.ResolveUDPAddr("udp", quicURL)
++	udpAddr, err := nbnet.ResolveUDPAddr(ctx, quicURL)
+ 	if err != nil {
+ 		return nil, fmt.Errorf("resolve %s: %w", quicURL, err)
+ 	}

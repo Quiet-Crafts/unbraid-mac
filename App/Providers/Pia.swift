@@ -120,7 +120,7 @@ nonisolated struct Pia: Provider {
         let a = try Self.account(account)
         let targets: [(Wg, Server)]
         if let p = loc.pinned {
-            let wg = try Self.target(try await Catalog.unlessOutage { try await catalogue() }, p)
+            let wg = try Self.target(try await Catalog.unlessOutage { try await catalogue() }, p, in: loc)
             var sv = p
             sv.ip = wg.ip
             targets = [(wg, sv)]
@@ -141,9 +141,7 @@ nonisolated struct Pia: Provider {
     }
 
     @concurrent func servers(_ loc: Location, _ account: String, limit: Int) async throws -> [Server] {
-        let list = try await catalogue()
-        let rs = loc.region.map { id in list.filter { $0.id == id } }
-            ?? loc.countryCode.map { c in list.filter { $0.country.caseInsensitiveCompare(c) == .orderedSame } } ?? list
+        let rs = Self.inPlace(try await catalogue(), loc)
         return Array(Self.geoLast(rs).lazy.flatMap { r in r.servers.wg.map { Server(name: $0.cn, host: $0.cn, ip: $0.ip, publicKey: "", load: 0, city: r.city) } }.prefix(limit))
     }
 
@@ -155,14 +153,27 @@ nonisolated struct Pia: Provider {
     /// The region list; tests replace it.
     var catalogue: @Sendable () async throws -> [Region] = { try Pia.parseRegions(try await Http.get(Pia.listUrl)) }
 
-    /// Where a pinned server is now: its saved address while the list still has it under that name, else the list's
-    /// current one; nil list (unreadable) = the saved one. A list without that name no longer has the server.
-    static func target(_ regions: [Region]?, _ p: Server) throws -> Wg {
+    private static func inPlace(_ regions: [Region], _ loc: Location) -> [Region] {
+        regions.filter { r in
+            loc.countryCode.map { r.country.caseInsensitiveCompare($0) == .orderedSame } != false &&
+                (loc.region.map { r.id == $0 } ?? (loc.city == nil || r.city == loc.city))
+        }
+    }
+
+    /// Where a pinned server is now: its saved address while the pin's place still has it under that name, else the only
+    /// one there; nil list (unreadable) = the saved one. PIA lists only some servers, so a name missing altogether keeps it too.
+    static func target(_ regions: [Region]?, _ p: Server, in loc: Location = Location(provider: "pia")) throws -> Wg {
         var wg = Wg(ip: p.ip, cn: p.host)
         if let regions, !regions.isEmpty {
-            let listed = regions.flatMap(\.servers.wg).filter { $0.cn == p.host && Catalog.Entry.publicIPv4($0.ip) }
-            guard let first = listed.first else { throw Catalog.Gone(provider: "PIA", server: p.name) }
-            if !listed.contains(where: { $0.ip == p.ip }) { wg = first }
+            func named(_ rs: [Region]) -> [Wg] { rs.flatMap(\.servers.wg).filter { $0.cn == p.host && Catalog.Entry.publicIPv4($0.ip) } }
+            if named(regions).isEmpty, Catalog.Entry.publicIPv4(p.ip) { return wg }
+            let here = named(inPlace(regions, loc).filter { loc.region != nil || p.city.isEmpty || $0.city == p.city })
+            if !here.contains(where: { $0.ip == p.ip }) {
+                guard let only = here.first, Set(here.map(\.ip)).count == 1 else {
+                    throw Unsupported("PIA can't confirm \(p.name) in this location. Pick the server again")
+                }
+                wg = only
+            }
         }
         guard Catalog.Entry.publicIPv4(wg.ip) else { throw Fail("\(p.name) can't be reached right now") }
         return wg

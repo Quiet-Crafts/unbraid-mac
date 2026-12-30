@@ -54,6 +54,8 @@ nonisolated final class Staging: Sendable {
         let persist: Bool
         /// The setup stamp it was built from (`SetupStamp`), sealed with it; nil from an app older than stamps.
         var setup: String? = nil
+        /// Only for rules that let a browser out (`LetOut`): ConfigVet's checked copy of the same rules without that.
+        var back: String? = nil
         /// The user whose app staged it.
         let uid: uid_t
         let revision: String
@@ -163,14 +165,14 @@ nonisolated final class Staging: Sendable {
 
     /// Keeps a checked configuration; returns its token and revision. The oldest pending one of the same user and purpose
     /// makes room. Refused if that user signed out or reset after `epoch`.
-    func stage(_ config: String, search: String? = nil, persist: Bool, setup: String? = nil, uid: uid_t, epoch: Int, for purpose: Purpose = .run) throws -> (token: String, revision: String) {
+    func stage(_ config: String, search: String? = nil, persist: Bool, setup: String? = nil, back: String? = nil, uid: uid_t, epoch: Int, for purpose: Purpose = .run) throws -> (token: String, revision: String) {
         let token = try Self.token(), revision = Self.revision(config, search: search), t = now()
         try state.withLock { s in
             guard s.epochs[uid, default: 0] == epoch else { throw Fail("Reset while checking the configuration") }
             s.entries = s.entries.filter { $0.value.expires > t }
             let mine = s.entries.filter { $0.value.uid == uid && $0.value.purpose == purpose }
             for old in mine.sorted(by: { $0.value.expires < $1.value.expires }).prefix(max(0, mine.count - Self.capacity + 1)) { s.entries[old.key] = nil }
-            s.entries[token] = Entry(config: config, search: search, persist: persist, setup: setup, uid: uid, revision: revision, purpose: purpose, expires: t + Self.lifetime)
+            s.entries[token] = Entry(config: config, search: search, persist: persist, setup: setup, back: back, uid: uid, revision: revision, purpose: purpose, expires: t + Self.lifetime)
         }
         return (token, revision)
     }
@@ -985,6 +987,23 @@ nonisolated enum SetupStamp {
 /// in base64). The app is told it once that state is stored for good, so it can stop putting the auth key into every
 /// configuration (see `EngineWire.Tailscale.sealed`).
 nonisolated enum TailscaleIdentity {
+    /// Whether a configuration needs its own callbacks into the Tailscale state: another account, or an account whose
+    /// identity was erased while the engine ran ([retired]: those callbacks stay closed). [next] nil = no Tailscale in it.
+    static func needsNewCallbacks(current: String?, retired: Bool, next: String?) -> Bool {
+        guard let next else { return current == nil }
+        return retired || current != next
+    }
+
+    /// Each engine owns one immutable handle. A late callback can only reach its original file.
+    struct Record: Sendable {
+        private let name: String
+        init(owner: uid_t, account: String) {
+            name = ConfigVet.tailscaleDirectory(owner, account: account)
+        }
+        func read(_ vault: Sealed) throws -> Data? { try vault.open(name) }
+        func write(_ data: Data?, in vault: Sealed) -> Bool { vault.write(name, data) }
+    }
+
     /// The current profile's control server, node public key and stable node id; nil unless the state holds all of it
     /// the way tsnet reads it at a start: the machine key, the current profile listed among the known ones (with the same
     /// node and server), and that profile's node key. A node that never signed in, or signed out, has none; so does a
@@ -1013,6 +1032,7 @@ nonisolated enum TailscaleIdentity {
     /// What the extension tells about one engine's Tailscale state, kept apart from the engine so it can be tested.
     struct Tracker {
         let owner: uid_t
+        let account: String
         /// The identity to tell and the stable id of the node it names; nil while there is none to tell.
         private(set) var told: (node: String, sealed: EngineWire.Tailscale.SealedIdentity)?
         /// The identity in the state read at the engine's last start or reload.
@@ -1021,7 +1041,7 @@ nonisolated enum TailscaleIdentity {
         /// beside newer keys), so nothing is told until the state is read again.
         private var unsaved = false
 
-        init(owner: uid_t) { self.owner = owner }
+        init(owner: uid_t, account: String = "") { self.owner = owner; self.account = account }
 
         /// The engine read its state from the seal at a start or reload (nil: none, or it couldn't be read).
         mutating func read(_ state: String?) {
@@ -1051,13 +1071,13 @@ nonisolated enum TailscaleIdentity {
         }
 
         private func identity(_ state: String?) -> (id: String, control: String, node: String)? {
-            state.flatMap(parse).map { (TailscaleIdentity.id(owner: owner, control: $0.control, node: $0.node), $0.control, $0.nodeID) }
+            state.flatMap(parse).map { (TailscaleIdentity.id(owner: owner, control: $0.control, node: $0.node, account: account), $0.control, $0.nodeID) }
         }
     }
 
     /// Bound to the user and the control server as well as the node: the app keeps it only for the setup it enrolled.
-    static func id(owner: uid_t, control: String, node: Data) -> String {
-        let text = "unbraid tailscale identity\n\(owner)\n\(control)\n"
+    static func id(owner: uid_t, control: String, node: Data, account: String = "") -> String {
+        let text = "unbraid tailscale identity\n\(owner)\n\(control)\n" + (account.isEmpty ? "" : account + "\n")
         return SHA256.hash(data: Data(text.utf8) + node).map { String(format: "%02x", $0) }.joined()
     }
 

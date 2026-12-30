@@ -6,14 +6,16 @@ import SwiftUI
 // `Site`, the unbraid.app addresses the app links to.
 
 private enum Pane: Int, CaseIterable, Identifiable {
-    case general = 5, providers = 0, home = 6, tailscale = 1, protection = 2, statistics = 3, about = 4
+    case general = 5, providers = 0, home = 6, tailscale = 1, netbird = 7, protection = 2, statistics = 3, about = 4
     var id: Int { rawValue }
+    var available: Bool { self != .netbird || Setup.netbirdSupported }
     var title: String {
         switch self {
         case .general: "General"
         case .providers: "Providers"
         case .home: "Home access"
         case .tailscale: "Tailscale"
+        case .netbird: NbTexts.title
         case .protection: "Protection"
         case .statistics: "Statistics"
         case .about: "About"
@@ -25,6 +27,7 @@ private enum Pane: Int, CaseIterable, Identifiable {
         case .providers: IconTile.Tile.blue
         case .home: IconTile.Tile.green
         case .tailscale: IconTile.Tile.indigo
+        case .netbird: IconTile.Tile.teal
         case .protection: IconTile.Tile.red
         case .statistics: IconTile.Tile.purple
         }
@@ -35,6 +38,7 @@ private enum Pane: Int, CaseIterable, Identifiable {
         case .providers: "server.rack"
         case .home: "house.fill"
         case .tailscale: "circle.grid.3x3.fill"
+        case .netbird: NbTexts.symbol
         case .protection: "shield.fill"
         case .statistics: "chart.bar.fill"
         case .about: "info.circle.fill"
@@ -43,10 +47,26 @@ private enum Pane: Int, CaseIterable, Identifiable {
 }
 
 struct SettingsView: View {
+    static func openTailscale() {
+        Presentation.shared.settingsTab = Pane.tailscale.rawValue
+        AppDelegate.openSettingsWindow()
+    }
+
+    static func openNetbird() {
+        guard Setup.netbirdSupported else { return }
+        Presentation.shared.settingsTab = Pane.netbird.rawValue
+        AppDelegate.openSettingsWindow()
+    }
+
     /// Opens where it was left. A setting's own link (`settingsTab`) goes first.
-    @State private var pane: Pane? = (UserDefaults.standard.object(forKey: SettingsView.paneKey) as? Int).flatMap(Pane.init(rawValue:)) ?? .general
+    @State private var navigation = SettingsNavigation(pane: (UserDefaults.standard.object(forKey: SettingsView.paneKey) as? Int)
+        .flatMap { Pane(rawValue: $0) }.flatMap { $0.available ? $0 : nil } ?? .general)
+    private var pane: Pane? {
+        get { navigation.pane }
+        nonmutating set { navigation.pane = newValue }
+    }
     private static let paneKey = "settingsPane"
-    @State private var providerPath: [String] = []
+    @State private var windowID: ObjectIdentifier?
     var body: some View {
         NavigationSplitView {
             List(selection: Binding(get: { pane }, set: { chosen in
@@ -54,20 +74,24 @@ struct SettingsView: View {
                 pane = chosen
             })) {
                 Section { row(.general) }
-                Section { row(.providers); row(.home); row(.tailscale) }
+                Section {
+                    row(.providers); row(.home); row(.tailscale)
+                    if Setup.netbirdSupported { row(.netbird) }
+                }
                 Section { row(.protection); row(.statistics) }
                 Section { row(.about) }
             }.listStyle(.sidebar).tint(Ink.accent).sidebarGround()
                 .toolbar(removing: .sidebarToggle).navigationSplitViewColumnWidth(min: 200, ideal: 200, max: 200)
         } detail: {
             let selected = pane ?? .general
-            NavigationStack(path: $providerPath) {
+            NavigationStack(path: $navigation.path) {
                 Group {
                     switch selected {
                     case .general: GeneralTab()
-                    case .providers: ConnectionsTab(path: $providerPath) { pane = .tailscale }
+                    case .providers: ConnectionsTab(path: $navigation.path, showTailscale: { pane = .tailscale }, showNetbird: { pane = .netbird })
                     case .home: HomeTab()
                     case .tailscale: TailscaleTab()
+                    case .netbird: if Setup.netbirdSupported { NetbirdTab() }
                     case .protection: ProtectionTab()
                     case .statistics: StatisticsTab()
                     case .about: AboutTab()
@@ -75,14 +99,16 @@ struct SettingsView: View {
                 }.navigationTitle(selected.title)
                 .navigationDestination(for: String.self) { id in
                     // The entry row is gated. Keep the page open if the last saved rule is deleted there.
-                    if let from = LocalNamesEntryText.pane(route: id) {
-                        LocalNamesRoute(pane: from, path: $providerPath) { pane = .home }
-                    } else if let provider = Providers.get(id) { ProviderDetail(provider: provider, path: $providerPath) }
+                    if Setup.netbirdSupported, id == NbTexts.localNamesRoute {
+                        LocalNamesRoute(pane: .home, path: $navigation.path, titleOverride: NbTexts.title) { pane = .home }
+                    } else if let from = LocalNamesEntryText.pane(route: id) {
+                        LocalNamesRoute(pane: from, path: $navigation.path) { pane = .home }
+                    } else if let provider = Providers.get(id) { ProviderDetail(provider: provider, path: $navigation.path) }
                 }
             }
         }
         .onChange(of: pane) { _, new in
-            providerPath.removeAll()
+            navigation.path.removeAll()
             if let new { UserDefaults.standard.set(new.rawValue, forKey: Self.paneKey) }
         }
         .toolbar(removing: .title)
@@ -92,23 +118,34 @@ struct SettingsView: View {
         .onChange(of: Presentation.shared.settingsTab, initial: true) { _, target in
             if let target {
                 Presentation.shared.clearSlowKeySettings()
-                if let value = Pane(rawValue: target) { pane = value }
+                if let value = Pane(rawValue: target), value.available { navigation.open(value) }
                 Presentation.shared.settingsTab = nil
             }
         }
         .onChange(of: Presentation.shared.slowKeySettings, initial: true) { _, opening in
-            if let opening, Presentation.shared.takeSlowKeySettings(opening), pane != .tailscale { pane = .tailscale }
+            if let opening, Presentation.shared.takeSlowKeySettings(opening) { navigation.open(.tailscale) }
         }
-        .onDisappear { Presentation.shared.clearSlowKeySettings() }
+        .background {
+            if Setup.netbirdSupported { WindowProbe { windowID = ObjectIdentifier($0) } }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { note in
+            if Setup.netbirdSupported, let window = note.object as? NSWindow, ObjectIdentifier(window) == windowID {
+                AppModel.shared.cancelNetbirdSignIn()
+            }
+        }
+        .onDisappear {
+            Presentation.shared.clearSlowKeySettings()
+            if Setup.netbirdSupported { AppModel.shared.cancelNetbirdSignIn() }
+        }
         #if DEBUG
         .onReceive(NotificationCenter.default.publisher(for: DebugHooks.settingsNote)) {
-            if let value = $0.object as? Int, let target = Pane(rawValue: value) { pane = target }
+            if let value = $0.object as? Int, let target = Pane(rawValue: value), target.available { navigation.open(target) }
         }
         .task {
             guard PerfHost.active, getenv("UNBRAID_PERF_MULLVAD") != nil else { return }
             pane = .providers
             try? await Task.sleep(for: .milliseconds(200))
-            providerPath = ["mullvad"]
+            navigation.path = ["mullvad"]
         }
         #endif
     }
@@ -128,7 +165,7 @@ private extension EnvironmentValues {
     }
 }
 
-private struct SettingsPage<Content: View, Actions: View>: View {
+struct SettingsPage<Content: View, Actions: View>: View {
     let title: String, subtitle: String
     var tile: Color = IconTile.Tile.gray
     @ViewBuilder var content: Content
@@ -141,13 +178,13 @@ private struct SettingsPage<Content: View, Actions: View>: View {
     }
 }
 
-private extension SettingsPage where Actions == EmptyView {
+extension SettingsPage where Actions == EmptyView {
     init(title: String, subtitle: String, tile: Color = IconTile.Tile.gray, @ViewBuilder content: () -> Content) {
         self.init(title: title, subtitle: subtitle, tile: tile, content: content, actions: { EmptyView() })
     }
 }
 
-private struct SettingsRow<Accessory: View, Below: View>: View {
+struct SettingsRow<Accessory: View, Below: View>: View {
     let title: String
     var caption: String? = nil
     var symbol: String
@@ -192,7 +229,7 @@ private struct SettingsRow<Accessory: View, Below: View>: View {
     }
 }
 
-private extension SettingsRow where Below == EmptyView {
+extension SettingsRow where Below == EmptyView {
     init(title: String, caption: String? = nil, symbol: String, tile: Color? = nil, mark: String? = nil,
          status: ProviderStatus? = nil, captionDot: Color? = nil, route: Route? = nil, captionLines: Int? = 2,
          @ViewBuilder accessory: () -> Accessory) {
@@ -295,16 +332,17 @@ private struct BackupSection: View {
     }
 }
 
-private struct SubToggle: View {
+struct SubToggle: View {
     let title: String, sub: String
     var symbol: String = "switch.2"
+    var captionLines: Int?
     @Binding var isOn: Bool
-    init(_ title: String, _ sub: String, symbol: String = "switch.2", isOn: Binding<Bool>) {
-        self.title = title; self.sub = sub; self.symbol = symbol; _isOn = isOn
+    init(_ title: String, _ sub: String, symbol: String = "switch.2", captionLines: Int? = 2, isOn: Binding<Bool>) {
+        self.title = title; self.sub = sub; self.symbol = symbol; self.captionLines = captionLines; _isOn = isOn
     }
     var body: some View {
-        SettingsRow(title: title, caption: sub, symbol: symbol) {
-            Toggle("", isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel(title).accessibilityHint(sub)
+        SettingsRow(title: title, caption: sub, symbol: symbol, captionLines: captionLines) {
+            Toggle("", isOn: $isOn).rowSwitch().accessibilityLabel(title).accessibilityHint(sub)
         }
     }
 }
@@ -322,6 +360,7 @@ private struct ConnectionsTab: View {
     @State private var addingProxy = false
     @Binding var path: [String]
     let showTailscale: () -> Void
+    let showNetbird: () -> Void
     @State private var importer = Importer()
     @State private var erasing = false
     @State private var now = Date.now
@@ -351,6 +390,13 @@ private struct ConnectionsTab: View {
                         Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
                     }
                 }.buttonStyle(.plain)
+                if Setup.netbirdSupported {
+                    Button(action: showNetbird) {
+                        SettingsRow(title: NbTexts.title, caption: NbTexts.providerCaption, symbol: NbTexts.symbol, tile: IconTile.Tile.teal) {
+                            Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                        }
+                    }.buttonStyle(.plain)
+                }
             }
             Section("My Servers") {
                 ForEach(s.servers) { ServerRow(server: $0) { importer.refill($0) } }
@@ -414,7 +460,7 @@ private struct ConnectionsTab: View {
                                      settingUp: ProviderStatus.settingUp(signedIn: model.signedInAt[p.id], seconds: p.keySetup, now: now),
                                      blocked: !messages.isEmpty,
                                      listFresh: ProviderStatus.listFresh(model.store.countriesFresh(p.id), failed: model.catalogFailures.contains(p.id)), connected: connected,
-                                     dropping: active.first(where: { v.dropping.contains($0.id) }).map { Limits.dropping($0.name, p.name, p.id == "mullvad" || p.id == "ivpn" ? "device" : "connection") },
+                                     dropping: active.first(where: { v.dropping.contains($0.id) }).map { Limits.dropping($0.name, p.name, p.id == "mullvad" || p.id == "ivpn" ? "device" : "connection", noFixedCap: Limits.noFixedCap(p.id)) },
                                      oldList: p.listSource == nil ? nil : ProviderStatus.oldList(model.catalogDates[p.id], now: now),
                                      removed: messages.contains { $0 == "\(p.name) no longer has this Mac. Sign in again." })
     }
@@ -440,20 +486,6 @@ private struct ServerRow: View {
     @State private var removing = false
     @State private var name = ""
 
-    /// What removing does. When a route using the server is the default, the apps that follow it move: to the first
-    /// route left, which is how `removeServer` picks the new default, or to Direct when none is.
-    private func removalNote(_ n: Int) -> String {
-        if n == 0 { return "It isn't used by any route." }
-        let s = model.setup
-        let current = s.route(s.defaultRoute)
-        guard current?.own == server.id else { return "The routes using it are removed too; apps set to them follow the default route." }
-        var left = s
-        left.removeServer(server.id)
-        let next = left.route(left.defaultRoute)
-        return "\(current?.name ?? "This route") is your default route. Everything that follows the default will "
-            + (next.map { "use \($0.name)." } ?? "go Direct.") + " The routes using \(server.name) are removed too, and apps set to them follow the default."
-    }
-
     var body: some View {
         let n = model.setup.routes.filter { $0.own == server.id }.count
         let use = "\(server.kind) · " + (n == 0 ? "not in use" : "used by \(n) route\(n == 1 ? "" : "s")")
@@ -476,7 +508,7 @@ private struct ServerRow: View {
         .confirmationDialog("Remove \(server.name)?", isPresented: $removing, titleVisibility: .visible) {
             Button("Remove", role: .destructive) { model.removeServer(server.id) }
         } message: {
-            Text(removalNote(n))
+            Text(model.setup.serverRemovalText(server.id))
         }
     }
 }
@@ -489,18 +521,6 @@ private struct ProxyServerRow: View {
     @State private var removing = false
     @State private var name = ""
     @State private var enteringPassword = false
-
-    /// What removing does, worded as `ServerRow`'s.
-    private var removalNote: String {
-        let s = model.setup
-        guard let current = s.route(s.defaultRoute), current.socks5?.item == proxy.item else {
-            return "The routes using it are removed too; apps set to them follow the default route."
-        }
-        var left = s
-        left.removeProxy(proxy.item)
-        return "\(current.name) is your default route. Everything that follows the default will "
-            + (left.route(left.defaultRoute).map { "use \($0.name)." } ?? "go Direct.") + " The routes using \(proxy.name) are removed too, and apps set to them follow the default."
-    }
 
     var body: some View {
         let needsPassword = model.setup.proxyNeedsPassword(proxy.item)
@@ -523,7 +543,7 @@ private struct ProxyServerRow: View {
         .confirmationDialog("Remove \(proxy.name)?", isPresented: $removing, titleVisibility: .visible) {
             Button("Remove", role: .destructive) { model.removeProxy(proxy.item) }
         } message: {
-            Text(removalNote)
+            Text(model.setup.proxyRemovalText(proxy.item))
         }
         .sheet(isPresented: $enteringPassword) {
             if let username = proxy.username {
@@ -557,7 +577,7 @@ private struct LocalAccess: View {
         let h = model.setup.home
         Section {
             SettingsRow(title: "Reach devices on this network", caption: "Printers, network drives and your router stay reachable from every app", symbol: "wifi") {
-                Toggle("", isOn: model.pref(\.lan)).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel("Reach devices on this network")
+                Toggle("", isOn: model.pref(\.lan)).rowSwitch().accessibilityLabel("Reach devices on this network")
             }
         } header: { Text("This network") } footer: {
             Text("Blocked apps too, unless the kill switch covers your home network."
@@ -566,10 +586,22 @@ private struct LocalAccess: View {
         Section {
             SubToggle("Home through Tailscale", (h.subnets.isEmpty ? "Your Tailscale devices" : "Your Tailscale devices and \(h.subnets.joined(separator: ", "))") + " from every app except blocked apps", symbol: "house",
                       isOn: Binding(get: { h.tailscale }, set: { v in model.setHome { $0.tailscale = v } }))
+                .disabled(model.needsAccountSelection || model.accountChange != nil || model.store.tsAccountsHeld)
             SettingsRow(title: "Home subnets through Tailscale", caption: (h.subnets.isEmpty ? "None" : h.subnets.joined(separator: ", ")) + " · a WireGuard tunnel uses its own config's ranges", symbol: "network") {
                 Button("Edit…") { editing = true }.contentButton()
+                    .disabled(model.needsAccountSelection || model.accountChange != nil)
+            }
+            if Setup.netbirdSupported {
+                let phase = model.vpn.state.phase
+                let netbird = NbTexts.Page(setup: model.setup, on: phase == .on, status: model.vpn.state.runState.netbird)
+                Button(action: SettingsView.openNetbird) {
+                    SettingsRow(title: NbTexts.homeAccess, caption: netbird.overview, symbol: NbTexts.symbol, tile: IconTile.Tile.teal) {
+                        Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
+                    }
+                }.buttonStyle(.plain)
             }
             HomeWireGuardRow()
+            if h.wg != nil { PauseWifiRows() }
             LocalNamesEntryRow(pane: .home, gate: LocalNamesGate.production)
         } header: { Text("From anywhere") } footer: {
             Text(model.tunnelUp ? model.appliesLater + " A WireGuard tunnel can connect to your router (e.g. a FRITZ!Box)."
@@ -605,6 +637,69 @@ private struct HomeWireGuardRow: View {
             case .failure(let f): error = f.errorDescription
             }
         }
+    }
+}
+
+/// "Pause on trusted Wi-Fi", under the tunnel it pauses. Off, nothing is read or asked.
+private struct PauseWifiRows: View {
+    private let model = AppModel.shared
+    private let wifi = WifiNames.shared
+    @State private var typing = false
+    @State private var typed = ""
+
+    var body: some View {
+        let home = model.setup.home, on = home.pauseOnWifi == true, peer = home.wg?.publicKey
+        let names = model.store.networks.trusted(for: peer)
+        SettingsRow(title: "Pause on trusted Wi-Fi", caption: caption(on), symbol: "house") {
+            Toggle("", isOn: Binding(get: { on }, set: { v in
+                model.setHome { $0.pauseOnWifi = v ? true : nil }
+                if v, wifi.access == .notAsked { wifi.allow() }
+            })).rowSwitch().accessibilityLabel("Pause on trusted Wi-Fi")
+        }
+        if on {
+            let actions = WifiNetwork.nameActions(current: wifi.current, readable: wifi.access == .allowed, saved: names, purpose: .trust)
+            if wifi.access != .allowed {
+                SettingsRow(title: wifi.access == .off ? "Location is switched off" : "Can't read the Wi-Fi name",
+                            caption: "Allow Location for unbraid. Until then the Home tunnel stays on.", symbol: "exclamationmark.triangle.fill") {
+                    Button(wifi.access == .notAsked ? "Allow Location…" : "Open System Settings") { wifi.allow() }.contentButton()
+                }
+            }
+            ForEach(names, id: \.self) { name in
+                SettingsRow(title: name, caption: model.trustedWifi.pausedOn == name ? "Home tunnel paused on this Wi-Fi" : "Trusted", symbol: "wifi") {
+                    Button("Remove") { model.store.updateNetworks { $0.distrust(wifi: name) } }.contentButton().accessibilityLabel("Stop trusting \(name)")
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 10) {
+                    Button("Trust the Wi-Fi I'm on Now") { if let n = wifi.current?.name { trust(n) } }.contentButton().disabled(actions.currentDisabled)
+                    Button("Type a Wi-Fi Name…") { typed = ""; typing = true }.contentButton().disabled(actions.manualDisabled)
+                }
+                if let why = actions.reason { Text(why).font(.system(size: 12)).foregroundStyle(.secondary) }
+                Text("Only Wi-Fi protected by WPA2 or newer counts, and the name must match exactly. Someone who knows a Wi-Fi's password can copy its name and make unbraid pause the Home tunnel there too. The names stay on this Mac and are never in backups.")
+                    .font(.system(size: 12)).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            .alert("Type a Wi-Fi Name", isPresented: $typing) {
+                TextField("Name", text: $typed)
+                Button("Trust") { trust(typed) }.disabled(NetworkRules.wifiName(typed) == nil)
+                Button("Cancel", role: .cancel) {}
+            } message: { Text("The name must match exactly, capitals and spaces included.") }
+        }
+    }
+
+    private func caption(_ on: Bool) -> String {
+        guard on else { return "On Wi-Fi you choose, unbraid reaches home devices directly. macOS counts Wi-Fi names as location, so this asks for Location." }
+        return switch model.trustedWifi.state {
+        case .paused(let n) where model.trustedWifi.pausedOn == n: "Home tunnel paused · on \(n). The rest of the VPN stays on."
+        case .insecure: "This Wi-Fi isn't secure enough: the Home tunnel stays on."
+        case .notOnWifi: "Not on Wi-Fi: the Home tunnel stays on."
+        case .notConnected: "Kept for when you connect."
+        default: "Home devices are reached directly on trusted Wi-Fi. The rest of the VPN stays on."
+        }
+    }
+
+    private func trust(_ name: String) {
+        guard let peer = model.setup.home.wg?.publicKey else { return }
+        model.store.updateNetworks { _ = $0.trust(wifi: name, peer: peer) }
     }
 }
 
@@ -739,7 +834,7 @@ private struct ProviderDetail: View {
                     let planned = limit.perTunnel ? Limits.tunnels(s, id, links: links) : 1
                     let n = limit.perTunnel && inUse != nil ? (model.vpn.state.phase == .on ? Limits.running(s, id, links: links) : 0) : planned
                     Section("Limit") {
-                        SettingsRow(title: limit.unit == "device" ? "Devices" : "Connections", caption: Limits.line(provider.name, Limits.effective(limit, s.opt(id, "limit")), limit.unit, n, all: deviceCount ?? inUse), symbol: "number") {
+                        SettingsRow(title: limit.unit == "device" ? "Devices" : "Connections", caption: Limits.line(provider.name, Limits.effective(limit, s.opt(id, "limit")), limit.unit, n, all: deviceCount ?? inUse, noFixedCap: limit.noFixedCap), symbol: "number") {
                             Button("Edit Limit…") { limitText = s.opt(id, "limit") ?? ""; editingLimit = true }.contentButton()
                         }
                     }
@@ -800,7 +895,7 @@ private struct ProviderDetail: View {
                 Section {
                     Button(role: .destructive) { confirming = true } label: {
                         SettingsRow(title: "Sign Out of \(provider.name)…", symbol: "rectangle.portrait.and.arrow.right", tile: IconTile.Tile.red) { EmptyView() }
-                    }.buttonStyle(.plain).foregroundStyle(Ink.failedText)
+                    }.buttonStyle(.plain).foregroundStyle(Ink.failedText).disabled(!model.canChangeAccount)
                 } header: { Text("Sign out") } footer: { Text(signOutNote(s, routes.count)) }
         }
         }
@@ -847,9 +942,12 @@ private struct ProviderDetail: View {
             }
         }
         .sheet(isPresented: $editingLimit) {
-            FormSheet(title: "Connection Limit", width: 400) {
+            let warns = Limits.noFixedCap(id)
+            FormSheet(title: warns ? "Connection warning" : "Connection Limit", width: 400) {
                 Section {
-                    TextField("Your plan's limit", text: $limitText, prompt: Text("1–999"))
+                    TextField(warns ? "Connections" : "Your plan's limit", text: $limitText, prompt: Text("1–999"))
+                } footer: {
+                    if warns { Text("Choose how many connections to use at once. unbraid warns before you go over that number. Leave empty for no warning.") }
                 }
             } actions: {
                 Button("Cancel", role: .cancel) { editingLimit = false }.keyboardShortcut(.cancelAction)
@@ -937,7 +1035,7 @@ private struct ProviderDetail: View {
             // Mullvad's Shadowsocks disguise only: what it takes over and what happens when its entry goes quiet.
             let note = provider.disguiseMode == .shadowsocks && option.key == "disguise" ? Self.shadowsocksNote : nil
             SettingsRow(title: option.label, caption: note, symbol: "slider.horizontal.3") {
-                Toggle("", isOn: Binding(get: { s.opt(provider.id, option.key) == "on" }, set: { model.setOpt(provider.id, option.key, $0 ? "on" : "off", offered: option) })).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel(option.label)
+                Toggle("", isOn: Binding(get: { s.opt(provider.id, option.key) == "on" }, set: { model.setOpt(provider.id, option.key, $0 ? "on" : "off", offered: option) })).rowSwitch().accessibilityLabel(option.label)
             }
         }
     }
@@ -949,7 +1047,7 @@ private struct ProviderDetail: View {
     }
 
     private func signOutNote(_ s: Setup, _ used: Int) -> String {
-        if model.accounts.count == 1 && s.servers.isEmpty && !s.routes.contains(where: \.imported) && !s.tailscale && s.home.wg == nil {
+        if model.accounts.count == 1 && s.servers.isEmpty && !s.routes.contains(where: \.imported) && !s.tailscale && !s.netbird && s.home.wg == nil {
             return "It's your only connection: the VPN stops and you'll be back at sign-in. Its routes and app choices are kept for when you sign in to it again; importing a server or choosing Tailscale only replaces them"
         }
         return used == 0 ? "No route uses it" : "Connecting fails until its \(used) route\(used == 1 ? " gets" : "s get") another connection, \(used == 1 ? "its" : "their") apps move, or you sign in again"
@@ -973,7 +1071,7 @@ private struct TailscaleTab: View {
     @State private var browserConfirmation: TailscaleBrowserRequest?
     @State private var server = false
     @State private var authKey: AuthKeyTarget?
-    @State private var leaving = false
+    @State private var accountQuestion: AccountQuestion?
     @State private var removing: String?
 
     var body: some View {
@@ -992,8 +1090,10 @@ private struct TailscaleTab: View {
         let subtitle = v.phase == .paused ? domain : "\(nodes.count) exit node\(nodes.count == 1 ? "" : "s") · \(domain)"
         SettingsPage(title: "Tailscale", subtitle: subtitle, tile: IconTile.Tile.indigo) {
             if let n = model.notice { Section { NoticeRow(text: n) } }
+            accountSection
             Section {
                 SubToggle("Reach your tailnet", summary, symbol: "circle.grid.3x3", isOn: access)
+                    .disabled(model.accountChange != nil || model.needsAccountSelection || model.store.tsAccountsHeld)
                     .accessibilityRepresentation {
                         Toggle("Reach your tailnet", isOn: access).accessibilityLabel("Reach your tailnet. \(summary)")
                     }
@@ -1004,11 +1104,12 @@ private struct TailscaleTab: View {
                         model.cancelTailscaleBrowserSetup()
                         server = true
                     }.contentButton().accessibilityLabel("Change Tailscale server")
+                        .disabled(!model.canChangeAccount || model.needsAccountSelection)
                 }
             } footer: {
                 Text("Using your own server? Set it here first. Both ways to sign in work with Tailscale and with your own server.")
             }
-            if browser != nil || method != nil {
+            if model.accountChange == nil && !model.needsAccountSelection && (browser != nil || method != nil) {
                 Section {
                     if let browser {
                         if let offer = model.vpn.tsSlowKeyOffer {
@@ -1053,6 +1154,14 @@ private struct TailscaleTab: View {
                     }
                 }
             }
+            Group {
+                InboundSection(signedIn: enrolled || backend == .connected, reach: s.home.tailscale)
+                FilesSection(signedIn: enrolled || backend == .connected, reach: s.home.tailscale,
+                             exitNode: s.tailscale && !s.home.tailscale)
+                ExitNodeSection(signedIn: enrolled || backend == .connected, reach: s.home.tailscale)
+                ServeSection(signedIn: enrolled || backend == .connected, reach: s.home.tailscale)
+                    .id(s.home.tsAccount)
+            }.disabled(model.accountChange != nil || model.needsAccountSelection || model.changingSharing)
             if (s.tailscale && model.store.tsSuffixOffered != nil) || Sites.tailnet(of: s) != nil {
                 Section {
                     if s.tailscale, let offered = model.store.tsSuffixOffered {
@@ -1085,7 +1194,7 @@ private struct TailscaleTab: View {
                         SettingsRow(title: "No exit nodes available", symbol: "server.rack") { EmptyView() }
                     }
                     ForEach(nodes, id: \.ip) { n in
-                        let used = s.routes.filter { $0.tsExit == n.ip }.count
+                        let used = s.routes.filter { n.isExit($0.tsExit) }.count
                         SettingsRow(title: n.name, caption: n.online ? "Online" : "Offline", symbol: "server.rack", captionDot: n.online ? Ink.successText : Ink.off) {
                             Text(used == 0 ? "Not used" : "Used by \(used) route\(used == 1 ? "" : "s")").foregroundStyle(.secondary)
                         }
@@ -1094,11 +1203,11 @@ private struct TailscaleTab: View {
                     Text("Pick an exit node for a route in Routes. Reaching your home network through Tailscale is under Home access.")
                 }
             }
-            if s.tailscaleConfigured || s.home.tsEnrolled != nil || s.home.tsAuthKey != nil {
+            if let account = model.currentAccount, !model.addingAccount {
                 Section {
-                    Button(role: .destructive) { leaving = true } label: {
+                    Button(role: .destructive) { accountQuestion = .signOut(account) } label: {
                         SettingsRow(title: "Sign Out of Tailscale…", symbol: "rectangle.portrait.and.arrow.right", tile: IconTile.Tile.red) { EmptyView() }
-                    }.buttonStyle(.plain).foregroundStyle(Ink.failedText)
+                    }.buttonStyle(.plain).foregroundStyle(Ink.failedText).disabled(!model.canChangeAccount)
                 } header: { Text("Sign out") } footer: { Text("Its exit routes are removed; their apps follow the default route.") }
             }
         }
@@ -1107,9 +1216,19 @@ private struct TailscaleTab: View {
         } message: { _ in Text("Names of your tailnet’s devices under this domain may stop working until you use it again.") }
         .sheet(isPresented: $server) { ControlServerSheet() }
         .sheet(item: $authKey) { TailscaleAuthKeySheet(openedFor: $0.context) }
-        .confirmationDialog("Sign out of Tailscale?", isPresented: $leaving, titleVisibility: .visible) {
-            Button("Sign Out", role: .destructive) { model.signOutTailscale() }
-        } message: { Text("Tailscale exit routes are removed. Their apps follow the default route.") }
+        .alert(questionTitle, isPresented: Binding(get: { accountQuestion != nil }, set: { if !$0 { accountQuestion = nil } }),
+               presenting: accountQuestion) { question in
+            Button("Cancel", role: .cancel) {}.keyboardShortcut(.defaultAction)
+            switch question {
+            case .add: Button("Continue") { model.addAccount() }
+            case .use(let next): Button("Switch") { model.switchAccount(next) }
+            case .signOut(let old):
+                Button("Sign Out", role: .destructive) { model.signOutTailscale(old) }.disabled(!model.canChangeAccount)
+            }
+        } message: { Text(questionMessage($0)) }
+        .onChange(of: additionURL, initial: true) { _, url in
+            if let url { browserConfirmation = TailscaleBrowserRequest.openOrAsk(url, model: model) }
+        }
         .confirmTailscaleBrowser($browserConfirmation, model: model)
         .onChange(of: browserProgress(v: v, link: link)) { _, progress in
             switch progress {
@@ -1130,6 +1249,147 @@ private struct TailscaleTab: View {
             model.cancelTailscaleBrowserSetup()
             browserConfirmation = nil
         }
+    }
+
+    private enum AccountQuestion { case add, use(TsAccount), signOut(TsAccount) }
+
+    private var additionURL: String? {
+        guard model.addingAccount, let raw = model.vpn.state.tsLoginUrl,
+              model.vpn.browserOpenContext(for: raw) != nil else { return nil }
+        return raw
+    }
+
+    private var confirmed: String? {
+        guard model.vpn.state.phase == .on, model.vpn.tsStatus?.state == "Running",
+              model.vpn.running?.currentTsID == model.setup.currentTsID, !model.addingAccount else { return nil }
+        return model.setup.currentTsID
+    }
+
+    private var accountSection: some View {
+        let current = model.currentAccount
+        let accounts = model.knownAccounts
+        return Section {
+            SettingsRow(title: "Tailscale account", symbol: "person.crop.circle") {
+                Menu {
+                    ForEach(accounts) { account in
+                        Button { if account.id != current?.id { accountQuestion = .use(account) } } label: {
+                            let name = account.label + (account.expired ? " · Sign in again" : "")
+                            if account.id == confirmed { Label(name, systemImage: "checkmark") }
+                            else { Text(name) }
+                        }
+                    }
+                    Divider()
+                    Button("Add Account…") { accountQuestion = .add }
+                        .disabled(accounts.count >= 8 || model.vpn.state.phase == .paused)
+                } label: {
+                    Text(current?.label ?? "Tailscale account").lineLimit(1).truncationMode(.middle)
+                }.frame(maxWidth: 265).disabled(!model.canChangeAccount)
+            }
+            HStack {
+                Text(accountStatus).foregroundStyle(.secondary)
+                Spacer()
+                accountAction
+            }.contentButton()
+        } header: { Text("Account") } footer: {
+            VStack(alignment: .leading, spacing: 6) {
+                if confirmed != nil, signInEnd != nil { Text(SignInEnd.footer) }
+                Text("Each account keeps its own exit node, app routes through that node and home networks.")
+            }
+        }
+    }
+
+    private var signInEnd: String? { SignInEnd.line(model.vpn.tsDevices?.signInEnds) }
+
+    private var accountStatus: String {
+        if model.signingOutTailscale { return "Signing out…" }
+        if model.failedSignOut != nil { return "Couldn't sign out of \(model.signOutLabel). Check your connection and try again." }
+        if model.retryAccount != nil {
+            if let id = confirmed, let old = model.currentAccount, old.id == id {
+                return "Couldn't switch. You're still connected to \(old.label)."
+            }
+            return "Couldn't switch. Try again."
+        }
+        if let message = model.accountMessage { return message }
+        if let out = model.vpn.signInBrowser { return "\(out.name) uses your regular connection until you are signed in." }
+        if model.addingAccount, additionURL != nil { return "Finish signing in in your browser." }
+        if let change = model.accountChange { return "Connecting to \(change.next.label)…" }
+        guard let account = model.currentAccount else {
+            if model.knownAccounts.isEmpty, model.vpn.state.phase == .paused { return "Resume unbraid to sign in." }
+            return model.knownAccounts.isEmpty ? "Sign in to use Tailscale." : "Choose an account to connect."
+        }
+        if confirmed != nil { return ["Connected", signInEnd].compactMap { $0 }.joined(separator: " · ") }
+        if model.vpn.state.phase == .paused { return "Resume unbraid to connect." }
+        if model.vpn.state.phase == .off { return "Turn on unbraid to connect." }
+        if TailscaleStatus(model.vpn.state.tsState) == .awaitingApproval { return TsLogin.approvalText(model.setup.home) }
+        if account.expired { return "Your sign-in expired." }
+        if !model.setup.tailscale { return account.known ? "Signed in. Nothing uses it now." : "Sign in to use Tailscale." }
+        if model.vpn.state.tsLoginUrl != nil { return "Sign in to use Tailscale." }
+        return "Connecting to \(account.label)…"
+    }
+
+    @ViewBuilder private var accountAction: some View {
+        if model.failedSignOut != nil { Button("Try Again") { model.retrySignOut() }.disabled(!model.canChangeAccount) }
+        else if model.retryAdding { Button("Try Again") { model.addAccount() }.disabled(!model.canChangeAccount || model.vpn.state.phase == .paused) }
+        else if let retry = model.retryAccount { Button("Try Again") { model.switchAccount(retry) }.disabled(!model.canChangeAccount) }
+        else if model.addingAccount { Button("Cancel") { model.cancelAccountAddition() } }
+        else if model.knownAccounts.isEmpty { Button("Sign In…") { model.addAccount() }.disabled(!model.canChangeAccount || model.vpn.state.phase == .paused) }
+        else if let raw = model.vpn.state.tsLoginUrl, confirmed == nil, model.accountChange == nil {
+            TailscaleSignIn(url: raw, title: model.currentAccount?.expired == true ? "Sign In Again…" : "Sign In…")
+        }
+    }
+
+    private var questionTitle: String {
+        switch accountQuestion {
+        case .add: "Add a Tailscale account?"
+        case .use(let next): "Switch to \(next.label)?"
+        case .signOut(let old): model.knownAccounts.count == 1 ? "Sign out of your last Tailscale account?" : "Sign out of \(old.label)?"
+        case nil: ""
+        }
+    }
+
+    private func questionMessage(_ question: AccountQuestion) -> String {
+        var lines: [String] = []
+        let old = model.currentAccount
+        let on = model.vpn.state.phase == .on
+        var adding = false
+        var after = model.setup
+        switch question {
+        case .add:
+            adding = true
+            lines.append("Sign in in your browser.")
+            if let old, on { lines.append("\(old.label) disconnects while you sign in. Cancel brings it back.") }
+            var outgoing = old ?? TsAccount(id: "")
+            after.useAccount(TsAccount(id: "new"), settingAside: &outgoing)
+        case .use(let next):
+            if on { lines.append("unbraid will reconnect. Current Tailscale connections will close.") }
+            var outgoing = old ?? TsAccount(id: "")
+            after.useAccount(next, settingAside: &outgoing)
+        case .signOut:
+            lines.append("This removes its exit node, routes through that node, home networks and saved shares from this Mac.")
+            after.dropTailscale()
+        }
+        let affected = model.setup.apps.keys.sorted().filter { app in
+            model.setup.apps[app].flatMap { model.setup.route($0)?.tsExit } != nil && after.apps[app] == nil
+        }
+        let destination = after.defaultRoute == DIRECT ? "your regular connection" : after.label(after.defaultRoute)
+        if !affected.isEmpty {
+            let names = affected.prefix(3).map { model.appName($0) }.joined(separator: ", ")
+            let more = affected.count > 3 ? " and \(affected.count - 3) more" : ""
+            lines.append("\(names)\(more) will use \(destination).")
+        }
+        if model.setup.route(model.setup.defaultRoute)?.tsExit != nil, after.route(after.defaultRoute)?.tsExit == nil {
+            lines.append("Apps without a route of their own will use \(destination).")
+        }
+        let exits = Set(model.setup.routes.filter { $0.tsExit != nil }.map(\.id)), gone = exits.subtracting(after.routes.map(\.id))
+        lines += [model.setup.otherDefaults(exits, left: after), SiteEdits.losing(model.setup.removedSiteCount(gone))].compactMap { $0 }
+        if case .signOut = question {
+            lines.append(model.knownAccounts.count == 1 ? "Tailscale will stay off until you sign in again."
+                         : "Tailscale will stay off until you choose another account.")
+        } else if let old, InboundControl.shared.choice || InboundControl.shared.sharing || FilesControl.shared.choice ||
+                    ExitNodeControl.shared.choice || !LocalNetworksControl.shared.choice.isEmpty {
+            lines.append(adding ? "Sharing will stop, and stays off." : "Sharing will stop. Your settings for \(old.label) will be saved.")
+        }
+        return lines.joined(separator: "\n\n")
     }
 
     private func browserProgress(v: VpnState, link: TsLogin.Result?) -> BrowserProgress {
@@ -1207,25 +1467,27 @@ private func localNamesDNS(_ setup: Setup, model: AppModel) -> (report: TsDns?, 
 }
 
 /// the "Local names" row, at the end of Home access › From anywhere and on the Tailscale pane.
-private struct LocalNamesEntryRow: View {
+struct LocalNamesEntryRow: View {
     private let model = AppModel.shared
     let pane: LocalNamesEntryText.Pane
     let gate: LocalNamesGate
+    var netbird = false
 
     var body: some View {
         let s = model.setup
         let v = model.vpn.state
         let status = v.phase == .on && s.tailscale ? TailscaleStatus(v.tsState) : nil
-        if gate.isOffered(on: pane, homeThroughTailscale: s.home.tailscale, homeThroughWireGuard: s.home.wg != nil,
+        if netbird || gate.isOffered(on: pane, homeThroughTailscale: s.home.tailscale, homeThroughWireGuard: s.home.wg != nil,
                           hasSavedRules: !s.prefs.dnsRules.isEmpty) {
             let dns = localNamesDNS(s, model: model)
             let entry = LocalNamesEntryText(pane: pane, rules: s.prefs.dnsRules, setup: s, phase: v.phase,
                                             tailscaleStatus: status, effective: dns.effective, useTailnetRules: s.prefs.tailnetDns)
-            NavigationLink(value: entry.route) {
-                SettingsRow(title: entry.title, caption: gate.showsManualRules ? entry.caption : nil,
-                            symbol: "list.dash") { EmptyView() }
+            let caption = entry.caption
+            NavigationLink(value: netbird ? NbTexts.localNamesRoute : entry.route) {
+                SettingsRow(title: entry.title, caption: gate.showsManualRules ? caption : nil,
+                            symbol: "list.dash", captionLines: netbird ? nil : 2) { EmptyView() }
             }
-            .accessibilityLabel(gate.showsManualRules ? entry.accessibilityLabel : entry.title)
+            .accessibilityLabel(gate.showsManualRules ? "\(entry.title), \(caption)" : entry.title)
         }
     }
 }
@@ -1235,6 +1497,7 @@ private struct LocalNamesRoute: View {
     private let model = AppModel.shared
     let pane: LocalNamesEntryText.Pane
     @Binding var path: [String]
+    var titleOverride: String? = nil
     let showHome: () -> Void
 
     var body: some View {
@@ -1250,10 +1513,27 @@ private struct LocalNamesRoute: View {
                                       set: { rules in model.setPrefs { $0.dnsRules = rules } }),
                        useTailnetRules: Binding(get: { model.setup.prefs.tailnetDns },
                                                 set: { enabled in model.setPrefs { $0.tailnetDns = enabled } }),
-                       backTitle: pane.title,
+                       backTitle: titleOverride ?? pane.title,
                        onBack: { if !path.isEmpty { path.removeLast() } },
                        onHome: { path.removeAll(); showHome() })
         .navigationBarBackButtonHidden(true)
+    }
+}
+
+/// The same form and controls for editing a provider's server or saving a key.
+struct CapturedSettingsEditor<Content: View>: View {
+    let title: String
+    let action: String
+    let disabled: Bool
+    let cancel: () -> Void
+    let save: () -> Void
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        FormSheet(title: title, width: 460) { content } actions: {
+            Button("Cancel", role: .cancel, action: cancel).keyboardShortcut(.cancelAction)
+            Button(action, action: save).keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(disabled)
+        }.background(CaptureExclusion())
     }
 }
 
@@ -1284,7 +1564,11 @@ private struct ControlServerSheet: View {
     }
 
     var body: some View {
-        FormSheet(title: "Server", width: 460) {
+        CapturedSettingsEditor(title: "Server", action: "Save", disabled: !valid || refused || paused, cancel: { dismiss() }, save: {
+            let u = TsLogin.controlUrl(trimmed)
+            Task { await model.setTailscaleServer(u, authKey: nil) }
+            dismiss()
+        }) {
             Section {
                 TextField("Server URL", text: $url, prompt: Text("https://headscale.example.com"))
                 if !valid { ErrorLine(text: "Use a full https:// address") }
@@ -1296,16 +1580,7 @@ private struct ControlServerSheet: View {
             } footer: {
                 Text("Leave this blank to use Tailscale. Changing the server gives this Mac a new identity and signs it out of the current tailnet when unbraid is on.")
             }
-        } actions: {
-            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-            Button("Save") {
-                let u = TsLogin.controlUrl(trimmed)
-                Task { await model.setTailscaleServer(u, authKey: nil) }
-                dismiss()
-            }
-            .keyboardShortcut(.defaultAction).contentButton(prominent: true).disabled(!valid || refused || paused)
         }
-        .background(CaptureExclusion())
         .onAppear {
             url = model.setup.home.tsControlUrl ?? ""
             openedFor = model.tailscaleKeyEditorContext
@@ -1329,7 +1604,9 @@ private struct TailscaleAuthKeySheet: View {
         let paused = model.vpn.state.phase == .paused
         let queued = model.vpn.state.phase == .off
         let invalidServer = server.map { TsLogin.controlUrl($0) == nil } ?? false
-        FormSheet(title: "Sign in with an auth key", width: 460) {
+        CapturedSettingsEditor(title: "Sign in with an auth key", action: "Save Key",
+                               disabled: submitted || invalidServer || paused || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                               cancel: { dismiss() }, save: saveKey) {
             Section {
                 Text(TsLogin.serverLabel(home))
                 SecretField("Auth key", text: $key)
@@ -1348,27 +1625,24 @@ private struct TailscaleAuthKeySheet: View {
                     Text("For a personal Mac, use a key without tags and leave Ephemeral off. If sign-in stalls, try your browser.")
                 }
             }
-        } actions: {
-            Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-            Button("Save Key") {
-                if let refusal = TsLogin.authKeyServerError(openedFor: server, current: model.setup.home.tsControlUrl) {
-                    error = refusal
-                    return
-                }
-                guard !submitted else { return }
-                guard model.tailscaleKeyEditorContext == openedFor else {
-                    error = "Sign-in changed. Close this sheet and open it again."
-                    return
-                }
-                submitted = true
-                let pasted = key
-                Task { await model.setTailscaleServer(server, authKey: pasted, openedFor: openedFor) }
-                dismiss()
-            }.keyboardShortcut(.defaultAction).contentButton(prominent: true)
-                .disabled(submitted || invalidServer || paused || key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
-        .background(CaptureExclusion())
         .onDisappear { key = "" }
+    }
+
+    private func saveKey() {
+        if let refusal = TsLogin.authKeyServerError(openedFor: server, current: model.setup.home.tsControlUrl) {
+            error = refusal
+            return
+        }
+        guard !submitted else { return }
+        guard model.tailscaleKeyEditorContext == openedFor else {
+            error = "Sign-in changed. Close this sheet and open it again."
+            return
+        }
+        submitted = true
+        let pasted = key
+        Task { await model.setTailscaleServer(server, authKey: pasted, openedFor: openedFor) }
+        dismiss()
     }
 }
 
@@ -1439,8 +1713,8 @@ private struct ProtectionTab: View {
                     : "Turn this on to let apps on a VPN ping from your real address when Direct is the default."
                 let note = choice + " Names may be looked up outside the VPN. Ping stays blocked while an app is on Block."
                 SettingsRow(title: "Ping over your normal connection", caption: note, symbol: "waveform.path.ecg", captionLines: nil) {
-                    Toggle("Ping over your normal connection", isOn: model.pref(\.directPing)).labelsHidden()
-                        .toggleStyle(.switch).controlSize(.small).accessibilityHint(note)
+                    Toggle("Ping over your normal connection", isOn: model.pref(\.directPing))
+                        .rowSwitch().accessibilityHint(note)
                 }
             }
 
@@ -1486,10 +1760,10 @@ private struct ProtectionTab: View {
             if filter.id != nil {
                 Section {
                     SettingsRow(title: "Apps on VPN routes", symbol: "network") {
-                        Toggle("", isOn: Binding(get: { filter.routes }, set: { v in model.setPrefs { $0.filter.routes = v; $0.customDns = [] } })).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel("Apps on VPN routes")
+                        Toggle("", isOn: Binding(get: { filter.routes }, set: { v in model.setPrefs { $0.filter.routes = v; $0.customDns = [] } })).rowSwitch().accessibilityLabel("Apps on VPN routes")
                     }
                     SettingsRow(title: "Apps on Direct", symbol: "arrow.right") {
-                        Toggle("", isOn: Binding(get: { filter.direct }, set: { v in model.setPrefs { $0.filter.direct = v; $0.customDns = [] } })).labelsHidden().toggleStyle(.switch).controlSize(.small).accessibilityLabel("Apps on Direct")
+                        Toggle("", isOn: Binding(get: { filter.direct }, set: { v in model.setPrefs { $0.filter.direct = v; $0.customDns = [] } })).rowSwitch().accessibilityLabel("Apps on Direct")
                     }
                     SettingsRow(title: "Apps set to Direct", symbol: "app") {
                         Picker("Apps set to Direct", selection: Binding(get: { filter.directApps }, set: { v in model.setPrefs { $0.filter.directApps = v; $0.customDns = [] } })) {
@@ -1568,12 +1842,12 @@ private struct StatisticsTab: View {
                     : "Turn on usage statistics to show download and upload speeds."
                 SettingsRow(title: "Show speeds in the menu bar", caption: explanation, symbol: "arrow.up.arrow.down", captionLines: nil) {
                     Toggle("Show speeds in the menu bar", isOn: Binding(get: { on && menuRates }, set: { menuRates = $0 }))
-                        .labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!on).accessibilityHint(explanation)
+                        .rowSwitch().disabled(!on).accessibilityHint(explanation)
                 }
                 SettingsRow(title: "Saved history", caption: "Hourly for 9 days, daily for about 13 months", symbol: "clock") {
                     Text(amount).monospacedDigit().foregroundStyle(.secondary)
                 }
-            } header: { Text("Recording") } footer: { Text("Apps (by identifier), tools you added (by full path) and other programs (by location on this Mac, home folder as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, speeds and speed-test exit IPs. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as \"Other programs\". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded.") }
+            } header: { Text("Recording") } footer: { Text("Apps (by identifier), tools you added (by full path) and other programs (by location on this Mac, home folder as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, and speeds. Speed tests also save the server or node address when available. M-Lab sees your public IP address. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as \"Other programs\". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded.") }
             Section {
                 SubToggle("Test all routes at once", "Adds \u{201C}All\u{201D} to the Speed Test page: test 2 to 10 routes together.", symbol: "speedometer",
                           isOn: Binding(get: { model.setup.prefs.testAllRoutes }, set: { value in model.setPrefs { $0.testAllRoutes = value } }))
@@ -1593,7 +1867,7 @@ private struct StatisticsTab: View {
             ConsentSheet(title: Text("Keep statistics?").font(.title2.bold()), rows: [
                 ("desktopcomputer", "Statistics stay on this Mac. They are never uploaded."),
                 ("clock", "Kept as hourly sums for today and the previous 8 days, daily sums for about 13 months, when the VPN was on or paused for 400 days, and your last 100 speed-test runs (routes tested together count as one) for up to 400 days."),
-                ("nosign", "Only apps (by identifier), tools you added (by full path) and other programs (by their location on this Mac, with your home folder shown as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, speeds and speed-test exit IPs. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as \"Other programs\". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded."),
+                ("nosign", "Only apps (by identifier), tools you added (by full path) and other programs (by their location on this Mac, with your home folder shown as ~), routes, the VPN server used each day, bytes, times, when the VPN was on or paused, and speeds. Speed tests also save the server or node address when available. M-Lab sees your public IP address. Other programs in temporary or cache folders, and traffic macOS does not attribute to a program, are grouped as \"Other programs\". unbraid also counts how much data goes to the websites you gave a route of their own. Nothing else about where you browse is recorded."),
                 ("trash", "Turn off or delete everything in Settings at any time."),
             ], action: "Turn On", accept: { model.setStats(true) }) {}
         }
@@ -1692,7 +1966,7 @@ private struct UpdatesSection: View {
 
     var body: some View {
         Section {
-            SubToggle("Check for updates", UpdateText.setting, symbol: "arrow.down.circle",
+            SubToggle("Check for updates", UpdateText.setting, symbol: "arrow.down.circle", captionLines: nil,
                       isOn: Binding(get: { updates.state.enabled }, set: { updates.setEnabled($0) }))
             SettingsRow(title: title, caption: caption, symbol: "shippingbox") {
                 HStack {

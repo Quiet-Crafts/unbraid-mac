@@ -1082,3 +1082,90 @@ private extension EngineSim {
         try connect(Bindings.lanAddress, port: port ?? target.port, as: key, seconds: 1).went
     }
 }
+
+extension EngineSimTests {
+    // MARK: - Pause on trusted Wi-Fi
+
+    /// The branched config as the command-line engine can run it, on a Wi-Fi that is vouched for: one local inbound, the
+    /// Wi-Fi condition standing as "always" (inverted: never), and the direct and tunnel outbounds as recorders, so
+    /// nothing is dialled for real.
+    private func paused(_ config: String, inbound: Int, outbounds: [String: Int], resolvers: [String: Int]) throws -> [String: Any] {
+        var c = try EngineSim.json(config)
+        let tunnels = Set(((c["endpoints"] as? [[String: Any]]) ?? []).compactMap { $0["tag"] as? String })
+        func stand(_ rule: [String: Any]) -> [String: Any]? {
+            var r = rule
+            if let named = r["inbound"] as? [String], !named.isEmpty, named.allSatisfy(tunnels.contains) { return nil }
+            if r["inbound"] != nil { r["inbound"] = ["in"] }
+            if r.removeValue(forKey: "wifi_ssid") != nil { r["inbound"] = ["in"] }
+            if let own = r["rules"] as? [[String: Any]] { r["rules"] = own.compactMap(stand) }
+            return r
+        }
+        c["log"] = ["level": "debug", "timestamp": false]
+        c["experimental"] = nil
+        c["endpoints"] = nil
+        c["inbounds"] = [["type": "mixed", "tag": "in", "listen": "127.0.0.1", "listen_port": inbound]]
+        c["outbounds"] = outbounds.map { ["type": "socks", "tag": $0.key, "server": "127.0.0.1", "server_port": $0.value] as [String: Any] }
+        var dns = try XCTUnwrap(c["dns"] as? [String: Any])
+        dns["servers"] = try XCTUnwrap(dns["servers"] as? [[String: Any]]).map { server -> [String: Any] in
+            guard server["type"] as? String != "fakeip" else { return server }
+            let tag = server["tag"] as? String ?? ""
+            return ["type": "udp", "tag": tag, "server": "127.0.0.1", "server_port": resolvers[tag] ?? 1]
+        }
+        dns["rules"] = (dns["rules"] as? [[String: Any]] ?? []).compactMap(stand)
+        c["dns"] = dns
+        var route = try XCTUnwrap(c["route"] as? [String: Any])
+        route["rules"] = (route["rules"] as? [[String: Any]] ?? []).compactMap(stand)
+        route["auto_detect_interface"] = nil
+        c["route"] = route
+        return c
+    }
+
+    /// Paused, only home addresses leave the tunnel: a name that answers with a home address and a public one, in either
+    /// order, is dialled directly at the home one only, also when that one doesn't answer.
+    func testAPausedHomeRuleNeverDialsAPublicAddressDirectly() throws {
+        guard let engine = try ProviderFixtures.engine() else { throw XCTSkip("sing-box-cli-mac not found: run tools/build-cli.sh") }
+        let home = "192.168.178.70", public_ = "203.0.113.5", second = "198.51.100.9"
+        // The home network's own rule, with no name rule: names are resolved at the default route's resolver.
+        var plain = localNamesSetup()
+        plain.prefs.dnsRules = []
+        plain.routes = [route("b", 228, "US", "United States")]
+        plain.defaultRoute = "b"
+        plain.home.pauseOnWifi = true
+        let networkOnly = try ConfigVet.check(Compiler.compile(input(plain)))
+        for answer in ["\(home),\(public_)", "\(public_),\(home)", "\(public_),\(second)"] {
+            let direct = try EngineSim.Recorder(), tunnel = try EngineSim.Recorder(), route = try EngineSim.Recorder()
+            let responders = try EngineSim.resolverTags(networkOnly).map { try EngineSim.Responder(tag: $0, answerAddress: answer) }
+            let ports = Dictionary(uniqueKeysWithValues: try responders.map { ($0.tag, try $0.listening()) })
+            let inbound = try XCTUnwrap(EngineSim.freePorts(1).first)
+            let run = try paused(networkOnly, inbound: inbound, outbounds: ["direct": direct.port, "home-wg": tunnel.port, "r-b": route.port], resolvers: ports)
+            let sim = try EngineSim.startUnmodified(run, engine: engine, target: EngineSim.Target())
+            defer { sim.stop() }
+            _ = EngineSim.command("/usr/bin/curl", ["-s", "-m", "3", "-o", "/dev/null", "-x", "socks5h://127.0.0.1:\(inbound)", "http://nas.example/"])
+            let what = "network rule, answers \(answer): direct \(direct.asked), tunnel \(tunnel.asked), route \(route.asked)"
+            XCTAssertEqual(direct.asked, answer.contains(home) ? [home] : [], what + "\n" + EngineSim.tail(sim.logText()))
+            _ = responders
+        }
+        for full in [false, true] {
+            var setup = localNamesSetup()
+            setup.prefs.dnsRules = [DnsRule(names: "example", server: "192.168.178.53", via: .wireGuard)]
+            setup.home.pauseOnWifi = true
+            // A tunnel that carries everything gives the name's own rule every address to carry.
+            if full { setup.home.wg?.allowedIps = ["0.0.0.0/0"] }
+            let config = try ConfigVet.check(Compiler.compile(input(setup)))
+            for (answer, directly) in [("\(home),\(public_)", [home]), ("\(public_),\(home)", [home]), ("\(public_),\(second)", [])] {
+                let direct = try EngineSim.Recorder(), tunnel = try EngineSim.Recorder()
+                let responders = try EngineSim.resolverTags(config).map { try EngineSim.Responder(tag: $0, answerAddress: answer) }
+                let ports = Dictionary(uniqueKeysWithValues: try responders.map { ($0.tag, try $0.listening()) })
+                let inbound = try XCTUnwrap(EngineSim.freePorts(1).first)
+                let run = try paused(config, inbound: inbound, outbounds: ["direct": direct.port, "home-wg": tunnel.port], resolvers: ports)
+                let sim = try EngineSim.startUnmodified(run, engine: engine, target: EngineSim.Target())
+                defer { sim.stop() }
+                _ = EngineSim.command("/usr/bin/curl", ["-s", "-m", "3", "-o", "/dev/null", "-x", "socks5h://127.0.0.1:\(inbound)", "http://nas.example/"])
+                let what = "full \(full), answers \(answer): direct \(direct.asked), tunnel \(tunnel.asked)"
+                XCTAssertEqual(direct.asked, directly, what + "\n" + EngineSim.tail(sim.logText()))
+                if directly.isEmpty { XCTAssertEqual(Set(tunnel.asked), full ? [public_, second] : [], what) }
+                _ = responders
+            }
+        }
+    }
+}

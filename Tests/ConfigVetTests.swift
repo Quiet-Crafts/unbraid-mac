@@ -3,6 +3,16 @@ import XCTest
 
 /// What the tunnel extension requires of every configuration it runs, beyond refusing what the compiler never writes.
 final class ConfigVetTests: XCTestCase {
+    func testOnlyAccountFoldersPass() throws {
+        let (input, _) = manualPreviewInput()
+        let config = try ConfigVet.check(Compiler.compile(input))
+        let before = #""state_directory":"tailscale""#
+        XCTAssertTrue(config.contains(before))
+        for bad in ["tailscale-x", "tailscale-123456789", "tailscale-ABCDEF00", "tailscale-../12345", "tailscale-501"] {
+            XCTAssertThrowsError(try ConfigVet.check(config.replacingOccurrences(of: before, with: #""state_directory":"\#(bad)""#)))
+        }
+    }
+
     // MARK: The offline local-name previews (E-2a3)
 
     /// Setups that between them write every shape the previews have: each home tunnel alone and both, a name no tunnel
@@ -32,6 +42,17 @@ final class ConfigVetTests: XCTestCase {
         rich.apps["proxy-client"] = ["^/client$"]
         rich.apps["helper"] = ["^/helper$"]
         out.append(("blocking, proxy, LAN, probe", rich, rules))
+        // Two routes on one tunnel: each leg of a combined speed test has its own user on the probe.
+        var twins = rich
+        let twinServer = Server(name: "twin #1", host: "twin.example", ip: "10.9.0.3", publicKey: Data(repeating: 4, count: 32).base64EncodedString(), load: 1)
+        let twinLink: Link = .wg(twinServer, Nord.peer(twinServer, Data(repeating: 3, count: 32).base64EncodedString()))
+        for id in ["twin-a", "twin-b"] {
+            twins.setup.routes.append(Route(id: id, loc: Location(countryId: 153, countryCode: "NL", country: "Netherlands")))
+            twins.setup.apps[id] = id
+            twins.apps[id] = ["^/\(id)$"]
+            twins.links[id] = twinLink
+        }
+        out.append(("two routes on one tunnel, probe", twins, rules))
         var trusted = rich
         trusted.setup.home.tsControlUrl = "https://control.example"
         trusted.setup.home.tsSuffix = "tail.wg.example"
@@ -74,6 +95,29 @@ final class ConfigVetTests: XCTestCase {
             out.append((label, base, rules + [DnsRule(names: "tail.wg.example", server: "192.168.178.53", via: .wireGuard)]))
         }
         return out
+    }
+
+    /// The probe's rule may name a tunnel's own routes only, never another tunnel's user.
+    func testAProbeRuleNamesOnlyItsOwnTunnel() throws {
+        let (_, input, rules) = try XCTUnwrap(manualPreviewCases().first { $0.label == "two routes on one tunnel, probe" })
+        let config = try object(manualConfig(input, rules))
+        func changed(_ change: ([String]) -> [String]) throws -> String {
+            var config = config, route = try XCTUnwrap(config["route"] as? [String: Any]), touched = 0
+            route["rules"] = (route["rules"] as? [[String: Any]] ?? []).map { rule in
+                guard let users = rule["auth_user"] as? [String], users.count > 1 else { return rule }
+                var rule = rule
+                rule["auth_user"] = change(users)
+                touched += 1
+                return rule
+            }
+            XCTAssertGreaterThan(touched, 0)
+            config["route"] = route
+            return try configText(config)
+        }
+        XCTAssertNoThrow(try ConfigVet.check(changed { $0 }, allowManualPreview: true))
+        XCTAssertThrowsError(try ConfigVet.check(changed { $0 + ["r-other/x"] }, allowManualPreview: true))
+        XCTAssertThrowsError(try ConfigVet.check(changed { $0 + [$0[1]] }, allowManualPreview: true))
+        XCTAssertThrowsError(try ConfigVet.check(changed { [$0[0], $0[0] + "/"] }, allowManualPreview: true))
     }
 
     func testManualPreviewsPassPreviewVet() throws {
@@ -1279,7 +1323,7 @@ final class ConfigVetTests: XCTestCase {
         })
         XCTAssertTrue(try vet { c in
             var o = c["outbounds"] as? [[String: Any]] ?? []
-            o.append(["type": "shadowsocks", "tag": "r-imp", "server": "ss.example.net", "server_port": 8388, "method": "chacha20-ietf-poly1305", "password": "p", "plugin": "obfs-local", "plugin_opts": "obfs=http;obfs-host=example.com"])
+            o.append(["type": "shadowsocks", "tag": "r-imp", "server": "ss.example.net", "server_port": 8388, "method": "chacha20-ietf-poly1305", "password": "p", "plugin": "obfs-local", "plugin_opts": "obfs=http;obfs-host=example.com", "network": "tcp"])
             c["outbounds"] = o
         })
         // Both kinds of hop on one endpoint, or one kind of hop standing in for the other, is refused.
@@ -1636,14 +1680,33 @@ final class ConfigVetTests: XCTestCase {
         }
     }
 
+    /// The engine has a way in for devices of the tailnet. It opens on a call of its own, made in one place in the
+    /// extension; the app, the widgets and the shared code never call the engine for it.
+    func testOnlyTheExtensionOpensTheWayIn() throws {
+        let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        var read = 0
+        for folder in ["App", "Shared", "Tunnel", "Widgets"] {
+            let files = try XCTUnwrap(FileManager.default.enumerator(at: root.appending(path: folder), includingPropertiesForKeys: nil))
+            for case let file as URL in files where file.pathExtension == "swift" {
+                read += 1
+                let text = try String(contentsOf: file, encoding: .utf8)
+                XCTAssertEqual(text.contains("openTailnetInbound("), file.lastPathComponent == "PacketTunnelProvider.swift", file.lastPathComponent)
+                if folder != "Tunnel" { XCTAssertFalse(text.contains("TailnetInbound"), file.lastPathComponent) }
+            }
+        }
+        XCTAssertGreaterThan(read, 50)
+    }
+
     /// Every field the engine takes but the compiler never writes, risky or not, is refused wherever it
     /// appears; the same item without it passes.
     func testEveryFieldTheCompilerNeverWritesIsRefused() throws {
         let cases: [(golden: String, section: String, type: String, field: String, value: Any)] = [
+            ("example", "endpoints", "tailscale", "inbound", true),
             ("example", "endpoints", "tailscale", "relay_server_port", 40000),
             ("example", "endpoints", "tailscale", "relay_server_static_endpoints", ["0.0.0.0:40000"]),
-            ("example", "endpoints", "tailscale", "advertise_exit_node", true),
-            ("example", "endpoints", "tailscale", "advertise_routes", ["192.168.0.0/16"]),
+            // The compiler writes it on a tailscale endpoint of its own (`testTheEngineOffersItselfAsAnExitNodeOnlyAsTheCompilerWritesIt`); with an exit node in use it is still refused.
+            ("tailscale-exit", "endpoints", "tailscale", "advertise_exit_node", true),
+            ("example", "endpoints", "tailscale", "advertise_routes", ["0.0.0.0/0"]),
             ("example", "endpoints", "tailscale", "advertise_tags", ["tag:x"]),
             ("example", "endpoints", "tailscale", "ssh_server", true),
             ("example", "endpoints", "tailscale", "system_interface", true),
@@ -1758,6 +1821,70 @@ final class ConfigVetTests: XCTestCase {
         XCTAssertFalse(passes(c))
         // A null is never what the compiler writes either.
         XCTAssertFalse(passes(try item("example", "outbounds", "direct") { $0["tag"] = NSNull() }))
+    }
+
+    func testSharedNetworkRangesAndSealedCopies() throws {
+        let a = "10.42.0.0/24", b = "172.20.0.0/16"
+        XCTAssertEqual(LocalNetworks.range(address: "10.42.0.7", mask: "255.255.255.0"), a)
+        XCTAssertNil(LocalNetworks.range(address: "10.42.0.7", mask: "255.0.255.0"))
+        for range in ["10.0.0.0/8", "192.168.0.0/16", "172.19.0.4/30", b] { XCTAssertTrue(LocalNetworks.valid(range)) }
+        for range in ["10.42.0.1/24", "10.042.0.0/24", "10.42.0.0/024", "172.16.0.0/12", "172.19.0.0/30",
+                      "172.32.0.0/16", "192.168.0.0/15", "10.0.0.0/31", "10.0.0.0/7", "192.0.2.0/24", "::/0"] {
+            XCTAssertFalse(LocalNetworks.valid(range), range)
+        }
+        func config(_ value: Any) throws -> [String: Any] {
+            try item("example", "endpoints", "tailscale") { $0["advertise_routes"] = value }
+        }
+        for value in [a, [], [b, a], [a, a], [a, "10.42.0.0/25"], [true], (0...16).map { "10.\($0).0.0/16" }.sorted()] as [Any] {
+            XCTAssertFalse(passes(try config(value)))
+        }
+        XCTAssertFalse(passes(try item("example", "endpoints", "wireguard") { $0["advertise_routes"] = [a] }))
+        let sealed = try ConfigVet.check(String(decoding: JSONSerialization.data(withJSONObject: config([a, b])), as: UTF8.self))
+        XCTAssertEqual(ConfigVet.sharesNetworks(try ConfigVet.sharedNetworks(sealed, allowed: [b])), [b])
+        XCTAssertFalse(try ConfigVet.sharedNetworks(sealed, allowed: []).contains("advertise_routes"))
+    }
+
+    /// Tailscale's port comes from the range the compiler picks from, never a port another service answers on.
+    func testTailscalesPortComesFromItsOwnRange() throws {
+        XCTAssertTrue(passes(try item("example", "endpoints", "tailscale") { $0["listen_port"] = 50_000 }))
+        for value in [0, 53, 49_151, 65_536, true, "50000", [50_000]] as [Any] {
+            XCTAssertFalse(passes(try item("example", "endpoints", "tailscale") { $0["listen_port"] = value }), "\(value)")
+        }
+    }
+
+    /// Only an imported Shadowsocks server behind a plugin is TCP only, and only its lookups go over plain TCP.
+    func testOnlyAPluginServerIsTcpOnly() throws {
+        XCTAssertTrue(passes(try item("shadowsocks-plugin", "outbounds", "shadowsocks") { $0["network"] = "tcp" }))
+        XCTAssertFalse(passes(try item("shadowsocks-plugin", "outbounds", "shadowsocks") { $0["network"] = "udp" }))
+        XCTAssertFalse(passes(try item("shadowsocks-plugin", "outbounds", "shadowsocks") { $0["plugin"] = nil; $0["plugin_opts"] = nil }))
+        XCTAssertFalse(passes(try item("shadowsocks-plugin", "outbounds", "shadowsocks") { $0["network"] = nil }))
+        // An older version's copy: the plugin without the restriction, whatever its lookups go over.
+        func copy(_ lookup: String, restricted: Bool) throws -> [String: Any] {
+            var c = try item("shadowsocks-plugin", "outbounds", "shadowsocks") { if !restricted { $0["network"] = nil } }
+            var dns = try XCTUnwrap(c["dns"] as? [String: Any])
+            var servers = try XCTUnwrap(dns["servers"] as? [[String: Any]])
+            let i = try XCTUnwrap(servers.firstIndex { $0["tag"] as? String == "dns-r-s1" })
+            servers[i]["type"] = lookup
+            if lookup == "tls" { servers[i]["server_port"] = 853; servers[i]["tls"] = ["enabled": true] }
+            dns["servers"] = servers
+            c["dns"] = dns
+            return c
+        }
+        for lookup in ["udp", "tcp", "tls"] { XCTAssertFalse(passes(try copy(lookup, restricted: false)), lookup) }
+        for lookup in ["tcp", "tls"] { XCTAssertTrue(passes(try copy(lookup, restricted: true)), lookup) }
+    }
+
+    /// The engine offers this Mac as an exit node only as the compiler writes it: a flag with the value true, on a
+    /// Tailscale endpoint that uses no exit node of its own.
+    func testTheEngineOffersItselfAsAnExitNodeOnlyAsTheCompilerWritesIt() throws {
+        XCTAssertTrue(passes(try item("example", "endpoints", "tailscale") { $0["advertise_exit_node"] = true }))
+        for value in [1, "true", [true]] as [Any] {
+            XCTAssertFalse(passes(try item("example", "endpoints", "tailscale") { $0["advertise_exit_node"] = value }), "Only the flag true")
+        }
+        XCTAssertFalse(passes(try item("example", "endpoints", "tailscale") { $0["advertise_exit_node"] = false }))
+        XCTAssertFalse(passes(try item("tailscale-exit", "endpoints", "tailscale") { $0["advertise_exit_node"] = true }), "With an exit node in use")
+        XCTAssertFalse(passes(try item("example", "endpoints", "wireguard") { $0["advertise_exit_node"] = true }), "Only on a Tailscale endpoint")
+        XCTAssertFalse(passes(try item("example", "endpoints", "tailscale") { $0["advertise_routes"] = ["0.0.0.0/0", "::/0"] }), "Never an exit node by another name")
     }
 
     /// The engine's cache is the file the extension removes before each start: any other name would keep lookups past
@@ -2135,7 +2262,7 @@ final class FallbackConfigTests: XCTestCase {
         var s = Setup()
         s.apps = ["app": BLOCK]
         // One synthetic pattern crosses the wire limit without a quadratic catalog-size fixture.
-        let pattern = "^/Applications/" + String(repeating: "a", count: 4 * 1024 * 1024) + "$"
+        let pattern = "^/Applications/" + String(repeating: "a", count: ConfigVet.maxSize) + "$"
         XCTAssertThrowsError(try Compiler.staleFallback(s, selfPattern: me, apps: ["app": [pattern]]))
     }
 
@@ -2612,5 +2739,73 @@ extension ConfigVetTests {
         config["dns"] = dns
         let data = try JSONSerialization.data(withJSONObject: config)
         XCTAssertNoThrow(try ConfigVet.check(String(decoding: data, as: UTF8.self)))
+    }
+}
+
+extension ConfigVetTests {
+    func testNetbirdRecordDNSAndRouteMustMatchTheSameNames() throws {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.home.netbird = true
+        setup.home.nbManagementUrl = "https://management.example.org"
+        setup.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        setup.prefs.netbirdDns = true
+        setup.home.nbDns = [.init(names: "app.example.org", servers: [], applies: true)]
+        let config = try Compiler.compile(.init(setup: setup, links: [:], apps: [:], selfPattern: "unbraid"))
+        XCTAssertNoThrow(try ConfigVet.check(config))
+        var root = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(config.utf8)) as? [String: Any])
+        var route = try XCTUnwrap(root["route"] as? [String: Any])
+        var rules = try XCTUnwrap(route["rules"] as? [[String: Any]])
+        let index = try XCTUnwrap(rules.firstIndex { $0["domain"] as? [String] == ["app.example.org"] && $0["action"] as? String == "resolve" })
+        let exact = rules[index].removeValue(forKey: "domain")
+        rules[index]["domain_suffix"] = exact
+        route["rules"] = rules
+        root["route"] = route
+        XCTAssertThrowsError(try ConfigVet.check(configText(root)))
+    }
+
+    func testNetbirdEndpointAndResolverValidation() throws {
+        var setup = Setup(routes: [], defaultRoute: DIRECT)
+        setup.home.netbird = true
+        setup.home.nbManagementUrl = "https://management.example.org"
+        setup.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        let input = Compiler.Input(setup: setup, links: [:], apps: [:], selfPattern: "unbraid")
+        let base = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(Compiler.compile(input).utf8)) as? [String: Any])
+        func check(_ endpoint: [String: Any], _ resolver: [String: Any], twice: String? = nil) throws -> String {
+            var root = base
+            var endpoints = try XCTUnwrap(root["endpoints"] as? [[String: Any]]).filter { $0["type"] as? String != "netbird" }
+            var dns = try XCTUnwrap(root["dns"] as? [String: Any])
+            var servers = try XCTUnwrap(dns["servers"] as? [[String: Any]]).filter { $0["type"] as? String != "netbird" }
+            endpoints.append(endpoint); servers.append(resolver)
+            if twice == "endpoint" { endpoints.append(endpoint.merging(["tag": "home-nb2"]) { $1 }) }
+            if twice == "resolver" { servers.append(resolver.merging(["tag": "dns-netbird2"]) { $1 }) }
+            root["endpoints"] = endpoints; dns["servers"] = servers; root["dns"] = dns
+            return try ConfigVet.check(String(decoding: JSONSerialization.data(withJSONObject: root), as: UTF8.self))
+        }
+        let endpoint: [String: Any] = ["type": "netbird", "tag": "home-nb", "management_url": "https://management.example.org",
+                                       "private_key": Data(repeating: 1, count: 32).base64EncodedString(), "hostname": "example"]
+        let resolver = ["type": "netbird", "tag": "dns-netbird", "endpoint": "home-nb"]
+        XCTAssertNoThrow(try check(endpoint, resolver))
+        XCTAssertThrowsError(try check(endpoint, resolver, twice: "endpoint"))
+        XCTAssertThrowsError(try check(endpoint, resolver, twice: "resolver"))
+        for change in [["management_url": "http://management.example.org"], ["unknown": "value"],
+                       ["path": "/example/file"], ["private_key": "YQ=="], ["private_key": "invalid"]] {
+            XCTAssertThrowsError(try check(endpoint.merging(change) { $1 }, resolver))
+        }
+        XCTAssertThrowsError(try check(endpoint, resolver.merging(["endpoint": "missing"]) { $1 }))
+        XCTAssertThrowsError(try check(endpoint, resolver.merging(["unknown": "value"]) { $1 }))
+    }
+
+    /// While the list is open, a network whose router answers late becomes available; the rest stays as it was.
+    func testANetworkRecognisedLaterBecomesAvailable() {
+        func row(_ range: String, _ known: Bool, here: Bool = true) -> LocalNetworks.Row {
+            .init(range: range, interface: "en7", kind: .ethernet, here: here, recognisable: known, chosen: false)
+        }
+        let shown = [row("192.0.2.0/24", true), row("198.51.100.0/24", false), row("203.0.113.0/24", false)]
+        let newer = [row("192.0.2.0/24", false, here: false), row("198.51.100.0/24", true), row("10.0.0.0/24", true)]
+        XCTAssertEqual(LocalNetworks.recognised(shown, in: newer), [shown[0], row("198.51.100.0/24", true), shown[2]])
+        XCTAssertEqual(LocalNetworks.recognised(shown, in: []), shown)
+        var saved = row("198.51.100.0/24", true, here: false)
+        saved.interface = nil
+        XCTAssertEqual(LocalNetworks.recognised(shown, in: [saved]), shown, "a saved network with the same addresses is another one")
     }
 }

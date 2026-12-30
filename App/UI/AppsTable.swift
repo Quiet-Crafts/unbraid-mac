@@ -15,6 +15,7 @@ struct AppsTable: NSViewRepresentable {
     @Binding var selection: Set<String>
     @Binding var sort: AppsSort
     var sites = false
+    var nbReport: [TsDns.Route]? = nil
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -83,6 +84,7 @@ struct AppsTable: NSViewRepresentable {
         c.week = week
         c.peak = peak
         c.viaMarks = viaMarks
+        c.nbReport = nbReport
         c.apply(rows, page: page)
     }
 
@@ -131,6 +133,7 @@ struct AppsTable: NSViewRepresentable {
         weak var table: NSTableView?
         weak var header: NSTableHeaderView?
         var sites = false
+        var nbReport: [TsDns.Route]?
         var selection: Binding<Set<String>>?
         var sort: Binding<AppsSort>?
         var undo: UndoManager?
@@ -139,6 +142,7 @@ struct AppsTable: NSViewRepresentable {
         var viaMarks: Set<String> = []
         private var rows: [Row] = []
         private var page: String?
+        private var sorted: AppsSort?
         /// The table is being brought in line with the view: what it reports back meanwhile isn't the user's doing.
         private var applying = false
         private let model = AppModel.shared
@@ -147,6 +151,8 @@ struct AppsTable: NSViewRepresentable {
             guard let table else { return }
             applying = true
             defer { applying = false }
+            let old = rows, was = sorted
+            sorted = sort?.wrappedValue
             let same = new.count == rows.count && zip(new, rows).allSatisfy { $0.id == $1.id }
             rows = new
             if let sort {
@@ -158,8 +164,15 @@ struct AppsTable: NSViewRepresentable {
             if page != self.page {
                 self.page = page
                 if !rows.isEmpty { table.scrollRowToVisible(0) }
+                syncSelection()
+                return
             }
             syncSelection()
+            if !same, let sorted, let was {
+                let s = model.setup
+                let names = Set((s.routes.map(\.id) + ["direct", BLOCK]).map { s.label($0) })
+                if let row = Row.moved(from: old, to: new, sort: sorted, was: was, routes: names) { table.scrollRowToVisible(row) }
+            }
         }
 
         private func syncSelection() {
@@ -181,7 +194,7 @@ struct AppsTable: NSViewRepresentable {
 
         private func fill(_ cell: NSView, with row: Row) {
             switch cell {
-            case let c as AppCell: c.show(row, site: sites)
+            case let c as AppCell: c.show(row, site: sites, nbReport: nbReport)
             case let c as RouteCell: c.show(row, site: sites, viaMarks: viaMarks) { [weak self, weak c] in if let c { self?.openMenu(row, from: c) } }
             case let c as WeekRowCell: c.show(row.id, bytes: week[row.id], peak: peak, site: sites)
             default: break
@@ -544,13 +557,13 @@ private final class AppCell: DrawnCell {
         .withSymbolConfiguration(.init(pointSize: Measure.tableIcon * 0.5, weight: .regular).applying(.init(paletteColors: [.labelColor])))
     private var site = false
 
-    func show(_ row: Row, site: Bool = false, rules: [DnsRule] = []) {
+    func show(_ row: Row, site: Bool = false, rules: [DnsRule] = [], nbReport: [TsDns.Route]? = nil) {
         let model = AppModel.shared
         if site {
             // A website: a globe in the tile, its address, and its route said with it to VoiceOver.
             setAccessibilityElement(true)
             setAccessibilityRole(.staticText)
-            let text = Sites.rowText(row.id, name: row.name, route: row.routeName, in: model.setup, rules: rules)
+            let text = Sites.rowText(row.id, name: row.name, route: row.routeName, in: model.setup, rules: rules, nbReport: nbReport)
             setAccessibilityLabel(text.accessibility)
             let new = Shows(name: row.name, aside: text.aside, conflict: text.reason)
             guard new != shows || !self.site else { return }

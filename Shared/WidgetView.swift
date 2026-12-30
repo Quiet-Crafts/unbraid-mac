@@ -133,7 +133,7 @@ struct WidgetView: View {
 
     /// `short`: the note when it doesn't fit beside a dot ("5 · 2" for "5 apps · 2 websites").
     fileprivate enum RowID: Hashable { case route(String), saved(Int) }
-    fileprivate struct Row { var id: RowID, name: String, color: Color, note: String, short: String? = nil, ok: Bool? = nil, via: Bool = false }
+    fileprivate struct Row { var id: RowID, name: String, color: Color, note: String, short: String? = nil, ok: Bool? = nil, via: Bool = false, vpn = false }
     private static func row(_ id: String, _ name: String, _ color: Color, apps: Int, sites: Int, ok: Bool? = nil, via: Bool = false) -> Row {
         Row(id: .route(id), name: name, color: color, note: Snapshot.count(apps: apps, sites: sites), short: sites == 0 ? nil : "\(apps) · \(sites)", ok: ok, via: via)
     }
@@ -148,8 +148,10 @@ struct WidgetView: View {
         rows += Snapshot.rows(s.routes, cap: s.widgetRouteSlots).map { r in
             let ok = health == nil ? nil : r.ok
             let via = r.via == true && r.id != "direct" && r.id != "block"
-            return r.isDefault ? Row(id: .route(r.id), name: r.widgetName, color: Palette.mark(r.hue), note: "Default", ok: ok, via: via)
+            var row = r.isDefault ? Row(id: .route(r.id), name: r.widgetName, color: Palette.mark(r.hue), note: "Default", ok: ok, via: via)
                 : Self.row(r.id, r.widgetName, Palette.mark(r.hue), apps: r.apps, sites: r.sites ?? 0, ok: ok, via: via)
+            row.vpn = r.id != "direct" && r.id != "block"
+            return row
         }
         if direct.0 + direct.1 > 0, !directDefault { rows.append(Self.row("direct", "Direct", Palette.direct, apps: direct.0, sites: direct.1)) }
         if blocked.0 + blocked.1 > 0 { rows.append(Self.row("block", "Blocked", Palette.block, apps: blocked.0, sites: blocked.1)) }
@@ -190,6 +192,8 @@ struct WidgetView: View {
                     }
                     .frame(height: 26)
                     .accessibilityElement(children: .combine)
+                    // The dot in words; "Not answering" is on the row already.
+                    .accessibilityValue(!dots || !r.vpn || down ? "" : r.ok == true ? "Working" : "Not checked")
                 }
             }
         }

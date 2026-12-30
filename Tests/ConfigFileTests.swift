@@ -19,6 +19,13 @@ final class ConfigFileTests: XCTestCase {
         XCTAssertNotNil(message { try ConfigFile.text(Data([0xFE, 0xFF]) + "a\0b".data(using: .utf16BigEndian)!) })
     }
 
+    /// A comment in an old Windows code page is no reason to refuse the file; such a letter anywhere else is.
+    func testOldWindowsLettersInComments() throws {
+        let latin = { (s: String) in s.data(using: .windowsCP1252)! }
+        XCTAssertTrue(try ConfigFile.text(latin("# Büro\r\n[Interface]\r\nMTU = 1400 # für zu Hause… bald\r\nverb 3 ; détail\r\n; né\r\n")).contains("[Interface]\r\nMTU = 1400 #"))
+        XCTAssertNotNil(message { try ConfigFile.text(latin("remote bücher.example 1194\n")) })
+    }
+
     func testSizeLimitIsInBytes() throws {
         XCTAssertEqual(try ConfigFile.text(Data(repeating: 0x61, count: 65_536)).count, 65_536)
         XCTAssertEqual(message { try ConfigFile.text(Data(repeating: 0x61, count: 65_537)) }, "That file is over 64 KB, too large for a config file.")

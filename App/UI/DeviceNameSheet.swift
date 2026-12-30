@@ -44,20 +44,8 @@ struct DeviceNameSheet: View {
     var body: some View {
         let text = text
         SheetFrame(title: DeviceNameText.title, subtitle: DeviceNameText.subtitle) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(DeviceNameText.label).font(.system(size: 13, weight: .medium))
-                TextField(DeviceNameText.label, text: $typed, prompt: Text(DeviceNameText.placeholder))
-                    .labelsHidden().textFieldStyle(.roundedBorder).disableAutocorrection(true)
-                    .accessibilityLabel(DeviceNameText.label)
-                Text(text.fieldError ?? text.fieldHint)
-                    .font(.caption).foregroundStyle(text.fieldError == nil ? Ink.dim : Ink.failedText)
-                if let error = text.saveError {
-                    Text(error).font(.caption).foregroundStyle(Ink.failedText)
-                }
-            }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.horizontal, Layout.gutter)
-            .padding(.bottom, 18)
+            DeviceNameField(label: DeviceNameText.label, placeholder: DeviceNameText.placeholder, typed: $typed,
+                            hint: text.fieldError ?? text.fieldHint, invalid: text.fieldError != nil, error: text.saveError)
         } actions: {
             if text.canReset {
                 Button(DeviceNameText.reset) { submit(.reset) }.contentButton()
@@ -92,5 +80,28 @@ struct DeviceNameSheet: View {
             return
         }
         onClose()
+    }
+}
+
+struct DeviceNameField: View {
+    let label: String
+    let placeholder: String
+    @Binding var typed: String
+    let hint: String
+    let invalid: Bool
+    let error: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(label).font(.system(size: 13, weight: .medium))
+            TextField(label, text: $typed, prompt: Text(placeholder))
+                .labelsHidden().textFieldStyle(.roundedBorder).disableAutocorrection(true)
+                .accessibilityLabel(label)
+            Text(hint).font(.caption).foregroundStyle(invalid ? Ink.failedText : Ink.dim)
+            if let error { Text(error).font(.caption).foregroundStyle(Ink.failedText) }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, Layout.gutter)
+        .padding(.bottom, 18)
     }
 }

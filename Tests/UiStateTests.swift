@@ -253,6 +253,12 @@ final class UiStateTests: XCTestCase {
                        "1 installed app · 0 chose this route · 1 follows the default")
     }
 
+    /// An app left outside unbraid doesn't use the home networks, so the card doesn't say every app does.
+    func testTheHomeCardNeverSaysEveryApp() {
+        XCTAssertNil(homeSubtitle(rows: 1))
+        XCTAssertEqual(homeSubtitle(rows: 2), "Tailscale and WireGuard")
+    }
+
     func testHomeCardKeepsSingleNetworkIdentity() {
         var h = Home()
         XCTAssertTrue(homeRows(home: h).isEmpty)

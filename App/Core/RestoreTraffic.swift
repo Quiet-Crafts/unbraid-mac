@@ -16,6 +16,10 @@ nonisolated enum RestoreTraffic {
         enum Resolver: Equatable, Sendable { case filter, provider, local, route }
         var exit: Exit
         var resolver: Resolver?
+        /// How the DNS filter that answers is asked: through a tunnel, or directly. Nil for any other resolver, and where
+        /// it can't be told.
+        enum Way: Equatable, Sendable { case tunnel, direct }
+        var filterWay: Way?
     }
 
     /// A compiled config, read for walking.
@@ -23,6 +27,8 @@ nonisolated enum RestoreTraffic {
         let rules: [[String: Any]]
         /// The lookup rules, and the resolver of what none claims.
         var dns: [[String: Any]] = [], dnsFinal = "local"
+        /// The filter may be inside a NetBird network this Mac hasn't been told about: asked directly here, perhaps not then.
+        var filterMayBeInside = false
         let final: String
         let servers: [String: [String: Any]]
         let defaultResolver: String
@@ -44,7 +50,31 @@ nonisolated enum RestoreTraffic {
             }
         }
 
-        init(rules: [[String: Any]], final: String, servers: [String: [String: Any]], defaultResolver: String, blocking: Set<String>) {
+        /// A website rule's names (`domain`, and as `domain_suffix` the same ones with a dot before them) under one key, as
+        /// a set: a profile holds thousands, and every walk asks every rule.
+        static let websites = "websites"
+        static func folded(_ rule: [String: Any]) -> [String: Any] {
+            var r = rule
+            if let names = r["domain"] as? [String], r["domain_suffix"] as? [String] == names.map({ "." + $0 }), names.allSatisfy(Sites.isClean) {
+                r["domain"] = nil
+                r["domain_suffix"] = nil
+                r[websites] = Set(names)
+            }
+            if let own = r["rules"] as? [[String: Any]] { r["rules"] = own.map(folded) }
+            return r
+        }
+
+        /// The names other rules than the websites' match by: the own network's, the tailnet's, a provider's sign-in.
+        lazy var otherNames: Set<String> = {
+            func names(_ r: [String: Any]) -> [String] {
+                (strings(r["domain"]) + strings(r["domain_suffix"])).map { $0.hasPrefix(".") ? String($0.dropFirst()) : $0 }
+                    + ((r["rules"] as? [[String: Any]]) ?? []).flatMap(names)
+            }
+            return Set((rules + dns).flatMap(names))
+        }()
+
+        init(rules given: [[String: Any]], final: String, servers: [String: [String: Any]], defaultResolver: String, blocking: Set<String>) {
+            let rules = given.map(Self.folded)
             (self.rules, self.final, self.servers, self.defaultResolver, self.blocking) = (rules, final, servers, defaultResolver, blocking)
         }
 
@@ -85,11 +115,11 @@ nonisolated enum RestoreTraffic {
     /// A name like `otherName` that no website saved in `setups` covers, nor a name on the own network or in a Tailscale
     /// network: one that takes the default route (or its app's) on both sides, whatever websites are saved.
     static func outsideName(_ setups: [Setup]) -> String {
-        let keys = setups.flatMap(\.sites.keys)
         func free(_ n: String) -> Bool {
-            !keys.contains { Sites.under(n, $0) } && setups.allSatisfy { Sites.ownNetwork(n, tailnet: Sites.tailnet(of: $0)) == nil }
+            !setups.contains { s in SiteMatch.nearest(n) { s.sites[$0] != nil } != nil } && setups.allSatisfy { Sites.ownNetwork(n, tailnet: Sites.tailnet(of: $0)) == nil }
         }
-        return ([otherName] + (1...200).map { "unbraid-check-\($0).example" }).first(where: free) ?? otherName
+        // No website covers two of these, so one more than there are always holds a free one.
+        return (0...setups.reduce(1) { $0 + $1.sites.count }).lazy.map { $0 == 0 ? otherName : "unbraid-check-\($0).example" }.first(where: free) ?? otherName
     }
     /// The address the fake resolver hands out for a name (the first stand-in range).
     static let fakeAddress = "198.18.0.5"
@@ -103,8 +133,22 @@ nonisolated enum RestoreTraffic {
     /// `s` compiled with stand-in tunnels: a provider route gets a WireGuard tunnel of its own (provider routes can't be
     /// connected without a sign-in, which a restore doesn't touch), an own server's route its config, a route waiting for
     /// its config none (refused, as it is). Nil when the compiler refuses the setup.
-    static func compile(_ s: Setup, apps: [String: [String]],
+    /// [nbNets]: the networks NetBird reported (`Store.netbirdRules`); without them a server inside one counts as outside.
+    static func compile(_ s: Setup, apps: [String: [String]], nbNets: Compiler.NbNets = .init(),
                         tailnetDNSEnabled: Bool = ConfigVet.tailnetDNSEnabled) -> Config? {
+        let waitsForNets = s.home.netbird && s.home.netbirdReady && nbNets.all.isEmpty
+        // As on any network that isn't trusted: a restore never brings a trusted one.
+        var s = s
+        s.home.pauseOnWifi = nil
+        // A NetBird sign-in page open now is over in minutes.
+        s.home.nbSignInHost = nil; s.home.nbSignInApp = nil
+        // A NetBird exit that can't sign in yet is still a VPN route here, as a Tailscale exit is: a made-up sign-in stands
+        // in, only for this check, or an app on it would count as blocked now.
+        if !s.home.netbirdReady, s.nbExit != nil {
+            s.home.netbird = false
+            s.home.nbManagementUrl = "https://netbird.invalid"
+            s.home.nbPrivateKey = Data(repeating: 1, count: 32).base64EncodedString()
+        }
         var links: [String: Link] = [:], blocked: Set<String> = []
         for (n, r) in s.routes.enumerated() {
             if LinkPicker.keyLeftOut(r, in: s) { blocked.insert(r.id) }
@@ -119,6 +163,7 @@ nonisolated enum RestoreTraffic {
         var input = Compiler.Input(setup: s, links: links, blocked: blocked, apps: apps, selfPattern: selfPattern,
                                    tsSuffix: s.tailscale ? Compiler.trustedStoredSuffix(s.home) : nil, ownerless: .refusedWhileSplit,
                                    tailnetDNSEnabled: tailnetDNSEnabled)
+        if s.netbird { input.nbNets = nbNets }
         // A proxy route with a login that doesn't wait for its password runs, as it will: a made-up password stands in
         // for each, only for this check. It is never stored, shown or sent anywhere.
         input.socks5 = Dictionary(s.routes.compactMap { r in r.socks5.flatMap { !r.keyless && $0.username != nil ? ($0.item, "x") : nil } }) { a, _ in a }
@@ -129,8 +174,11 @@ nonisolated enum RestoreTraffic {
         let blocking = Set(["nord", "mullvad", "pia", "ivpn"].compactMap { p in Providers.get(p)?.blockingDns { s.opt(p, $0) } })
         let c = Config(rules: rules, final: final, servers: servers,
                        defaultResolver: (route["default_domain_resolver"] as? String) ?? (dns["final"] as? String) ?? "local", blocking: blocking)
-        c.dns = (dns["rules"] as? [[String: Any]]) ?? []
+        c.dns = ((dns["rules"] as? [[String: Any]]) ?? []).map(Config.folded)
         c.dnsFinal = dns["final"] as? String ?? "local"
+        if let filter = s.prefs.effectiveFilter.server, !filter.byName, waitsForNets {
+            c.filterMayBeInside = Compiler.isPrivate(filter.address) || Compiler.within(filter.address, Compiler.tailnet)
+        }
         return c
     }
 
@@ -170,9 +218,12 @@ nonisolated enum RestoreTraffic {
         if tag == "dns-tailnet" {
             return server["type"] as? String == "tailscale" && server["endpoint"] as? String == Compiler.tsTag
         }
+        if tag == "dns-netbird" {
+            return server["type"] as? String == "netbird" && server["endpoint"] as? String == Compiler.nbTag
+        }
         guard server["type"] as? String == "udp", let detour = server["detour"] as? String,
               let address = server["server"] as? String, DnsRules.server(address) == address else { return false }
-        return ["home-wg", Compiler.tsTag].contains(detour)
+        return ["home-wg", Compiler.tsTag, Compiler.nbTag].contains(detour)
             || tag.hasPrefix("dns-rule-") && detour == c.final && detour.hasPrefix("r-") && ConfigVet.previewOutsideResolver(address)
     }
 
@@ -252,6 +303,13 @@ nonisolated enum RestoreTraffic {
         return carvedScope(manualNameScope(rule, keys: keys), excluding: excluding)
     }
 
+    /// One of the rules `Compiler.netbirdDNS` builds around an A query for a NetBird peer domain.
+    private static func netbirdAsk(_ rule: [String: Any]) -> Bool {
+        (rule["server"] as? String ?? "dns-netbird") == "dns-netbird" && (rule["rules"] as? [[String: Any]])?.contains {
+            Set($0.keys) == ["inbound", "query_type"] && $0["query_type"] as? [String] == ["A"]
+        } == true
+    }
+
     private static func strings(_ value: Any?) -> [String] {
         (value as? [String]) ?? ((value as? String).map { [$0] } ?? [])
     }
@@ -269,7 +327,9 @@ nonisolated enum RestoreTraffic {
         func matches(_ r: [String: Any]) -> Bool? {
             var hit = true
             // A rule's name conditions are one: any of them matching is enough, as in the engine.
-            if r["domain"] != nil || r["domain_suffix"] != nil {
+            if let sites = r[Config.websites] as? Set<String> {
+                hit = name.map { SiteMatch.match($0, sites) != nil } == true
+            } else if r["domain"] != nil || r["domain_suffix"] != nil {
                 let exact = strings(r["domain"]).contains { $0.lowercased() == name }
                 let suffix = strings(r["domain_suffix"]).contains { s in name.map { n in s.hasPrefix(".") ? n.hasSuffix(s) : (n == s || n.hasSuffix("." + s)) } == true }
                 hit = name != nil && (exact || suffix)
@@ -292,7 +352,7 @@ nonisolated enum RestoreTraffic {
                 case "ip_cidr": hit = hit && strings(v).contains { contains($0, ip) }
                 case "process_path_regex":
                     hit = hit && process.map { c.matches(strings(v), $0) } == true
-                case "domain", "domain_suffix": continue
+                case "domain", "domain_suffix", Config.websites: continue
                 default: return nil
                 }
             }
@@ -300,13 +360,18 @@ nonisolated enum RestoreTraffic {
         }
         func outcome(_ tag: String) -> Outcome {
             let exit: Outcome.Exit = tag == "direct" ? .direct : tag == "home-wg" ? .home : .tunnel(tag)
-            return Outcome(exit: exit, resolver: looked == nil ? nil : kind(c, resolver ?? c.defaultResolver))
+            guard looked != nil else { return Outcome(exit: exit, resolver: nil) }
+            let tag = resolver ?? c.defaultResolver, answers = kind(c, tag)
+            return Outcome(exit: exit, resolver: answers, filterWay: answers == .filter ? filterWay(c, tag) : nil)
         }
         if looked != nil {
             qtype = "A"
             var answer: String? = nil
             process = nil
             for r in c.dns {
+                // NetBird's peer names are asked and then judged by the answer; the walk takes it that the server answers
+                // inside NetBird, which is the plain rule that ends each group.
+                if netbirdAsk(r) { continue }
                 switch manualDNS(r, in: c) {
                 case .unknown: return nil
                 case .scope(let predicate):
@@ -364,6 +429,14 @@ nonisolated enum RestoreTraffic {
         return .route
     }
 
+    private static func filterWay(_ c: Config, _ tag: String) -> Outcome.Way? {
+        guard let d = c.servers[tag] else { return nil }
+        if let detour = d["detour"] as? String, detour != "direct" { return .tunnel }
+        // One whose own name is refused is never asked.
+        if let boot = d["domain_resolver"] as? String, c.servers[boot]?["type"] as? String == "hosts" { return nil }
+        return c.filterMayBeInside ? nil : .direct
+    }
+
     private static func contains(_ cidr: String, _ ip: String) -> Bool {
         guard !cidr.contains(":"), !ip.contains(":"), let n = Compiler.canonical(cidr), let bits = n.split(separator: "/").last else { return false }
         return Compiler.canonical("\(ip)/\(bits)") == n
@@ -389,13 +462,14 @@ nonisolated enum RestoreTraffic {
     // MARK: What gets weaker
 
     /// One app, website or home address whose connection protects less after the restore, and how.
-    enum Loss: Equatable, Sendable, CaseIterable { case unblocked, toDirect, filter, providerBlocking, homeDirect }
+    enum Loss: Equatable, Sendable, CaseIterable { case unblocked, toDirect, lookups, filter, providerBlocking, homeDirect }
 
     static func loss(_ was: Outcome, _ now: Outcome) -> Loss? {
         if was.exit == .rejected { return now.exit == .rejected ? nil : .unblocked }
         if now.exit == .rejected { return nil }
         if was.exit != .direct, now.exit == .direct { return .toDirect }
         if was.resolver == .filter, now.resolver != .filter { return .filter }
+        if was.filterWay == .tunnel, now.filterWay == .direct { return .lookups }
         if was.resolver == .provider, now.resolver != .provider, now.resolver != .filter { return .providerBlocking }
         return nil
     }
@@ -408,6 +482,12 @@ nonisolated enum RestoreTraffic {
         var apps: [String: Loss] = [:], sites: [String: Loss] = [:], home: [String: Loss] = [:]
         /// Websites whose loss is only that of a tailnet's domain under them, not of the website itself.
         var partly: Set<String> = []
+        /// Too much to walk every website from every kind of app: a loss only some apps see may not be here.
+        var limited = false
+        /// Addresses of NetBird's networks that go Direct instead of through NetBird.
+        var netbird: Set<String> = []
+        /// Websites whose own rule or name lookup changes, but where they go before or after can't be told.
+        var unknownSites: Set<String> = []
     }
 
     /// What could not be established for the sampled scopes. An incomplete row may still have a confirmed loss.
@@ -441,7 +521,7 @@ nonisolated enum RestoreTraffic {
     }
 
     /// How bad a loss is, so the worst of several (an app's copies, a website seen from several apps) is the one kept.
-    private static func rank(_ l: Loss?) -> Int { switch l { case .unblocked: 5; case .toDirect, .homeDirect: 4; case .filter: 3; case .providerBlocking: 2; case nil: 0 } }
+    private static func rank(_ l: Loss?) -> Int { switch l { case .unblocked: 5; case .toDirect, .homeDirect: 4; case .filter: 3; case .providerBlocking: 2; case .lookups: 1; case nil: 0 } }
 
     /// The most walks one comparison makes: every app, website and address is walked at least once whatever this
     /// says; websites are walked from every kind of app only while this allows.
@@ -451,7 +531,7 @@ nonisolated enum RestoreTraffic {
         Set(current.apps.keys).union(next.apps.keys).union(current.prefs.effectiveFilter.apps.keys).union(next.prefs.effectiveFilter.apps.keys)
     }
 
-    static func losses(_ current: Setup, _ next: Setup, apps given: [String: [String]]? = nil) -> Losses? {
+    static func losses(_ current: Setup, _ next: Setup, apps given: [String: [String]]? = nil, nbNets: Compiler.NbNets = .init()) -> Losses? {
         let keys = appKeys(current, next)
         let proxyPrograms = Set((current.routes + next.routes).compactMap { $0.socks5?.proxyApp })
         // When the catalog was consulted, a proxy companion with no match is absent.
@@ -470,10 +550,18 @@ nonisolated enum RestoreTraffic {
             stands[key] = groups[kind]
         }
         let apps = all.filter { stands[$0.key] == $0.key }
-        guard let was = compile(current.keeping(apps.keys), apps: apps), let now = compile(next.keeping(apps.keys), apps: apps) else { return nil }
-        let compared = compare(current, next, before: was, after: now, apps: apps, mode: .legacy)
+        guard let was = compile(current.keeping(apps.keys), apps: apps, nbNets: nbNets), let now = compile(next.keeping(apps.keys), apps: apps, nbNets: nbNets) else { return nil }
+        let compared = compare(current, next, before: was, after: now, apps: apps, nbNets: nbNets, mode: .legacy)
         guard !compared.coverage.unknownDefault else { return nil }
         var out = compared.losses
+        out.limited = compared.coverage.limitedSiteSampling
+        // Not known, and something that decides it changes: the website's own rule, or who looks up its name (a local name on
+        // it or above it). A local name inside a website that changes is not walked at all, so its website counts too.
+        let changed = Set(Set(current.prefs.dnsRules).symmetricDifference(next.prefs.dnsRules).map(\.names))
+        let around = Set(changed.compactMap { name in SiteMatch.nearest(name) { $0 != name && (current.sites[$0] != nil || next.sites[$0] != nil) } })
+        out.unknownSites = compared.coverage.unknownSites.filter { site in
+            current.sites[site] != next.sites[site] || SiteMatch.nearest(site) { changed.contains($0) } != nil
+        }.union(around).filter { out.sites[$0] == nil || out.sites[$0] == .lookups }
         for (key, stand) in stands where stand != key { out.apps[key] = out.apps[stand] }
         return out
     }
@@ -540,7 +628,7 @@ nonisolated enum RestoreTraffic {
     }
 
     private static func compare(_ current: Setup, _ next: Setup, before was: Config, after now: Config,
-                                apps: [String: [String]], mode: ComparisonMode) -> (losses: Losses, coverage: Coverage) {
+                                apps: [String: [String]], nbNets: Compiler.NbNets = .init(), mode: ComparisonMode) -> (losses: Losses, coverage: Coverage) {
         func pair(_ process: String?, _ name: String?, _ address: String = publicAddress) -> (Outcome, Outcome)? {
             guard let a = connect(was, process: process, name: name, address: address), let b = connect(now, process: process, name: name, address: address) else { return nil }
             return (a, b)
@@ -614,7 +702,38 @@ nonisolated enum RestoreTraffic {
         }
         let representatives = [program] + kinds.values.filter { $0 != program }.sorted()
         let programs = mode == .legacy ? representatives : [program] + paths.filter { $0 != program }.sorted()
-        func fitsSiteBudget(_ programs: [String]) -> Bool { names.count * 2 * programs.count <= maxWalks }
+        // A tailnet's own domain under a saved website (example.org above corp.example.org) is probed too: whether its
+        // names get an answer of their own can change with the restore while the website doesn't. Its apex and a name in
+        // it no saved website covers, said once, for the closest website above it.
+        let saved = Set(names)
+        var subtrees: [String: [String]] = [:]
+        let domains = Set([Sites.tailnet(of: current), Sites.tailnet(of: next)].compactMap { $0 })
+        for domain in domains {
+            guard let closest = names.filter({ $0 != domain && Sites.under(domain, $0) }).max(by: { $0.count < $1.count }) else { continue }
+            let inside = names.filter { Sites.under($0, domain) }
+            let child = (0...inside.count).lazy.map { "zz-check\($0 == 0 ? "" : String($0)).\(domain)" }.first { c in !inside.contains { Sites.under(c, $0) } }
+            subtrees[closest, default: []] += (saved.contains(domain) ? [] : [domain]) + [child].compactMap { $0 }
+        }
+        // Websites the same rules decide on both sides go the same way, as apps do above: one of each is walked and stands
+        // for the rest. Not one another kind of rule names, or a name above it; those under one are a group of their own.
+        // So a backup can't hide a website's loss among thousands of names that need no walk.
+        var stands: [String: String] = [:]
+        if mode == .legacy {
+            let others = was.otherNames.union(now.otherNames)
+            var above: Set<String> = []
+            for other in others { _ = SiteMatch.nearest(other) { above.insert($0); return false } }
+            var groups: [[String?]: String] = [:]
+            // A rule that isn't applied (a route for a name on the own network) leaves its name to the one above it.
+            let rulesWas = Sites.applied(current), rulesNow = Sites.applied(next)
+            func way(_ name: String, _ rules: [String: String]) -> String? { SiteMatch.nearest(name) { rules[$0] != nil }.flatMap { rules[$0] } }
+            func own(_ name: String, _ s: Setup) -> String? { Sites.ownNetwork(name, tailnet: Sites.tailnet(of: s)).map { "\($0)" } }
+            for name in names where subtrees[name] == nil && !above.contains(name) {
+                let kind = [way(name, rulesWas), way(name, rulesNow), SiteMatch.match(name, others), own(name, current), own(name, next)]
+                if let stand = groups[kind] { stands[name] = stand } else { groups[kind] = name }
+            }
+        }
+        let walked = names.filter { stands[$0] == nil }
+        func fitsSiteBudget(_ programs: [String]) -> Bool { walked.count * 2 * programs.count <= maxWalks }
         coverage.limitedSiteSampling = !fitsSiteBudget(programs)
         let fromApps: [String]
         if !coverage.limitedSiteSampling {
@@ -624,21 +743,11 @@ nonisolated enum RestoreTraffic {
         } else {
             fromApps = [program]
         }
-        // A tailnet's own domain under a saved website (example.org above corp.example.org) is probed too: whether its
-        // names get an answer of their own can change with the restore while the website doesn't. Its apex and a name in
-        // it no saved website covers, said once, for the closest website above it.
-        var subtrees: [String: [String]] = [:]
-        let domains = Set([Sites.tailnet(of: current), Sites.tailnet(of: next)].compactMap { $0 })
-        for domain in domains {
-            guard let closest = names.filter({ $0 != domain && Sites.under(domain, $0) }).max(by: { $0.count < $1.count }) else { continue }
-            let inside = names.filter { Sites.under($0, domain) }
-            let child = (0...200).map { "zz-check\($0 == 0 ? "" : String($0)).\(domain)" }.first { c in !inside.contains { Sites.under(c, $0) } }
-            subtrees[closest, default: []] += (names.contains(domain) ? [] : [domain]) + [child].compactMap { $0 }
-        }
-        for name in names {
+        for name in walked {
             // A name under it that no more specific website and no tailnet domain covers: the website's own.
-            let child = (0...200).map { "zz-check\($0 == 0 ? "" : String($0)).\(name)" }.first { c in
-                !names.contains { $0 != name && Sites.under(c, $0) } && !domains.contains { Sites.under(c, $0) }
+            let inTailnet = domains.contains { Sites.under(name, $0) }
+            let child = inTailnet ? "zz-check." + name : (0...saved.count + domains.count).lazy.map { "zz-check\($0 == 0 ? "" : String($0)).\(name)" }.first { c in
+                !saved.contains(c) && !domains.contains { Sites.under(c, $0) }
             } ?? "zz-check." + name
             func worst(_ probes: [String]) -> Loss? {
                 var worst: Loss?
@@ -658,10 +767,15 @@ nonisolated enum RestoreTraffic {
             // Only the tailnet's names under it change: said as part of the website, not the whole of it.
             if rank(part) > rank(whole) { out.sites[name] = part; out.partly.insert(name) } else { out.sites[name] = whole }
         }
+        for (name, stand) in stands {
+            out.sites[name] = out.sites[stand]
+            if coverage.unknownSites.contains(stand) { coverage.unknownSites.insert(name) }
+        }
         // The edges of every home range either setup reaches through a tunnel (its first and last address: a range
         // narrowed at either end shows there), and one on the local network.
         let ranges = [current, next].flatMap { s in (s.home.tailscale ? s.home.subnets : []) + (s.home.wg.map(Compiler.homeCidrs) ?? []) }
-        let addresses = Set(ranges.flatMap(edges) + ["192.168.1.20"])
+        let mesh = Set([current, next].flatMap { Compiler.nbHome($0, nbNets).all }.flatMap(edges))
+        let addresses = Set(ranges.flatMap(edges) + ["192.168.1.20"]).union(mesh)
         if mode == .detailed {
             let routedHomeRanges = (was.rules + now.rules).flatMap { rule -> [String] in
                 guard let exit = rule["outbound"] as? String, exit == "home-wg" || exit == Compiler.tsTag else { return [] }
@@ -678,6 +792,7 @@ nonisolated enum RestoreTraffic {
         for address in addresses.sorted() {
             // Through the home tunnel (or the tailnet) before, Direct after.
             guard let o = pair(program, nil, address) else { coverage.unknownHome.insert(address); continue }
+            if o.0.exit == .tunnel(Compiler.nbTag), o.1.exit == .direct, mesh.contains(address) { out.netbird.insert(address) }
             guard o.0.exit == .home || o.0.exit == .tunnel(Compiler.tsTag), o.1.exit == .direct else { continue }
             out.home[address] = .homeDirect
         }
@@ -701,6 +816,52 @@ nonisolated enum RestoreTraffic {
                     up = (up as NSString).deletingLastPathComponent
                 }
             }
+        }
+        return out
+    }
+
+    // MARK: NetBird
+
+    /// What a restore changes about NetBird that the walk can't tell: its DNS switch, and an exit that is another device.
+    /// A device is its network ID, so the same one under another route id is no change.
+    static func netbirdChanges(_ current: Setup, _ next: Setup) -> [String] {
+        var out: [String] = []
+        if current.prefs.netbirdDns != next.prefs.netbirdDns {
+            out.append("In Local names, \"Use your NetBird network's rules\" is turned \(next.prefs.netbirdDns ? "on" : "off").")
+        }
+        func short(_ s: String) -> String { s.count <= 60 ? s : "…" + s.suffix(59) }
+        func devices(_ was: Route, _ now: Route) -> String {
+            let names = (short(now.nbName ?? now.nbExit ?? ""), short(was.nbName ?? was.nbExit ?? ""))
+            let (to, from) = names.0 != names.1 ? names : (short(now.nbExit ?? ""), short(was.nbExit ?? ""))
+            return "\(to) instead of \(from)"
+        }
+        for n in next.routes where n.nbExit != nil {
+            guard let c = current.route(n.id), c.nbExit != nil, c.nbExit != n.nbExit else { continue }
+            out.append("\"\(short(n.name))\" exits through another NetBird device: \(devices(c, n)).")
+        }
+        // NetBird's one exit in use: the routes on another node are blocked.
+        func exits(_ s: Setup) -> [String: Route] {
+            let used = Compiler.netbirdExitChoice(s, s.activeRoutes)?.nbExit
+            return Dictionary(s.activeRoutes.filter { $0.nbExit != nil && $0.nbExit == used && $0.via == nil }.map { ($0.id, $0) }) { a, _ in a }
+        }
+        let before = exits(current), after = exits(next)
+        func moved(_ a: String, _ b: String) -> (Route, Route)? {
+            guard a != b, let was = before[a], let now = after[b], was.nbExit != now.nbExit else { return nil }
+            return (was, now)
+        }
+        let main = moved(current.defaultRoute, next.defaultRoute)
+        let apps = Set(current.apps.keys).union(next.apps.keys).sorted().compactMap { moved(current.routeOf($0), next.routeOf($0)) }
+        let was = Sites.applied(current), now = Sites.applied(next)
+        func way(_ rules: [String: String], _ name: String) -> String? { SiteMatch.nearest(name) { rules[$0] != nil }.flatMap { rules[$0] } }
+        let sites = Set(was.keys).union(now.keys).sorted().compactMap { name in
+            way(was, name).flatMap { a in way(now, name).flatMap { moved(a, $0) } }
+        }
+        if let first = main ?? apps.first ?? sites.first {
+            func count(_ n: Int, _ noun: String) -> String? { n == 0 ? nil : "\(Units.number(n)) \(noun)\(n == 1 ? "" : "s")" }
+            let what = [main == nil ? nil : "the default route", count(apps.count, "app"), count(sites.count, "website")].compactMap { $0 }
+            let joined = what.count < 2 ? what.joined() : what.dropLast().joined(separator: ", ") + " and " + what.last!
+            let one = (main == nil ? 0 : 1) + apps.count + sites.count == 1
+            out.append("\(joined.prefix(1).uppercased() + joined.dropFirst()) \(one ? "exits" : "exit") through another NetBird device: \(devices(first.0, first.1)).")
         }
         return out
     }

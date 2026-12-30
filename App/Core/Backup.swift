@@ -7,13 +7,15 @@ import Foundation
 /// app takes the other's setup for its own: the two models differ.
 ///
 /// In it: routes and the default, app and website choices, favourites, profiles (and which is in use), own servers, the
-/// Home WireGuard tunnel, preferences and provider page settings, Tailscale exit routes (a node's name and tailnet address)
+/// Home WireGuard tunnel, preferences and provider page settings, mesh exit routes (a node's name and address or network ID)
 /// among the routes. Never in it: provider sign-ins (they live outside the setup, in `Store.accounts`), this Mac's
-/// Tailscale sign-in and home access settings, the statistics consent, the
+/// Tailscale and NetBird sign-ins and home access settings, the statistics consent, the
 /// profile request salt and a pending profile switch. Without keys, own servers and the routes through them keep only
 /// what isn't secret and wait for their config after a restore (`Route.keyless`), and the Home WireGuard tunnel stays out.
 nonisolated enum Backup {
-    static let format = 1
+    /// 2: a backup that holds profiles by Wi-Fi name. A build from before them reads only 1 and refuses the file rather
+    /// than restore it without them. Every other backup is still written as 1, as before.
+    static let format = 2
     static let platform = "mac"
     /// The profile a restore keeps this Mac's setup as (or "Previous 2", and so on).
     static let previous = "Previous"
@@ -49,6 +51,8 @@ nonisolated enum Backup {
         /// With keys: proxy server passwords by keychain item (`Socks5Profile.item`), as `read` named them anew.
         var passwords: [String: String] = [:]
         var skippedSites = SkippedSites()
+        /// Nil: the backup says nothing about Wi-Fi names, and a restore leaves this Mac's as they are.
+        var wifi: Wifi?
     }
 
     /// Old website rules in the backup which won't be applied. An ending can have a rule in several profiles.
@@ -74,9 +78,14 @@ nonisolated enum Backup {
         /// Own servers without their keys.
         var keyless = 0
         var homeTunnel = false
+        /// Wi-Fi names with a profile of their own (counted only; the names are never shown on these sheets).
+        var wifiNames = 0
 
         init(_ s: Setup) {
-            routes = s.routes.count; apps = s.apps.count; websites = s.sites.count; profiles = s.profiles.count
+            // A choice per app and profile, and each website once: the setup in use counts as its profile, or on its own.
+            let saved = s.saved, loose = !saved.contains { $0.name == s.profile }
+            routes = s.routes.count; apps = saved.reduce(loose ? s.apps.count : 0) { $0 + $1.apps.count }
+            websites = saved.reduce(into: Set(s.sites.keys)) { $0.formUnion($1.sites.keys) }.count; profiles = s.profiles.count
             servers = s.servers.count; keyless = s.servers.filter(\.keyless).count; homeTunnel = s.home.wg != nil
         }
         init(routes: Int = 0, apps: Int = 0, websites: Int = 0, profiles: Int = 0, servers: Int = 0, keyless: Int = 0, homeTunnel: Bool = false) {
@@ -88,18 +97,20 @@ nonisolated enum Backup {
 
     /// Whether `s` holds anything the keys switch decides on: own servers, imported routes or a Home WireGuard tunnel.
     static func hasSecrets(_ s: Setup) -> Bool {
-        !s.servers.isEmpty || s.home.wg != nil || s.routes.contains { $0.imported && $0.tsExit == nil }
+        !s.servers.isEmpty || s.home.wg != nil || s.routes.contains { $0.imported && !$0.meshExit }
     }
 
     /// The setup a backup of `s` holds (see the type's comment for what is left out).
     static func contents(_ s: Setup, keys: Bool) -> Setup {
         var c = s
-        // The last tailnet DNS report belongs to this Mac, like the Tailscale sign-in.
+        // Mesh sign-ins and their reported DNS settings belong to this Mac.
         c.home = Home(wg: keys ? s.home.wg : nil)
         c.localTailscaleName = nil
         c.prefs.stats = false
-        c.pendingSwitch = nil; c.profileSalt = nil; c.testing = []; c.blockedForLostRoute = 0
+        c.pendingSwitch = nil; c.profileSalt = nil; c.pristine = false; c.testing = []; c.blockedForLostRoute = 0
         c = named(c)
+        for i in c.servers.indices { cleanNames(&c.servers[i]) }
+        for i in c.routes.indices { cleanNames(&c.routes[i]) }
         guard !keys else { return c }
         c = linked(c)
         c.servers = c.servers.map { $0.withoutSecrets() }
@@ -111,18 +122,19 @@ nonisolated enum Backup {
     /// it after a restore, as it would without keys.
     /// Portable DNS settings use format 11 when needed, with or without keys. [localRules] can be disabled to
     /// reproduce the old format limit. A backup cannot hold DNS settings kept by a pending switch.
-    static func export(_ setup: Setup, app: String, created: Date, keys: Bool, passwords: [String: String] = [:], localRules: Bool = true) -> Data {
+    static func export(_ setup: Setup, app: String, created: Date, keys: Bool, passwords: [String: String] = [:], localRules: Bool = true,
+                       wifi: Wifi? = nil) -> Data {
         guard !setup.pendingHoldsFormat11DNS else { return Data() }
         var mac = contents(setup, keys: keys), kept: [String: String] = [:]
-        let format11 = mac.format == Setup.localRulesFormat
-        guard !format11 || localRules else { return Data() }
+        let netbird = mac.usesNetbird, dns = mac.holdsFormat11DNS
+        guard !dns || netbird || localRules else { return Data() }
         for i in mac.routes.indices where keys {
             guard let x = mac.routes[i].socks5, x.username != nil else { continue }
             if let p = passwords[x.item] { kept[x.item] = p } else { mac.routes[i].keyless = true }
         }
-        let body = Body(format: format, platform: platform, app: app, created: Int64((created.timeIntervalSince1970 * 1000).rounded()), keys: keys,
-                        mac: mac, socks5: kept.isEmpty ? nil : kept)
-        let encoder = format11 ? Setup.localRulesEncoder(trusted: false) : JSONEncoder()
+        let body = Body(format: wifi == nil ? 1 : format, platform: platform, app: app, created: Int64((created.timeIntervalSince1970 * 1000).rounded()), keys: keys,
+                        mac: mac, socks5: kept.isEmpty ? nil : kept, wifi: wifi)
+        let encoder = dns || netbird ? Setup.localRulesEncoder(trusted: false) : JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
         // Every part of a setup encodes; a failure here would be a bug, and an empty file is never written for it.
         return (try? encoder.encode(body)) ?? Data()
@@ -132,13 +144,32 @@ nonisolated enum Backup {
     /// to say: every provider looks a pinned server up in its own list again, and takes the saved address and key only
     /// while that list can't be read. A backup must never be what names the server a provider's tunnel is made to,
     /// so a restored pin waits for the provider's list instead (written this way, and read this way whatever was written).
+    /// Older imports could cut a server's name just after a space: it is trimmed here too, on save and restore.
     static func named(_ s: Setup) -> Setup {
-        var s = s
+        var s = trimmedServerNames(s)
         for i in s.routes.indices { s.routes[i].loc = bare(s.routes[i].loc) }
         s.favorites = s.favorites.map(bare)
         // The same for the one provider setting that names addresses (IVPN's block list is a pair of its resolvers):
         // it starts again from the provider's standard one, and is chosen again from the provider's own list.
         s.opts["ivpn"]?["list"] = nil
+        return s
+    }
+
+    /// `s` with no space left around own servers' names and their routes'.
+    private static func trimmedServerNames(_ s: Setup) -> Setup {
+        func cut(_ n: inout String) { n = n.trimmingCharacters(in: CharacterSet(charactersIn: " ")) }
+        var s = s
+        for i in s.servers.indices {
+            if s.servers[i].wg != nil { cut(&s.servers[i].wg!.name) }
+            if s.servers[i].ovpn != nil { cut(&s.servers[i].ovpn!.name) }
+            if s.servers[i].ss != nil { cut(&s.servers[i].ss!.name) }
+        }
+        for i in s.routes.indices {
+            if s.routes[i].wg != nil { cut(&s.routes[i].wg!.name) }
+            if s.routes[i].ovpn != nil { cut(&s.routes[i].ovpn!.name) }
+            if s.routes[i].ss != nil { cut(&s.routes[i].ss!.name) }
+            if s.routes[i].socks5 != nil { cut(&s.routes[i].socks5!.name) }
+        }
         return s
     }
 
@@ -152,13 +183,14 @@ nonisolated enum Backup {
         return l
     }
 
-    /// `s` with every imported route tied to an own server, so one saved without keys has a way to get them back.
-    private static func linked(_ s: Setup) -> Setup {
+    /// `s` with every imported route tied to an own server: one saved without keys has a way to get them back, and a
+    /// config an older setup kept only on its route shows in My Servers.
+    static func linked(_ s: Setup) -> Setup {
         var s = s
         for i in s.routes.indices {
             let r = s.routes[i]
             // A proxy server gets its password back on the route itself.
-            guard r.imported, r.tsExit == nil, r.socks5 == nil, !s.servers.contains(where: { $0.id == r.own }) else { continue }
+            guard r.imported, !r.meshExit, r.socks5 == nil, !s.servers.contains(where: { $0.id == r.own }) else { continue }
             if let o = s.servers.first(where: { $0.wg == r.wg && $0.ovpn == r.ovpn && $0.ss == r.ss }) { s.routes[i].own = o.id; continue }
             let o = OwnServer(id: fresh("s", Set(s.servers.map(\.id))), wg: r.wg, ovpn: r.ovpn, ss: r.ss)
             s.servers.append(o)
@@ -171,6 +203,21 @@ nonisolated enum Backup {
         var format: Int, platform: String, app: String, created: Int64, keys: Bool, mac: Setup
         /// Proxy server passwords by keychain item, in a backup with keys only.
         var socks5: [String: String]? = nil
+        var wifi: Wifi? = nil
+    }
+
+    /// "Switch profiles by Wi-Fi name" as a backup holds it. The router fingerprints and their salt stay out: they mean
+    /// nothing on another Mac.
+    struct Wifi: Codable, Equatable, Sendable {
+        var on: Bool
+        var names: [String: String]
+
+        /// Nil while the switch is off and no name has a profile: the file is then as it was before this feature.
+        init?(_ rules: NetworkRules, profiles: [String]) {
+            let names = rules.onWifi.filter { profiles.contains($0.value) }
+            guard rules.byName || !names.isEmpty else { return nil }
+            (on, self.names) = (rules.byName, names)
+        }
     }
 
     // MARK: Reading
@@ -199,23 +246,36 @@ nonisolated enum Backup {
     /// `plain` read and checked whole (`valid`); throws `Failure` and changes nothing. [localRules] can be disabled to
     /// reproduce the old format limit. Formats 9 and 10 are unsupported.
     static func read(_ plain: Data, localRules: Bool = true) throws -> Content {
+        try read(plain, localRules: localRules, netbirdSupported: Setup.netbirdSupported)
+    }
+
+    static func read(_ plain: Data, localRules: Bool = true, netbirdSupported: Bool) throws -> Content {
         guard plain.count <= BackupFile.maxSize, let head = try? JSONDecoder().decode(Head.self, from: plain) else { throw Failure.damaged }
         if head.android || head.platform != platform { throw Failure.otherPlatform }
         guard let f = head.format, f >= 1 else { throw Failure.damaged }
         let stamp = head.version ?? 1
         let format11 = localRules && stamp == Setup.localRulesFormat
-        if f > format || (stamp > Setup.format && !format11) { throw Failure.newer }
+        let largeSites = stamp == Setup.largeSitesFormat
+        let readsNetbird = netbirdSupported && (stamp == Setup.netbirdFormat || largeSites)
+        if f > format || (stamp > Setup.format && !format11 && !readsNetbird && !largeSites) { throw Failure.newer }
         guard let tree = try? JSONSerialization.jsonObject(with: plain) else { throw Failure.damaged }
         guard sane(tree) else { throw Failure.invalid("it holds more than unbraid keeps") }
         let body: Body, raw: Raw
         do {
             // Strictly: a value that is there and can't be read fails the backup instead of taking a default.
-            let decoder = format11 ? Setup.localRulesDecoder(trusted: false) : JSONDecoder()
+            let decoder = format11 || readsNetbird || largeSites && localRules ? Setup.localRulesDecoder(trusted: false) : JSONDecoder()
+            decoder.userInfo[Setup.readNetbird] = netbirdSupported
             body = try SavedDecoding.$strict.withValue(true) { try decoder.decode(Body.self, from: plain) }
             raw = try JSONDecoder().decode(Raw.self, from: plain)
         } catch is Setup.Newer { throw Failure.newer } catch { throw Failure.damaged }
+        // Even a sign-in field that is safe to ignore in a local setup must not slip into an older backup.
+        let h = body.mac.home
+        let netbird = body.mac.usesNetbird || h.nbNew || h.nbRefused || !h.nbDns.isEmpty || h.nbBrowserSignIn != nil ||
+            [h.nbManagementUrl, h.nbHost, h.nbSuffixAllowed, h.nbFilter].contains { $0 != nil }
+        if netbird && !readsNetbird || largeSites && !localRules && !body.mac.usesNetbird && body.mac.holdsFormat11DNS { throw Failure.newer }
+        try need(h.nbSetupKey == nil && h.nbPrivateKey == nil, "it holds a NetBird key")
         // A restore keeps neither pending DNS settings nor another device's copy.
-        if body.mac.pendingHoldsFormat11DNS || body.mac.home.tsDns != nil { throw Failure.damaged }
+        if body.mac.pendingHoldsFormat11DNS || h.tsDns != nil { throw Failure.damaged }
         var s = named(body.mac)
         s.defaultRoute = raw.mac.defaultRoute ?? s.defaultRoute; s.apps = raw.mac.apps ?? [:]; s.sites = raw.mac.sites ?? [:]
         s.profiles = (raw.mac.profiles ?? []).map { Profile(name: $0.name, defaultRoute: $0.defaultRoute, apps: $0.apps ?? [:], sites: $0.sites ?? [:]) }
@@ -229,16 +289,29 @@ nonisolated enum Backup {
         let passwords = body.socks5 ?? [:]
         try need((body.keys || passwords.isEmpty) && Set(passwords.keys).isSubset(of: items) && passwords.values.allSatisfy { $0.utf8.count <= 255 },
                  "a proxy server's password is damaged")
+        if let w = body.wifi {
+            try need(f == format, "its Wi-Fi names are damaged")
+            try need(w.names.count <= NetworkRules.maxWifi, "it holds more Wi-Fi names than unbraid keeps")
+            try need(w.names.keys.allSatisfy { NetworkRules.wifiName($0) == $0 }, "a Wi-Fi name for a profile can't be used")
+            try need(w.names.values.allSatisfy { p in setup.profiles.contains { $0.name == p } }, "a Wi-Fi name switches to a profile that isn't there")
+        }
         // Check the file as written before leaving out any old rules that cover a shared ending.
         var skipped = SkippedSites()
-        setup.sites = skipped.remove(from: setup.sites)
-        for i in setup.profiles.indices { setup.profiles[i].sites = skipped.remove(from: setup.profiles[i].sites) }
+        let live = setup.sites
+        setup.sites = skipped.remove(from: live)
+        for i in setup.profiles.indices {
+            // The profile in use is there twice: its rules count once.
+            if setup.profiles[i].name == setup.profile, setup.profiles[i].sites == live { setup.profiles[i].sites = setup.sites; continue }
+            setup.profiles[i].sites = skipped.remove(from: setup.profiles[i].sites)
+        }
         if skipped.ruleCount > 0 { setup = try valid(setup) }
         // New keychain items: a restore never writes over a password this Mac keeps for a route of its own.
         let renamed = Dictionary(uniqueKeysWithValues: Set(setup.routes.compactMap { $0.socks5?.item }).map { ($0, UUID().uuidString) })
         for i in setup.routes.indices { if let old = setup.routes[i].socks5?.item { setup.routes[i].socks5?.item = renamed[old]! } }
+        var summary = Summary(setup)
+        summary.wifiNames = body.wifi?.names.count ?? 0
         return Content(setup: setup, app: version(body.app), created: Date(timeIntervalSince1970: Double(body.created) / 1000), keys: body.keys,
-                       summary: Summary(setup), passwords: Dictionary(uniqueKeysWithValues: passwords.map { (renamed[$0.key]!, $0.value) }), skippedSites: skipped)
+                       summary: summary, passwords: Dictionary(uniqueKeysWithValues: passwords.map { (renamed[$0.key]!, $0.value) }), skippedSites: skipped, wifi: body.wifi)
     }
 
     nonisolated(unsafe) private static let versionPattern = /[0-9][0-9A-Za-z.+-]{0,31}/
@@ -284,7 +357,67 @@ nonisolated enum Backup {
     /// `plain`'s character rule alone, for a value whose length is the import's to say: a host's 253 is counted in
     /// characters (`Manual.maxHost`), so a host of `é` labels is not refused for its bytes.
     private static func noStrangers(_ s: String) -> Bool { s.unicodeScalars.allSatisfy { !strange.contains($0) } }
-    private static func plainName(_ n: String) -> Bool { !n.trimmingCharacters(in: .whitespaces).isEmpty && plain(n, max: 256) }
+    private static func plainName(_ n: String) -> Bool {
+        n.utf8.count <= 1024 && shows(n) && visible(n).unicodeScalars.elementsEqual(n.unicodeScalars)
+    }
+    /// Whether anything of `s` can be seen.
+    static func shows(_ s: String) -> Bool {
+        visible(s).unicodeScalars.contains { $0 != "\u{200C}" && $0 != "\u{200D}" && !CharacterSet.whitespacesAndNewlines.contains($0) }
+    }
+    /// `s` as an older build may have saved it, as a new import would write it.
+    private static func cleaned(_ s: String) -> String { visible(s).trimmingCharacters(in: .whitespacesAndNewlines) }
+    /// A name without the characters no name keeps (`strange`), which come along from a file's name or a pasted link. The
+    /// joiners and the tags of a flag stay: emoji are made of them.
+    static func visible(_ s: String) -> String {
+        var out = String.UnicodeScalarView(), flag = false
+        for c in s.unicodeScalars {
+            let tag = (0xE0020...0xE007F).contains(c.value)
+            if tag ? flag : c == "\u{200C}" || c == "\u{200D}" || !strange.contains(c) { out.append(c) }
+            if !tag { flag = c == "\u{1F3F4}" }
+        }
+        return String(out)
+    }
+    /// Names kept by an older build are saved as a new import would write them, instead of refusing the backup.
+    private static func cleanNames(_ s: inout OwnServer) {
+        if let n = s.wg?.name { s.wg?.name = cleaned(n) }
+        if let n = s.ovpn?.name { s.ovpn?.name = cleaned(n) }
+        if let n = s.ss?.name { s.ss?.name = cleaned(n) }
+    }
+    private static func cleanNames(_ r: inout Route) {
+        if let n = r.wg?.name { r.wg?.name = cleaned(n) }
+        if let n = r.ovpn?.name { r.ovpn?.name = cleaned(n) }
+        if let n = r.ss?.name { r.ss?.name = cleaned(n) }
+        if let n = r.socks5?.name { r.socks5?.name = cleaned(n) }
+        if let n = r.tsName { r.tsName = cleaned(n) }
+        cleanNetbirdName(&r)
+    }
+
+    private static func format(_ c: Unicode.Scalar) -> Bool {
+        switch c.properties.generalCategory {
+        case .format: return c.value != 0x200C && c.value != 0x200D
+        case .lineSeparator, .paragraphSeparator: return true
+        default: return false
+        }
+    }
+    private static func blank(_ c: Unicode.Scalar) -> Bool {
+        if c.properties.isWhitespace || CharacterSet.whitespaces.contains(c) || c.properties.generalCategory == .format { return true }
+        switch c.value {
+        case 0x34F, 0x115F...0x1160, 0x17B4...0x17B5, 0x180B...0x180F, 0x3164, 0xFE00...0xFE0F, 0xFFA0, 0xE0000...0xE0FFF: return true
+        default: return false
+        }
+    }
+    /// Text from a file as the app shows it: no control, direction or other invisible formatting characters, at most `n`.
+    static func safe(_ s: String, _ n: Int = 40) -> String {
+        var out = ""
+        for c in s.unicodeScalars where c.properties.generalCategory != .control && !format(c) { out.unicodeScalars.append(c) }
+        return String(out.prefix(n))
+    }
+    /// A name from the file as the sheets print it: `safe`, trimmed, and `fallback` when nothing visible is left.
+    static func label(_ name: String?, or fallback: String, _ n: Int = 60) -> String {
+        guard let name else { return fallback }
+        let text = safe(name, n).trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.unicodeScalars.contains { !blank($0) } ? text : fallback
+    }
 
     /// `s` if every part of it is as unbraid itself would save it: own servers pass the same checks as an import, every
     /// reference names something that exists, profiles follow their rules, and the engine can build the setup and each
@@ -306,13 +439,17 @@ nonisolated enum Backup {
         }
         let known = Set(s.routes.map(\.id))
         for r in s.routes {
-            let n = [r.wg != nil, r.ovpn != nil, r.ss != nil, r.socks5 != nil, r.tsExit != nil].filter { $0 }.count
+            let n = [r.wg != nil, r.ovpn != nil, r.ss != nil, r.socks5 != nil, r.tsExit != nil, r.nbExit != nil].filter { $0 }.count
             try need(n <= 1, "a route has more than one exit")
             if n == 0 {
                 try need(Providers.get(r.loc.provider) != nil, "a route uses a provider this unbraid doesn't know")
                 try need(placeOk(r.loc), "a route's place is damaged")
             }
-            if let x = r.tsExit { try need(!x.isEmpty && plain(x, max: 253) && plain(r.tsName ?? "", max: 256), "a Tailscale route is damaged") }
+            if let x = r.tsExit { try need(!x.isEmpty && plain(x, max: 253) && (plain(r.tsName ?? "", max: 256) || r.tsName.map(plainName) == true), "a Tailscale route is damaged") }
+            if let x = r.nbExit {
+                try need(NbPicker.validID(x),
+                         "a NetBird route is damaged")
+            }
             // A route saved without keys gets them back only through its own server, which must be saved without them too.
             let own = s.servers.first { $0.id == r.own }
             // A proxy server has no own server: it waits for the password of its login on the route itself.
@@ -321,7 +458,7 @@ nonisolated enum Backup {
                          && x.proxyApp.map { !$0.isEmpty && plain($0, max: 1024) } != false,
                          "proxy server \(String(x.name.prefix(40))) is damaged")
             } else {
-                try need(r.keyless == (own?.keyless == true) && (!r.keyless || (n == 1 && r.tsExit == nil)), "a route and its own server don't match")
+                try need(r.keyless == (own?.keyless == true) && (!r.keyless || (n == 1 && !r.meshExit)), "a route and its own server don't match")
             }
             // And it is that server's: this Mac's config for the server is what the route gets back, so a route that
             // names one server while describing another would come out somewhere else than it says.
@@ -371,9 +508,14 @@ nonisolated enum Backup {
         // WireGuard configs as the import reads them today: one saved by an older build in a way the import no longer
         // writes (an MTU out of range, say) is taken as read instead of refusing a backup the user can't mend.
         for i in out.servers.indices where !out.servers[i].keyless { out.servers[i].wg = out.servers[i].wg.flatMap(asRead) }
-        for i in out.routes.indices where !out.routes[i].keyless { out.routes[i].wg = out.routes[i].wg.flatMap(asRead) }
+        for i in out.routes.indices {
+            if !out.routes[i].keyless { out.routes[i].wg = out.routes[i].wg.flatMap(asRead) }
+            cleanNetbirdName(&out.routes[i])
+            if let id = out.routes[i].own, out.routes[i].meshExit || !s.servers.contains(where: { $0.id == id }) {
+                out.routes[i].own = nil
+            }
+        }
         out.home.wg = out.home.wg.flatMap(asRead)
-        for i in out.routes.indices where out.routes[i].own.map({ id in !s.servers.contains { $0.id == id } }) == true { out.routes[i].own = nil }
         return out
     }
 
@@ -385,7 +527,7 @@ nonisolated enum Backup {
         if keyless {
             if let w = wg {
                 ok = w.privateKey.isEmpty && w.presharedKey == nil && WgConf.validEndpoint(w.endpoint) && plain(w.endpoint, max: 300) && validWgKey(w.publicKey)
-                    && w.address.count <= 16 && w.allowedIps.count <= 256 && w.dns.count <= 16 && (w.address + w.allowedIps + w.dns).allSatisfy { plain($0, max: 64) }
+                    && [w.address, w.allowedIps, w.dns].allSatisfy { $0.count <= 2000 } && (w.address + w.allowedIps + w.dns).allSatisfy { plain($0, max: 64) }
             } else if let o = ovpn {
                 ok = o == OvpnProfile(name: o.name, config: "")
             } else if let p = ss {
@@ -398,7 +540,7 @@ nonisolated enum Backup {
             ok = asRead(w) != nil
         } else if let o = ovpn {
             ok = o.config.utf8.count <= maxConfig && o.username.utf8.count <= 1024 && o.password.utf8.count <= 1024
-                && (try? Manual.parseOvpn(o.config, name: o.name, username: o.username, password: o.password)) != nil
+                && (try? Manual.ovpnEndpoint("check", o)) != nil
         } else if let p = ss {
             // Field by field, as the keyless branch above: a profile with an inline certificate writes as a link past
             // the 8 KiB a link may be, and rebuilding it would refuse a backup that restores as it saved. Every rule
@@ -466,7 +608,9 @@ nonisolated enum Backup {
     /// elsewhere under the same id or name. Traffic: what the default route, every app and every website name either
     /// setup names effectively get (`traffic`, `lost`), said in a few sentences. Only the setup in use is compared: a
     /// saved profile runs nothing until it is chosen. On a Mac with nothing set up, only the settings are.
-    static func weakens(_ current: Setup, _ next: Setup, apps: [String: [String]]? = nil) -> [String] {
+    /// `devices`: the tailnet's exits as Tailscale lists them now.
+    static func weakens(_ current: Setup, _ next: Setup, apps: [String: [String]]? = nil, devices: [(id: String, ip: String, name: String, dns: String)] = [],
+                        nbNets: Compiler.NbNets = .init()) -> [String] {
         var out: [String] = []
         let levels: [KillLevel: (Int, String)] = [.off: (0, "Off"), .internet: (1, "Internet"), .home: (2, "Internet and home network")]
         if let was = levels[current.prefs.killLevel], let now = levels[next.prefs.killLevel], now.0 < was.0 { out.append("The kill switch goes from \(was.1) to \(now.1).") }
@@ -475,24 +619,28 @@ nonisolated enum Backup {
         let filterOff = was.server != nil && now.server == nil
         if filterOff { out.append("The DNS filter is turned off.") }
         if !current.prefs.lan && next.prefs.lan { out.append("Apps can reach the local network again.") }
-        out += exitChanges(current, next)
+        out += exitChanges(current, next, devices: devices)
         // Routes and choices a new install starts with aren't the user's: nothing to compare them with.
         guard setUp(current) else { return out }
         // Said even while unbraid's filter takes the provider's place on VPN routes: the filter may be turned off later,
         // and then the provider's setting is what protects them.
         out += providerWeakens(current, next)
-        guard let l = RestoreTraffic.losses(current, next, apps: apps) else {
+        out += RestoreTraffic.netbirdChanges(current, next)
+        guard let l = RestoreTraffic.losses(current, next, apps: apps, nbNets: nbNets) else {
             // Either setup is one the engine would refuse whole: nothing can be said app by app.
             return out + ["What this restore changes for each app and website couldn't be worked out."]
         }
+        let unknown = l.unknownSites.count == 1 ? Sites.shown(l.unknownSites.first!) : Snapshot.websites(l.unknownSites.count)
         return out + trafficNotes(l, current: current, filterOff: filterOff)
+            + (l.unknownSites.isEmpty ? [] : ["What this restore changes for \(unknown) couldn't be worked out."])
+            + (l.limited ? ["This setup is too large to check in full, so not everything that changes may be said here."] : [])
     }
 
     /// An own server, a route through one or the Home WireGuard tunnel that keeps its id or name here but connects to
     /// another host, port or server key, or sets other DNS servers: a familiar name is no sign that the traffic goes
     /// where it went. Each is named with its host only, never a key; a sentence said for a server isn't said again for
     /// its route.
-    private static func exitChanges(_ current: Setup, _ next: Setup) -> [String] {
+    private static func exitChanges(_ current: Setup, _ next: Setup, devices: [(id: String, ip: String, name: String, dns: String)]) -> [String] {
         let was = exits(current)
         var out: [String] = []
         for n in exits(next) {
@@ -511,6 +659,19 @@ nonisolated enum Backup {
             if let t = n.trust, let o = c.trust, t != o { said.append("\(who): the server it trusts changes.") }
             if n.dns != c.dns { said.append(n.dns.isEmpty ? "\(who) no longer sets its own DNS servers." : "\(who) uses other DNS servers: \(n.dns.joined(separator: ", ")).") }
             for line in said where !out.contains(line) { out.append(line) }
+        }
+        // One device at a time is the exit, whatever the routes through it are called on another Mac.
+        if let from = Compiler.activeExit(current), let to = Compiler.activeExit(next), from != to {
+            // A route saved by its device's name goes to that name, whatever the route's label says.
+            func name(_ s: Setup, _ exit: String) -> String { FilterServer.ipv4(exit) ? s.routes.first { $0.tsExit == exit }?.tsName ?? exit : exit }
+            // Saved by its address on one side and by its name on the other. Only Tailscale's own list says that both are one
+            // device, as when the exit is chosen: the route's label is whatever its person or the file wrote.
+            func device(_ exit: String) -> String? {
+                TsTestRecovery.target(exit, devices.map { ($0.id, $0.ip, $0.name) }, dns: Dictionary(devices.map { ($0.id, $0.dns) }) { a, _ in a })
+            }
+            let names = (name(current, from), name(next, to)), oneDevice = device(from).map { $0 == device(to) } == true
+            let (was, now) = names.0.lowercased() == names.1.lowercased() ? (from, to) : names
+            if !oneDevice { out.append("The Tailscale exit changes from \(shown(was)) to \(shown(now)).") }
         }
         return out
     }
@@ -542,7 +703,7 @@ nonisolated enum Backup {
             return Exit(key: key, name: name, host: host, port: port, peer: wg?.publicKey, dns: wg?.dns ?? [], remotes: remotes, trust: trust)
         }
         return s.servers.map { exit("s:" + $0.id, $0.name, $0.wg, $0.ovpn, $0.ss) }
-            + s.routes.filter { $0.imported && $0.tsExit == nil }.map { exit("r:" + $0.id, $0.name, $0.wg, $0.ovpn, $0.ss) }
+            + s.routes.filter { $0.imported && !$0.meshExit }.map { exit("r:" + $0.id, $0.name, $0.wg, $0.ovpn, $0.ss) }
             + (s.home.wg.map { [exit(homeKey, "", $0, nil, nil)] } ?? [])
     }
 
@@ -582,6 +743,8 @@ nonisolated enum Backup {
         if l.defaultRoute == .toDirect { out.append("The default route goes from \(current.route(current.defaultRoute)?.name ?? "a VPN") to Direct.") }
         let direct = parts(.toDirect).filter { !$0.hasPrefix("The") }
         if !direct.isEmpty { out.append("\(list(direct)) \(one(direct) ? "goes" : "go") from a VPN route to Direct.") }
+        let lookups = parts(.lookups)
+        if !lookups.isEmpty { out.append("\(list(lookups)) \(one(lookups) ? "sends" : "send") some DNS lookups Direct that don't go out Direct now.") }
         // Said once for all when the filter is turned off.
         let filter = parts(.filter)
         if !filter.isEmpty, !filterOff { out.append("\(list(filter)) \(one(filter) ? "loses" : "lose") the DNS filter.") }
@@ -599,19 +762,20 @@ nonisolated enum Backup {
             }
         }
         let rules = Sites.applied(current)
-        func rule(_ name: String) -> String? { rules.filter { Sites.under(name, $0.key) }.max { $0.key.count < $1.key.count }?.value }
+        func rule(_ name: String) -> String? { SiteMatch.nearest(name) { rules[$0] != nil }.flatMap { rules[$0] } }
         let opened = l.apps.filter { $0.value == .unblocked }.keys, openedSites = l.sites.filter { $0.value == .unblocked && !l.partly.contains($0.key) }.keys
         let openedUnder = l.sites.filter { $0.value == .unblocked && l.partly.contains($0.key) }.count
         let appsWaiting = opened.filter { waiting(current.routeOf($0)) }.count, sitesWaiting = openedSites.filter { waiting(rule($0)) }.count
         let appsBlocked = opened.count - appsWaiting, sitesBlocked = openedSites.count - sitesWaiting
         if appsBlocked > 0 { out.append(appsBlocked == 1 ? "1 app that is blocked now won't be." : "\(appsBlocked) apps that are blocked now won't be.") }
-        if sitesBlocked > 0 { out.append(sitesBlocked == 1 ? "1 website that is blocked now won't be." : "\(sitesBlocked) websites that are blocked now won't be.") }
+        if sitesBlocked > 0 { out.append(sitesBlocked == 1 ? "1 website that is blocked now won't be." : "\(Units.number(sitesBlocked)) websites that are blocked now won't be.") }
         if openedUnder > 0 { out.append("Under \(count(openedUnder, "website")), names of a Tailscale network that are blocked now won't be.") }
         let wait = [count(appsWaiting, "app"), count(sitesWaiting, "website")].filter { !$0.hasPrefix("0 ") }
         if !wait.isEmpty {
             out.append("\(list(wait)) that can't connect now, because \(one(wait) ? "its route waits" : "their routes wait") for a server's config, \(one(wait) ? "goes" : "go") out without it.")
         }
         if !l.home.isEmpty { out.append("Part of the home network goes Direct instead of through the home tunnel.") }
+        if !l.netbird.isEmpty { out.append("Part of your NetBird network goes Direct instead of through NetBird.") }
         return out
     }
 
@@ -665,6 +829,8 @@ nonisolated enum Backup {
     /// keychain items that hold a password (`Socks5Secrets.held`), the same for the sheet and the restore.
     static func plan(onto current: Setup, from content: Content, keepPrevious: Bool, now: Date, held: Set<String> = [], apps: [String: [String]]? = nil,
                      judge: Bool = true) -> Plan {
+        // This Mac's copies are matched by name too: trimmed as the backup's are.
+        let current = trimmedServerNames(current)
         func finish(_ draft: Plan, keptRoutes: [String: String] = [:]) -> Plan {
             var result = draft
             result.needConfig = needConfig(result.setup)
@@ -694,7 +860,7 @@ nonisolated enum Backup {
         r.localTailscaleName = current.localTailscaleName
         if content.keys { r.home.wg = b.home.wg }
         r.prefs.stats = current.prefs.stats
-        r.profileSalt = current.profileSalt; r.pendingSwitch = nil; r.testing = []; r.blockedForLostRoute = 0
+        r.profileSalt = current.profileSalt; r.pristine = false; r.pendingSwitch = nil; r.testing = []; r.blockedForLostRoute = 0
         var replaced = Summary(current)
         replaced.homeTunnel = current.home.wg != nil && content.keys
         var plan = Plan(setup: r, holds: content.summary, replaces: replaced,
@@ -759,6 +925,12 @@ nonisolated enum Backup {
         return finish(plan, keptRoutes: rt)
     }
 
+    /// What a restore saves: the plan's setup, routes whose proxy password wasn't kept ([items]) waiting for it, and
+    /// configs kept only on a route saved as own servers too.
+    static func applied(onto current: Setup, from content: Content, keepPrevious: Bool, now: Date, held: Set<String> = [], waitingFor items: Set<String> = []) -> Setup {
+        linked(waiting(plan(onto: current, from: content, keepPrevious: keepPrevious, now: now, held: held, judge: false).setup, for: items))
+    }
+
     private static func needConfig(_ s: Setup) -> [String] { s.servers.filter(\.keyless).map(\.name) }
 
     /// [s] with each proxy route whose password the keychain didn't take ([items]) waiting for it (`Route.keyless`).
@@ -788,14 +960,29 @@ nonisolated enum Backup {
 
     /// A route or server as a backup of it reads back (pin by name and host, WireGuard config as the import reads it),
     /// so this Mac's own one is known for the same when the backup was made here.
+    private static func cleanNetbirdName(_ r: inout Route) {
+        r.nbName = (r.nbName ?? r.nbExit).map { name in
+            let shown = name.unicodeScalars.filter { scalar in
+                if scalar == "\u{200C}" || scalar == "\u{200D}" { return true }
+                switch scalar.properties.generalCategory {
+                case .control, .format, .lineSeparator, .paragraphSeparator: return false
+                default: return true
+                }
+            }
+            return String(String(shown).prefix(64))
+        }
+    }
+
     private static func filed(_ r: Route) -> Route {
         var r = r
         r.loc = bare(r.loc)
+        cleanNames(&r)
         if !r.keyless { r.wg = r.wg.map { asRead($0) ?? $0 } }
         return r
     }
     private static func filed(_ s: OwnServer) -> OwnServer {
         var s = s
+        cleanNames(&s)
         if !s.keyless { s.wg = s.wg.map { asRead($0) ?? $0 } }
         return s
     }
@@ -845,7 +1032,8 @@ nonisolated enum Backup {
     /// The save sheet's count: "It holds 4 routes, 11 app choices, 5 websites, 2 profiles and 1 own server."
     static func holds(_ s: Summary) -> String {
         let parts = counts(s) + (s.homeTunnel ? ["the Home WireGuard tunnel"] : [])
-        return parts.isEmpty ? "It holds your preferences." : "It holds \(list(parts))."
+        return (parts.isEmpty ? "It holds your preferences." : "It holds \(list(parts)).")
+            + (s.wifiNames > 0 ? " Includes the profiles of \(count(s.wifiNames, "Wi-Fi network")), by name." : "")
     }
 
     /// The restore sheet's "In this backup": "4 routes, 11 app choices, 5 websites, 2 profiles, 1 own server without its keys".
@@ -856,6 +1044,7 @@ nonisolated enum Backup {
             parts.append(s.keyless == 0 ? n : s.keyless == s.servers ? "\(n) without \(s.servers == 1 ? "its" : "their") keys" : "\(n) (\(s.keyless) without keys)")
         }
         if s.homeTunnel { parts.append("the Home WireGuard tunnel") }
+        if s.wifiNames > 0 { parts.append("profiles for \(count(s.wifiNames, "Wi-Fi network")) by name") }
         return parts.isEmpty ? "Preferences only" : parts.joined(separator: ", ")
     }
 
@@ -876,7 +1065,7 @@ nonisolated enum Backup {
             .filter { $0.0 > 0 }.map { count($0.0, $0.1) }
     }
 
-    private static func count(_ n: Int, _ noun: String) -> String { "\(n) \(noun)\(n == 1 ? "" : "s")" }
+    private static func count(_ n: Int, _ noun: String) -> String { "\(Units.number(n)) \(noun)\(n == 1 ? "" : "s")" }
     private static func list(_ p: [String]) -> String { p.count < 2 ? p.joined() : p.dropLast().joined(separator: ", ") + " and " + p.last! }
 
     // MARK: Passphrase
@@ -1020,7 +1209,7 @@ nonisolated extension OvpnProfile {
 }
 
 nonisolated extension SsProfile {
-    func withoutSecrets() -> SsProfile { var p = self; p.password = ""; p.pluginOpts = nil; return p }
+    func withoutSecrets() -> SsProfile { var p = self; p.name = label; p.password = ""; p.pluginOpts = nil; return p }
 }
 
 nonisolated extension OwnServer {
@@ -1035,7 +1224,7 @@ nonisolated extension Route {
     /// A provider route, a Tailscale exit or a proxy server without a login holds no key: it stays as it is. A proxy
     /// server's password is never in the route; it keeps its username and waits for the password.
     func withoutSecrets() -> Route {
-        guard imported, tsExit == nil, socks5.map({ $0.username != nil }) != false else { return self }
+        guard imported, !meshExit, socks5.map({ $0.username != nil }) != false else { return self }
         var r = self
         (r.wg, r.ovpn, r.ss, r.keyless) = (wg?.withoutSecrets(), ovpn?.withoutSecrets(), ss?.withoutSecrets(), true)
         return r

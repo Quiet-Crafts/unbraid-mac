@@ -171,7 +171,7 @@ enum DebugHooks {
             // What a Control or a Shortcut sends: connect, pause, or a profile's name (with the generation it was offered).
             // "<name>*2" sends the same request twice, as a double press of one Control does.
             let target = arg.hasSuffix("*2") ? String(arg.dropLast(2)) : arg
-            let action = target == "connect" || target == "pause" ? target : WidgetAction.profileAction(name: target, generation: m.profileGeneration)
+            let action = WidgetAction.actions.contains(target) ? target : WidgetAction.profileAction(name: target, generation: m.profileGeneration)
             do {
                 for _ in 0..<(arg.hasSuffix("*2") ? 2 : 1) { try await WidgetAction.request(action); try? await Task.sleep(for: .milliseconds(300)) }
                 out("control sent \(arg)")

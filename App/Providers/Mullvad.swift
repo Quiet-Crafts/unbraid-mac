@@ -66,6 +66,11 @@ nonisolated let rawSession: URLSession = {
 /// Unverified: the HTTP status codes that go with INVALID_ACCOUNT / MAX_DEVICES_REACHED are matched on the body only
 /// (INVALID_ACCOUNT arrives as 400, observed); no real account was available, so token and device calls were not run.
 nonisolated struct Mullvad: Provider {
+    /// Whether the options Mullvad's country list depends on differ.
+    static func countriesChanged(_ before: Setup, _ after: Setup) -> Bool {
+        ["owned", "disguise"].contains { (before.opt("mullvad", $0) ?? "off") != (after.opt("mullvad", $0) ?? "off") }
+    }
+
     let deviceURL: String? = "https://mullvad.net/account/devices"
     struct Account: Codable, Hashable {
         var account: String
@@ -657,8 +662,7 @@ nonisolated struct Mullvad: Provider {
 
     /// A pinned server is looked up in the fresh list so a changed IP or key is picked up; if the list is unreachable the pinned values are used.
     @concurrent func connect(_ loc: Location, _ account: String) async throws -> Link {
-        let list: RelayList?
-        if loc.pinned == nil { list = try await fetch() } else { list = try? await fetch() }
+        let list: RelayList? = try await relays(.wireguard, for: loc.pinned, needed: loc.pinned == nil)
         return try Self.link(list, loc, try Self.account(account))
     }
 
@@ -680,7 +684,7 @@ nonisolated struct Mullvad: Provider {
         let disguise = Self.shadowsocks(opts)
         // A pinned server's ingress comes only from a list read now: when it can't be read this is an outage (the picker's
         // saved tunnel stands in if it carries a valid hop), never a plain tunnel from the saved values.
-        let list: RelayList? = loc.pinned == nil || disguise ? try await fetch(path) : try? await fetch(path)
+        let list = try await relays(path, for: loc.pinned, needed: loc.pinned == nil || disguise)
         return try Self.link(list, loc, try Self.account(account), ownedOnly: opts["owned"] == "on", disguise: disguise)
     }
 
@@ -714,9 +718,22 @@ nonisolated struct Mullvad: Provider {
         return try Self.parse(body)
     }
 
+    /// The list for a connect; nil when it can't be read and `pin`'s saved values may stand in. A relay last seen
+    /// offline stays offline through an outage: neither those values nor a cached tunnel would work.
+    private func relays(_ path: CataloguePath, for pin: Server?, needed: Bool) async throws -> RelayList? {
+        do { return try await fetch(path) } catch {
+            if let pin, Self.owned.isInactive(pin.host) { throw Self.offline(pin) }
+            guard !needed else { throw error }
+            return nil
+        }
+    }
+
+    private static func offline(_ p: Server) -> Unsupported { Unsupported("\(p.name) is offline. Trying again soon") }
+
     private func fetch(_ path: CataloguePath = .wireguard) async throws -> RelayList {
         let list = try await catalogue(path)
-        Self.owned.set(Set(list.usable.filter(\.owned).map { Self.ownedKey($0.hostname, $0.ip, $0.publicKey) }))
+        Self.owned.set(Set(list.usable.filter(\.owned).map { Self.ownedKey($0.hostname, $0.ip, $0.publicKey) }),
+                       inactive: Set(list.wireguard.relays.filter { !$0.active }.map(\.hostname)))
         return list
     }
 
@@ -734,10 +751,12 @@ nonisolated struct Mullvad: Provider {
     final class OwnedRelays: @unchecked Sendable {
         private let lock = NSLock()
         private var keys: Set<String>?
-        func set(_ new: Set<String>) { lock.lock(); keys = new; lock.unlock() }
+        private var inactive: Set<String> = []
+        func set(_ new: Set<String>, inactive off: Set<String> = []) { lock.lock(); keys = new; inactive = off; lock.unlock() }
+        func isInactive(_ host: String) -> Bool { lock.lock(); defer { lock.unlock() }; return inactive.contains(host) }
         /// Whether the last list read says Mullvad owns `key`'s relay; nil before any list was read.
         func contains(_ key: String) -> Bool? { lock.lock(); defer { lock.unlock() }; return keys.map { $0.contains(key) } }
-        func reset() { lock.lock(); keys = nil; lock.unlock() }
+        func reset() { lock.lock(); keys = nil; inactive = []; lock.unlock() }
     }
 
     static func parse(_ body: Data) throws -> RelayList { try JSON.decode(RelayList.self, body, "Mullvad") }
@@ -798,17 +817,19 @@ nonisolated struct Mullvad: Provider {
     private static let ssMethod = "aes-256-gcm"
     private static let ssPassword = "mullvad"
 
-    /// `p` as the fresh list has it, found by host name, else by IP, with its relay. An empty list proves nothing: the pin
+    /// `p` as the fresh list has it, found by host name (an address can move to another relay), with its relay. An empty list proves nothing: the pin
     /// stands (and with `disguise`, which needs the list's ingress, that is an outage).
     private static func current(_ l: RelayList, _ p: Server, disguise: Bool) throws -> (Server, Relay?) {
+        // An offline relay can come back, so it isn't gone. Matched by host name.
+        if !l.listed.contains(where: { $0.hostname == p.host }), l.wireguard.relays.contains(where: { $0.hostname == p.host && !$0.active }) { throw offline(p) }
         if l.listed.isEmpty {
             if disguise { throw Fail("\(p.name) can't be reached right now") }
             return (p, nil)
         }
-        guard let r = l.listed.first(where: { $0.hostname == p.host }) ?? l.listed.first(where: { $0.ip == p.ip }) else {
+        guard let r = l.listed.first(where: { $0.hostname == p.host }) else {
             throw Catalog.Gone(provider: "Mullvad", server: p.name)
         }
-        if r.hostname == p.host, r.publicKey.allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: p.name) }
+        if r.publicKey.allSatisfy(\.isWhitespace) { throw Catalog.UnusableKey(server: p.name) }
         // A nonblank malformed key can be a transient list problem.
         guard validWgKey(r.publicKey) else { throw Fail("\(p.name) can't be reached right now") }
         return (server(r, l), r)

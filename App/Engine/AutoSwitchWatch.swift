@@ -18,6 +18,11 @@ final class AutoSwitchWatch {
     /// The Mac is on a network (Wi-Fi or a cable, with a usable path), whether or not it can be told apart from others.
     private(set) var online = false
 
+    /// The Wi-Fi's name, only while "Switch profiles by Wi-Fi name" is on.
+    private func wifi() -> WifiNetwork? {
+        model?.store.networks.byName == true ? WifiNames.shared.read(interface: path?.interface) : nil
+    }
+
     @ObservationIgnored private weak var model: AppModel?
     @ObservationIgnored private var run = AutoSwitchRun(rules: NetworkRules())
     @ObservationIgnored private let monitor = NWPathMonitor()
@@ -44,10 +49,11 @@ final class AutoSwitchWatch {
         guard getenv("UNBRAID_PERF") == nil else { return }
         observer = ChangeObserver(read: { [weak self] in
             guard let m = self?.model else { return }
-            _ = m.vpn.state.phase; _ = m.store.networks; _ = m.store.setupStandIn; _ = m.setup.pendingSwitch
+            _ = m.vpn.state.phase; _ = m.store.networks; _ = m.store.setupStandIn; _ = m.setup.pendingSwitch; _ = m.accountChange
             _ = m.setup.profiles; _ = m.setup.profile; _ = m.refusedProfile; _ = m.accounts; _ = m.limitAsk
         }, reconcile: { @MainActor [weak self] in self?.reconcile() })
         observer?.start()
+        WifiNames.shared.onChange(.profiles) { [weak self] in self?.reconcile() }
         monitor.pathUpdateHandler = { [weak self] path in
             // The Wi-Fi or cable macOS prefers, never a tunnel's, while the path is usable (a network still joining is
             // none yet); the rest of the path only says that something changed.
@@ -99,17 +105,18 @@ final class AutoSwitchWatch {
     private func reconcile(_ events: [AutoSwitchRun.Event] = [], renaming: AutoSwitchRun.ProfileRename? = nil) {
         guard let m = model else { return }
         let store = m.store
-        // A rule never names a profile that isn't there (a restore, a file from another version). Not from a stand-in,
-        // whose profiles aren't the user's.
+        // Drop router rules for missing profiles once the real setup is available.
         let profiles = m.setup.profiles.map(\.name)
         if !store.setupStandIn, profiles != names { names = profiles; store.updateNetworks { $0.tidy(profiles: profiles) } }
         if m.accounts != limitsFor { readLimits(m.accounts) }
         if store.networks.salt != salt { salt = store.networks.salt; read() }
         follow(m)
+        WifiNames.shared.need(.profiles, store.networks.byName)
         // Busy also while a change waits for the user's answer about a provider's limit: a switch now would take that
         // question away with the change it was about.
-        apply(run.handle([.connected(m.vpn.state.phase == .on), .profiles(profiles), .rules(store.networks, renaming: renaming),
-                          .busy(own != nil || store.setupStandIn || m.setup.pendingSwitch != nil || m.limitAsk != nil)] + events))
+        let usable = store.networks.forSwitching(profiles: profiles)
+        apply(run.handle([.connected(m.vpn.state.phase == .on), .profiles(profiles), .rules(usable, renaming: renaming), .wifi(wifi()),
+                          .busy(own != nil || store.setupStandIn || m.accountChange != nil || m.setup.pendingSwitch != nil || m.limitAsk != nil)] + events))
     }
 
     private func readLimits(_ accounts: [String: String]) {
@@ -155,11 +162,12 @@ final class AutoSwitchWatch {
     private func seen(_ reading: AutoSwitchRun.Reading) {
         let m: String? = if case .mark(let m, _) = reading { m } else { nil }
         if mark != m { mark = m }
-        apply(run.handle(.network(reading)))
+        apply(run.handle([.network(reading), .wifi(wifi())]))
     }
 
     private func apply(_ action: AutoSwitchRun.Action) {
-        let h = run.here(at: .now)
+        // By the router: what the Profiles page marks as the network you're on. A Wi-Fi's own rule is shown by its name.
+        let h = run.router(at: .now)
         if here != h { here = h }
         timer?.cancel(); timer = nil
         switch action {
@@ -204,7 +212,8 @@ final class AutoSwitchWatch {
             // Still this decision (no hand pick or newer decision since), connected, the user's own setup, on that
             // network, and what its rule names.
             guard let self, let m, m.vpn.state.phase == .on, !m.store.setupStandIn else { return false }
-            return self.run.wantsSwitch(name, on: mark, generation: decided, storedRules: m.store.networks, setup: m.setup)
+            let usable = m.store.networks.forSwitching(profiles: m.setup.profiles.map(\.name))
+            return self.run.wantsSwitch(name, on: mark, generation: decided, storedRules: usable, setup: m.setup)
         }, finished: { [weak self] made in
             // Not made (the connection or the network changed while it waited): owed again once they settle. Only for
             // the request that still owns the switch: not after a hand pick, nor an older request's late completion.

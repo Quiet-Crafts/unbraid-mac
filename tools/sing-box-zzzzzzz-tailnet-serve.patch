@@ -1,0 +1,1558 @@
+Changes to sing-box v1.14.7 (GPL-3.0-or-later), made by the unbraid authors on 2026-12-25:
+Web pages and services that listen on this Mac alone, shared with the devices of its tailnet through Tailscale's Serve,
+off until the app lists them (SetTailnetServe): at most 16, each a port peers use and a port from 1024 of this Mac's
+loopback, over HTTPS with a certificate for the Mac's Tailscale name, or as they are. A list with anything wrong shares
+nothing. The app is asked about the program behind the port before every connection to it (SetTailnetServeOwner). What
+leaves the list ends at once, with its open connections, and so does everything when the engine stops. The certificate is
+fetched beside that, before the first visitor, and asked for again after 1, 5 and 15 minutes when it doesn't come.
+TailnetServeStatus says for each what became of it, and the address to use.
+
+Tests: TestSetTailnetServe, TestWatchTailnetServe, TestServeBuildsOnlyAllowedConfigs,
+TestServeSharesTCPAndAsksBeforeEveryDial, TestServeRefusalEndsTheConnection, TestServeSharesWebOverHTTPS,
+TestServeRemovalEndsItsConnections, TestServeRemovalEndsAnUpgradedConnection, TestServeRemovalNeverWaitsForACertificate,
+TestServeEndTakesEverythingAway, TestServeNeedsSetupWithoutACertName, TestServeWaitsForTheTailnet,
+TestServeCertificateFailureIsRetried, TestServeReachesOnlyTheProgramThatIsShared
+
+diff --git a/adapter/serve_gate.go b/adapter/serve_gate.go
+new file mode 100644
+index 0000000..df87d03
+--- /dev/null
++++ b/adapter/serve_gate.go
+@@ -0,0 +1,142 @@
++package adapter
++
++import (
++	"net/netip"
++	"slices"
++	"sync"
++	"sync/atomic"
++)
++
++// Unbraid: the process-wide list of the web pages and services this Mac shares with the
++// devices of its own tailnet, empty when the process starts. Tailscale's Serve carries
++// them; the endpoint follows this list (serve.go in protocol/tailscale). Off until the
++// app turns it on.
++
++// The modes of a shared entry.
++const (
++	TailnetServeWeb = "web" // HTTPS with the Mac's Tailscale name
++	TailnetServeTCP = "tcp" // plain TCP
++)
++
++// The states of a shared entry, as the app is told about them.
++const (
++	TailnetServeOff        = "off"         // not shared, or the endpoint is gone
++	TailnetServeNeedsSetup = "needs-setup" // no MagicDNS name, or no HTTPS certificates
++	TailnetServeStarting   = "starting"    // configured, the certificate is still coming
++	TailnetServeReady      = "ready"       // peers can reach it
++	TailnetServeFailed     = "failed"      // the certificate did not come; tried again
++)
++
++// TailnetServeEntry is one thing this Mac shares: Port is what peers use, Target the
++// local port it reaches, Mode how (TailnetServeWeb or TailnetServeTCP).
++type TailnetServeEntry struct {
++	Port   uint16
++	Target uint16
++	Mode   string
++}
++
++// TailnetServeStatus is what the app is told about one entry: its state, and the address
++// peers use once it is ready ("https://<name>", "https://<name>:<port>" or "<name>:<port>").
++type TailnetServeStatus struct {
++	Port    uint16
++	State   string
++	Address string
++}
++
++// TailnetServeEndpoint is a Tailscale endpoint that can share web pages and services
++// with the peers of its tailnet, and tells the app what it shares.
++type TailnetServeEndpoint interface {
++	TailnetServeStatus() []TailnetServeStatus
++}
++
++// TailnetServeOwner says whether the program that listens on target, a loopback address and port of this Mac, is one the
++// app shares. It is asked before every connection to one; without it nothing is reached.
++type TailnetServeOwner func(target netip.AddrPort) bool
++
++// tailnetServeMax is how many ports may be shared at once.
++const tailnetServeMax = 16
++
++var (
++	serveAccess   sync.Mutex
++	serveEntries  []TailnetServeEntry
++	serveWatchers = make(map[chan struct{}]struct{})
++	serveOwner    atomic.Pointer[TailnetServeOwner]
++)
++
++// SetTailnetServe shares these ports and no others. A list with anything wrong shares
++// nothing at all and is reported as false: no more than tailnetServeMax entries, no two
++// on one port, a port, a target between 1024 and 65535, and a mode of web or tcp.
++func SetTailnetServe(entries []TailnetServeEntry) bool {
++	valid := len(entries) <= tailnetServeMax
++	for i, entry := range entries {
++		if entry.Port == 0 || entry.Target < 1024 || entry.Mode != TailnetServeWeb && entry.Mode != TailnetServeTCP ||
++			slices.ContainsFunc(entries[i+1:], func(other TailnetServeEntry) bool { return other.Port == entry.Port }) {
++			valid = false
++			break
++		}
++	}
++	serveAccess.Lock()
++	defer serveAccess.Unlock()
++	if !valid {
++		// A list with anything wrong shares nothing at all.
++		if serveEntries != nil {
++			serveEntries = nil
++			notifyTailnetServeLocked()
++		}
++		return false
++	}
++	if slices.Equal(entries, serveEntries) {
++		return true
++	}
++	serveEntries = slices.Clone(entries)
++	notifyTailnetServeLocked()
++	return true
++}
++
++// TailnetServeEntries is what is shared now.
++func TailnetServeEntries() []TailnetServeEntry {
++	serveAccess.Lock()
++	defer serveAccess.Unlock()
++	return slices.Clone(serveEntries)
++}
++
++// notifyTailnetServeLocked tells the watchers of a change. serveAccess must be held.
++func notifyTailnetServeLocked() {
++	for watcher := range serveWatchers {
++		select {
++		case watcher <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// WatchTailnetServe: changed gets a value after the shared list changed, one for any
++// number of changes nobody has read yet.
++func WatchTailnetServe() (changed <-chan struct{}, stop func()) {
++	watcher := make(chan struct{}, 1)
++	serveAccess.Lock()
++	defer serveAccess.Unlock()
++	serveWatchers[watcher] = struct{}{}
++	return watcher, func() {
++		serveAccess.Lock()
++		defer serveAccess.Unlock()
++		delete(serveWatchers, watcher)
++	}
++}
++
++// SetTailnetServeOwner sets who is asked before every dial to a target; nil means nobody
++// is asked, and nothing is dialed.
++func SetTailnetServeOwner(owner TailnetServeOwner) {
++	if owner == nil {
++		serveOwner.Store(nil)
++		return
++	}
++	serveOwner.Store(&owner)
++}
++
++func GetTailnetServeOwner() TailnetServeOwner {
++	if owner := serveOwner.Load(); owner != nil {
++		return *owner
++	}
++	return nil
++}
+diff --git a/adapter/serve_gate_test.go b/adapter/serve_gate_test.go
+new file mode 100644
+index 0000000..8c0c57d
+--- /dev/null
++++ b/adapter/serve_gate_test.go
+@@ -0,0 +1,75 @@
++package adapter
++
++import (
++	"slices"
++	"testing"
++)
++
++// A list with anything wrong shares nothing at all, and is reported as false; the right
++// one shares what it says.
++func TestSetTailnetServe(t *testing.T) {
++	t.Cleanup(func() { SetTailnetServe(nil) })
++	web, tcp := TailnetServeEntry{Port: 443, Target: 3000, Mode: TailnetServeWeb}, TailnetServeEntry{Port: 9443, Target: 5900, Mode: TailnetServeTCP}
++	if ok := SetTailnetServe([]TailnetServeEntry{web, tcp}); !ok {
++		t.Error("the right list was refused")
++	}
++	if entries := TailnetServeEntries(); !slices.Equal(entries, []TailnetServeEntry{web, tcp}) {
++		t.Error("the shared list is ", entries)
++	}
++	wrong := []struct {
++		what    string
++		entries []TailnetServeEntry
++	}{
++		{"two on one port", []TailnetServeEntry{web, {Port: 443, Target: 8080, Mode: TailnetServeTCP}}},
++		{"a target below 1024", []TailnetServeEntry{{Port: 8443, Target: 80, Mode: TailnetServeTCP}}},
++		{"an unknown mode", []TailnetServeEntry{{Port: 8443, Target: 3000, Mode: "funnel"}}},
++		{"too many", append(make([]TailnetServeEntry, 17), func(i int) TailnetServeEntry {
++			return TailnetServeEntry{Port: uint16(1024 + i), Target: 3000, Mode: TailnetServeTCP}
++		}(0))},
++	}
++	for _, testCase := range wrong {
++		if ok := SetTailnetServe(testCase.entries); ok {
++			t.Error("the list with ", testCase.what, " was accepted")
++		}
++		if entries := TailnetServeEntries(); len(entries) != 0 {
++			t.Error("the list with ", testCase.what, " shares ", entries)
++		}
++	}
++	// A wrong list takes away what was shared before it.
++	SetTailnetServe([]TailnetServeEntry{web})
++	SetTailnetServe([]TailnetServeEntry{{Port: 8443, Target: 80, Mode: TailnetServeTCP}})
++	if entries := TailnetServeEntries(); len(entries) != 0 {
++		t.Error("a wrong list left ", entries, " shared")
++	}
++}
++
++// Whoever watches hears of a change once, however many there were, and of nothing when
++// nothing changed.
++func TestWatchTailnetServe(t *testing.T) {
++	t.Cleanup(func() { SetTailnetServe(nil) })
++	SetTailnetServe(nil)
++	changed, stop := WatchTailnetServe()
++	heard := func() bool {
++		select {
++		case <-changed:
++			return true
++		default:
++			return false
++		}
++	}
++	first := TailnetServeEntry{Port: 443, Target: 3000, Mode: TailnetServeWeb}
++	SetTailnetServe([]TailnetServeEntry{first})
++	SetTailnetServe([]TailnetServeEntry{first, {Port: 9443, Target: 5900, Mode: TailnetServeTCP}})
++	if !heard() || heard() {
++		t.Error("two changes were not told as one")
++	}
++	SetTailnetServe(TailnetServeEntries())
++	if heard() {
++		t.Error("told of a change without one")
++	}
++	stop()
++	SetTailnetServe(nil)
++	if heard() {
++		t.Error("told after the end")
++	}
++}
+diff --git a/daemon/tailnet_serve.go b/daemon/tailnet_serve.go
+new file mode 100644
+index 0000000..855d400
+--- /dev/null
++++ b/daemon/tailnet_serve.go
+@@ -0,0 +1,42 @@
++package daemon
++
++import (
++	"encoding/json"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// Unbraid: the web pages and services this Mac shares with the devices of its tailnet,
++// as the app is told about them by the running engine.
++
++// tailnetServe returns the endpoint that can share with the tailnet, if this engine has one.
++func (i *Instance) tailnetServe() adapter.TailnetServeEndpoint {
++	if i == nil || i.endpointManager == nil {
++		return nil
++	}
++	for _, endpoint := range i.endpointManager.Endpoints() {
++		if tailnet, ok := endpoint.(adapter.TailnetServeEndpoint); ok {
++			return tailnet
++		}
++	}
++	return nil
++}
++
++// TailnetServeStatus is what the app is told about every shared port, as JSON: a list of
++// port, state and address. No running engine shares nothing.
++func (s *StartedService) TailnetServeStatus() (string, error) {
++	s.serviceAccess.RLock()
++	defer s.serviceAccess.RUnlock()
++	if s.serviceStatus.Status != ServiceStatus_STARTED {
++		return "[]", nil
++	}
++	tailnet := s.instance.tailnetServe()
++	if tailnet == nil {
++		return "[]", nil
++	}
++	encoded, err := json.Marshal(tailnet.TailnetServeStatus())
++	if err != nil {
++		return "", err
++	}
++	return string(encoded), nil
++}
+diff --git a/experimental/libbox/tailnet_serve.go b/experimental/libbox/tailnet_serve.go
+new file mode 100644
+index 0000000..bbf1de6
+--- /dev/null
++++ b/experimental/libbox/tailnet_serve.go
+@@ -0,0 +1,63 @@
++package libbox
++
++import (
++	"encoding/json"
++	"net/netip"
++
++	"github.com/sagernet/sing-box/adapter"
++)
++
++// Unbraid: this Mac shares the web pages and services of its own loopback with the
++// devices of its tailnet, under its Tailscale name. The app says which ports, and says
++// whether peers may reach the program behind one; the engine does the rest.
++
++// TailnetServeEntry is one shared port: Port is what peers use, Target the local port it
++// reaches, Mode "web" (HTTPS with the Mac's Tailscale name) or "tcp" (plain).
++type TailnetServeEntry struct {
++	Port   int32
++	Target int32
++	Mode   string
++}
++
++// SetTailnetServe shares these ports and no others; entriesJSON is a JSON list of
++// [TailnetServeEntry]. False: the list has something wrong in it, and nothing is shared
++// at all.
++func SetTailnetServe(entriesJSON string) bool {
++	var entries []TailnetServeEntry
++	if err := json.Unmarshal([]byte(entriesJSON), &entries); err != nil {
++		adapter.SetTailnetServe(nil)
++		return false
++	}
++	shared := make([]adapter.TailnetServeEntry, 0, len(entries))
++	for _, entry := range entries {
++		if entry.Port < 0 || entry.Port > 65535 || entry.Target < 0 || entry.Target > 65535 {
++			adapter.SetTailnetServe(nil)
++			return false
++		}
++		shared = append(shared, adapter.TailnetServeEntry{Port: uint16(entry.Port), Target: uint16(entry.Target), Mode: entry.Mode})
++	}
++	return adapter.SetTailnetServe(shared)
++}
++
++// TailnetServeOwner says whether the program that listens on a loopback address and port of this Mac is one the app
++// shares (FindTailnetInboundListener names it). It is asked before every connection to one.
++type TailnetServeOwner interface {
++	AllowTailnetServe(address string, port int32) bool
++}
++
++// SetTailnetServeOwner sets who is asked; nil means nobody, and nothing is reached.
++func SetTailnetServeOwner(owner TailnetServeOwner) {
++	if owner == nil {
++		adapter.SetTailnetServeOwner(nil)
++		return
++	}
++	adapter.SetTailnetServeOwner(func(target netip.AddrPort) bool {
++		return owner.AllowTailnetServe(target.Addr().String(), int32(target.Port()))
++	})
++}
++
++// TailnetServeStatus is what the app is told about every shared port of the running
++// engine, as JSON: a list of port, state and address.
++func (s *CommandServer) TailnetServeStatus() (string, error) {
++	return s.StartedService.TailnetServeStatus()
++}
+diff --git a/protocol/tailscale/endpoint.go b/protocol/tailscale/endpoint.go
+index 88f63bc..9f7ade2 100644
+--- a/protocol/tailscale/endpoint.go
++++ b/protocol/tailscale/endpoint.go
+@@ -139,6 +139,10 @@ type Endpoint struct {
+ 	forwardLoad   forwardLoad
+ 	// Unbraid: forwardOwn answers for the addresses of this Mac; nil looks them up.
+ 	forwardOwn func(netip.Addr) bool
++
++	// Unbraid: what this Mac shares with its tailnet (serve.go).
++	serve     serveShare
++	serveWake atomic.Pointer[chan struct{}]
+ }
+ 
+ func NewEndpoint(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TailscaleEndpointOptions) (adapter.Endpoint, error) {
+@@ -611,6 +615,7 @@ func (t *Endpoint) postStart(scope *adapter.Scope) error {
+ 	}
+ 	go t.watchState(scope.Context())
+ 	t.startRoutes(scope)
++	t.startServe(scope)
+ 	t.started.Store(true)
+ 	scope.Add(t.stop)
+ 	return nil
+@@ -1060,6 +1065,8 @@ func (t *Endpoint) onReconfig(cfg *wgcfg.Config, routerCfg *router.Config, dnsCf
+ 	if t.sshReconfigHook != nil {
+ 		t.sshReconfigHook(cfg, routerCfg, dnsCfg)
+ 	}
++	// Unbraid: so do this Mac's name and its certificates.
++	t.wakeServe()
+ 	if t.cfg != nil && reflect.DeepEqual(t.cfg, cfg) &&
+ 		t.routerCfg != nil && reflect.DeepEqual(t.routerCfg, routerCfg) &&
+ 		t.dnsCfg != nil && reflect.DeepEqual(t.dnsCfg, dnsCfg) {
+diff --git a/protocol/tailscale/serve.go b/protocol/tailscale/serve.go
+new file mode 100644
+index 0000000..765c1e3
+--- /dev/null
++++ b/protocol/tailscale/serve.go
+@@ -0,0 +1,323 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/sagernet/sing-box/adapter"
++	E "github.com/sagernet/sing/common/exceptions"
++	"github.com/sagernet/tailscale/ipn"
++)
++
++// Unbraid: this Mac shares web pages and services of its own loopback with the devices of its tailnet, under its
++// Tailscale name. The app says which ports (adapter/serve_gate.go) and is asked before every connection to one;
++// Tailscale's Serve carries them. Nothing is shared until the app says so.
++
++// serveCertRetry: how long after each failure the certificate is asked for again; the last one repeats.
++var serveCertRetry = []time.Duration{time.Minute, 5 * time.Minute, 15 * time.Minute}
++
++// serveApplyRetry: Tailscale takes no serve configuration before it knows its tailnet. It is offered again at every
++// change of the tailnet, and after this long.
++const serveApplyRetry = 30 * time.Second
++
++// serveGetCert gets the certificate of host, from the store or from Let's Encrypt.
++var serveGetCert = func(ctx context.Context, t *Endpoint, host string) error {
++	_, err := t.server.ExportLocalBackend().GetCertPEM(ctx, host)
++	return err
++}
++
++// serveShare is what this endpoint shares. Only the worker writes it. access is never held while the LocalBackend is
++// called: the LocalBackend calls wakeServe with its own lock held.
++type serveShare struct {
++	access  sync.Mutex
++	running bool
++	entries []adapter.TailnetServeEntry // what the LocalBackend was given last
++	applied bool                        // and took
++	name    string                      // what peers reach this Mac by: its MagicDNS name, else its address
++	host    string                      // the name its certificate is for; empty without MagicDNS or HTTPS certificates
++	cert    string                      // the state of that certificate
++	web     string                      // the name web pages are shared under now
++}
++
++var _ adapter.TailnetServeEndpoint = (*Endpoint)(nil)
++
++// startServe shares what the app lists for as long as scope lasts.
++func (t *Endpoint) startServe(scope *adapter.Scope) {
++	ctx, cancel := context.WithCancel(scope.Context())
++	wake := make(chan struct{}, 1)
++	t.serveWake.Store(&wake)
++	over := make(chan struct{})
++	go func() {
++		defer close(over)
++		t.watchServe(ctx, wake)
++	}()
++	// Before the server's own end: everything shared is taken away first, with the connections open through it.
++	scope.Add(func() error {
++		cancel()
++		<-over
++		return nil
++	})
++}
++
++// wakeServe: the tailnet may have changed this Mac's name or its certificates. Never waits.
++func (t *Endpoint) wakeServe() {
++	if wake := t.serveWake.Load(); wake != nil {
++		select {
++		case *wake <- struct{}{}:
++		default:
++		}
++	}
++}
++
++// watchServe follows the app's list and the tailnet. A certificate is fetched beside it: what leaves the list is closed
++// at once, however long Let's Encrypt takes.
++func (t *Endpoint) watchServe(ctx context.Context, wake <-chan struct{}) {
++	changed, stop := adapter.WatchTailnetServe()
++	defer stop()
++	defer t.endServe()
++	retry := time.NewTimer(time.Hour)
++	defer retry.Stop()
++	var (
++		fetched      chan error // of the request under way
++		stopFetching = func() {}
++		failures     int
++		askAgain     time.Time
++	)
++	defer func() {
++		stopFetching()
++		if fetched != nil {
++			select {
++			case <-fetched:
++			case <-time.After(2 * time.Second):
++			}
++		}
++	}()
++	for ctx.Err() == nil {
++		wait := time.Hour
++		host, renamed, err := t.applyServe(adapter.TailnetServeEntries())
++		if err != nil {
++			t.logger.Debug("share with the tailnet: ", err)
++			wait = serveApplyRetry
++		}
++		if renamed {
++			// What was known of the certificate is about another name, or no web page is shared any more.
++			stopFetching()
++			stopFetching, fetched, failures, askAgain = func() {}, nil, 0, time.Time{}
++		}
++		if host != "" && fetched == nil && t.serveCert() != adapter.TailnetServeReady {
++			if left := time.Until(askAgain); left > 0 {
++				wait = min(wait, left)
++			} else {
++				t.setServeCert(adapter.TailnetServeStarting)
++				var fetch context.Context
++				fetch, stopFetching = context.WithCancel(ctx)
++				result, getCert := make(chan error, 1), serveGetCert
++				fetched = result
++				go func() { result <- getCert(fetch, t, host) }()
++			}
++		}
++		retry.Reset(wait)
++		select {
++		case <-ctx.Done():
++		case <-changed:
++		case <-wake:
++		case <-retry.C:
++		case err := <-fetched:
++			stopFetching()
++			stopFetching, fetched = func() {}, nil
++			if err == nil {
++				failures = 0
++				t.setServeCert(adapter.TailnetServeReady)
++				continue
++			}
++			t.logger.Debug("get the certificate for what is shared: ", err)
++			askAgain = time.Now().Add(serveCertRetry[min(failures, len(serveCertRetry)-1)])
++			failures++
++			t.setServeCert(adapter.TailnetServeFailed)
++		}
++	}
++}
++
++// applyServe gives the LocalBackend what is listed now, unless it has it. A web page is shared once its certificate is
++// there: before that, every visitor would ask for one. host is the name a certificate is needed for, renamed says that it
++// is another one than before.
++func (t *Endpoint) applyServe(entries []adapter.TailnetServeEntry) (host string, renamed bool, err error) {
++	share := &t.serve
++	share.access.Lock()
++	idle := share.running && share.applied && len(entries) == 0 && len(share.entries) == 0
++	share.running = true
++	share.access.Unlock()
++	if idle {
++		return "", false, nil
++	}
++	var name string
++	if len(entries) > 0 {
++		name, host = t.serveNames()
++		t.prepareServe()
++	}
++	if !slices.ContainsFunc(entries, func(entry adapter.TailnetServeEntry) bool { return entry.Mode == adapter.TailnetServeWeb }) {
++		host = ""
++	}
++	share.access.Lock()
++	renamed = share.host != host
++	if renamed {
++		share.host, share.cert = host, ""
++	}
++	share.name = name
++	web := ""
++	if share.cert == adapter.TailnetServeReady {
++		web = host
++	}
++	same := share.applied && slices.Equal(share.entries, entries) && share.web == web
++	share.access.Unlock()
++	config := buildServeConfig(entries, web)
++	localBackend := t.server.ExportLocalBackend()
++	// The LocalBackend drops its configuration by itself when it changes identity.
++	if same && localBackend.ServeConfig().Valid() == (config != nil) {
++		return host, renamed, nil
++	}
++	if err = localBackend.SetServeConfig(config, ""); err != nil {
++		// It refuses a port that changes its kind while the old one stands. Whatever the reason, nothing old stays.
++		_ = localBackend.SetServeConfig(nil, "")
++		err = localBackend.SetServeConfig(config, "")
++	}
++	share.access.Lock()
++	share.entries, share.web, share.applied = entries, web, err == nil
++	share.access.Unlock()
++	return host, renamed, err
++}
++
++// prepareServe comes before anything is served: the app is asked about every connection, and the node table decides who
++// the source of a packet is, so no peer passes for another.
++func (t *Endpoint) prepareServe() {
++	localBackend := t.server.ExportLocalBackend()
++	localBackend.SetServeDial(t.serveDial)
++	if t.wgEngine != nil && !t.checksSources() {
++		t.wgEngine.SetPeerSourceFunc(localBackend.InboundSource)
++	}
++}
++
++func (t *Endpoint) endServe() {
++	if err := t.server.ExportLocalBackend().SetServeConfig(nil, ""); err != nil {
++		t.logger.Error("stop sharing with the tailnet: ", err)
++	}
++	share := &t.serve
++	share.access.Lock()
++	defer share.access.Unlock()
++	share.running, share.applied, share.entries = false, false, nil
++	share.name, share.host, share.cert, share.web = "", "", "", ""
++}
++
++func (t *Endpoint) setServeCert(state string) {
++	t.serve.access.Lock()
++	defer t.serve.access.Unlock()
++	t.serve.cert = state
++}
++
++func (t *Endpoint) serveCert() string {
++	t.serve.access.Lock()
++	defer t.serve.access.Unlock()
++	return t.serve.cert
++}
++
++// buildServeConfig is everything the LocalBackend is ever told: whole ports, each reaching one port of this Mac's
++// loopback. host is the name web pages are shared under; without one they are left out.
++func buildServeConfig(entries []adapter.TailnetServeEntry, host string) *ipn.ServeConfig {
++	config := &ipn.ServeConfig{TCP: make(map[uint16]*ipn.TCPPortHandler), Web: make(map[ipn.HostPort]*ipn.WebServerConfig)}
++	for _, entry := range entries {
++		target := net.JoinHostPort("127.0.0.1", strconv.Itoa(int(entry.Target)))
++		switch {
++		case entry.Mode == adapter.TailnetServeTCP:
++			config.TCP[entry.Port] = &ipn.TCPPortHandler{TCPForward: target}
++		case entry.Mode == adapter.TailnetServeWeb && host != "":
++			config.TCP[entry.Port] = &ipn.TCPPortHandler{HTTPS: true}
++			config.Web[ipn.HostPort(net.JoinHostPort(host, strconv.Itoa(int(entry.Port))))] = &ipn.WebServerConfig{
++				Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://" + target}},
++			}
++		}
++	}
++	if len(config.TCP) == 0 {
++		return nil
++	}
++	return config
++}
++
++// serveNames: name is what peers reach this Mac by, host the name the tailnet gives certificates for.
++func (t *Endpoint) serveNames() (name string, host string) {
++	status := t.server.ExportLocalBackend().StatusWithoutPeers()
++	if status.Self != nil && status.CurrentTailnet != nil && status.CurrentTailnet.MagicDNSEnabled {
++		if len(status.CertDomains) > 0 {
++			host = status.CertDomains[0]
++		}
++		return strings.TrimSuffix(status.Self.DNSName, "."), host
++	}
++	if len(status.TailscaleIPs) > 0 {
++		name = status.TailscaleIPs[0].String()
++	}
++	return name, ""
++}
++
++// TailnetServeStatus is what the app is told about every entry it listed.
++func (t *Endpoint) TailnetServeStatus() []adapter.TailnetServeStatus {
++	entries := adapter.TailnetServeEntries()
++	share := &t.serve
++	share.access.Lock()
++	defer share.access.Unlock()
++	list := make([]adapter.TailnetServeStatus, 0, len(entries))
++	for _, entry := range entries {
++		status := adapter.TailnetServeStatus{Port: entry.Port, State: adapter.TailnetServeStarting}
++		switch {
++		case !share.running:
++			status.State = adapter.TailnetServeOff
++		case !share.applied || !slices.Contains(share.entries, entry):
++		case entry.Mode == adapter.TailnetServeTCP:
++			status.State = adapter.TailnetServeReady
++			status.Address = net.JoinHostPort(share.name, strconv.Itoa(int(entry.Port)))
++		case share.host == "":
++			status.State = adapter.TailnetServeNeedsSetup
++		case share.web != "":
++			status.State = adapter.TailnetServeReady
++			status.Address = "https://" + share.web
++			if entry.Port != 443 {
++				status.Address += ":" + strconv.Itoa(int(entry.Port))
++			}
++		case share.cert == adapter.TailnetServeFailed:
++			status.State = adapter.TailnetServeFailed
++		}
++		list = append(list, status)
++	}
++	return list
++}
++
++// serveLoopbacks: where a program listens that is for this Mac alone. Many listen on only one of the two.
++var serveLoopbacks = []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1}), netip.IPv6Loopback()}
++
++// serveDial connects a peer to a port of this Mac's loopback. The app judges the program that listens there, for this
++// very connection and for each address on its own.
++func (t *Endpoint) serveDial(ctx context.Context, port uint16) (net.Conn, error) {
++	owner := adapter.GetTailnetServeOwner()
++	if owner == nil {
++		return nil, E.New("nothing is shared")
++	}
++	failed := E.New("not shared")
++	for _, loopback := range serveLoopbacks {
++		target := netip.AddrPortFrom(loopback, port)
++		if !owner(target) {
++			continue
++		}
++		conn, err := dialServeLoopback(ctx, target)
++		if err == nil {
++			return conn, nil
++		}
++		failed = E.Cause(err, "connect to what is shared")
++	}
++	return nil, failed
++}
+diff --git a/protocol/tailscale/serve_dial_darwin.go b/protocol/tailscale/serve_dial_darwin.go
+new file mode 100644
+index 0000000..dd497b6
+--- /dev/null
++++ b/protocol/tailscale/serve_dial_darwin.go
+@@ -0,0 +1,38 @@
++//go:build with_gvisor && darwin
++
++package tailscale
++
++import (
++	"context"
++	"net"
++	"net/netip"
++	"syscall"
++
++	E "github.com/sagernet/sing/common/exceptions"
++
++	"golang.org/x/sys/unix"
++)
++
++// dialServeLoopback binds to the loopback interface: with all networks included, only so does the extension reach a
++// program on this Mac.
++func dialServeLoopback(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
++	_, loopback := localEnds()
++	if loopback == 0 {
++		return nil, E.New("no loopback interface")
++	}
++	dialer := net.Dialer{Control: func(_, _ string, conn syscall.RawConn) error {
++		var failed error
++		err := conn.Control(func(fd uintptr) {
++			if target.Addr().Is4() {
++				failed = unix.SetsockoptInt(int(fd), unix.IPPROTO_IP, unix.IP_BOUND_IF, loopback)
++			} else {
++				failed = unix.SetsockoptInt(int(fd), unix.IPPROTO_IPV6, unix.IPV6_BOUND_IF, loopback)
++			}
++		})
++		if err != nil {
++			return err
++		}
++		return failed
++	}}
++	return dialer.DialContext(ctx, "tcp", target.String())
++}
+diff --git a/protocol/tailscale/serve_dial_other.go b/protocol/tailscale/serve_dial_other.go
+new file mode 100644
+index 0000000..1946fdb
+--- /dev/null
++++ b/protocol/tailscale/serve_dial_other.go
+@@ -0,0 +1,14 @@
++//go:build with_gvisor && !darwin
++
++package tailscale
++
++import (
++	"context"
++	"net"
++	"net/netip"
++)
++
++func dialServeLoopback(ctx context.Context, target netip.AddrPort) (net.Conn, error) {
++	var dialer net.Dialer
++	return dialer.DialContext(ctx, "tcp", target.String())
++}
+diff --git a/protocol/tailscale/serve_test.go b/protocol/tailscale/serve_test.go
+new file mode 100644
+index 0000000..ed77e77
+--- /dev/null
++++ b/protocol/tailscale/serve_test.go
+@@ -0,0 +1,766 @@
++//go:build with_gvisor
++
++package tailscale
++
++import (
++	"bufio"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/tls"
++	"crypto/x509"
++	"crypto/x509/pkix"
++	"encoding/pem"
++	"errors"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"reflect"
++	"strconv"
++	"sync"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/adapters/gonet"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/sing-box/adapter"
++	"github.com/sagernet/sing-box/adapter/endpoint"
++	C "github.com/sagernet/sing-box/constant"
++	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-tun"
++	"github.com/sagernet/tailscale/ipn"
++	"github.com/sagernet/tailscale/ipn/ipnlocal"
++	"github.com/sagernet/tailscale/tailcfg"
++	"github.com/sagernet/tailscale/tsnet"
++	"github.com/sagernet/tailscale/types/key"
++	"github.com/sagernet/tailscale/types/logger"
++	"github.com/sagernet/tailscale/types/netmap"
++	"github.com/sagernet/tailscale/types/persist"
++)
++
++var errServeTestCert = errors.New("no certificate")
++
++// isTimeout: the read reached its deadline, and the connection is still open.
++func isTimeout(err error) bool {
++	var netErr net.Error
++	return errors.As(err, &netErr) && netErr.Timeout()
++}
++
++// Unbraid: this Mac shares its own web pages and services with its tailnet. Tailscale's
++// Serve carries them from the configuration the endpoint builds out of the shared list;
++// these tests stand in for the devices of the tailnet, as the forward tests do for their
++// flows: the connections are made to an address the stack holds, and reach the serve
++// port by its number.
++
++const (
++	serveTestHost   = "host.tailnet.example"
++	serveTestPeerIP = "100.64.0.1"
++)
++
++// serveTestStore is the state store of the engine: sealed and custom, neither the file
++// store nor the in-memory one, so the serve configuration lives in memory alone.
++type serveTestStore struct {
++	access sync.Mutex
++	state  map[ipn.StateKey][]byte
++}
++
++func (s *serveTestStore) ReadState(id ipn.StateKey) ([]byte, error) {
++	s.access.Lock()
++	defer s.access.Unlock()
++	state, loaded := s.state[id]
++	if !loaded {
++		return nil, ipn.ErrStateNotExist
++	}
++	return state, nil
++}
++
++func (s *serveTestStore) WriteState(id ipn.StateKey, state []byte) error {
++	s.access.Lock()
++	defer s.access.Unlock()
++	s.state[id] = state
++	return nil
++}
++
++// serveRig is a Tailscale server with its Serve in the endpoint's hands, offline, and
++// the app's parts the endpoint talks to: the shared list and the owner of every target.
++type serveRig struct {
++	*testing.T
++	server   *tsnet.Server
++	endpoint *Endpoint
++	scope    *adapter.Scope
++}
++
++// newServeRig starts one; certDomains is what the tailnet gives this Mac as certificate
++// names, and getCert how certificates come (nil: they never do).
++func newServeRig(t *testing.T, getCert func(domain string) (*ipnlocal.TLSCertKeyPair, error), certDomains ...string) *serveRig {
++	t.Helper()
++	adapter.SetTailnetServe(nil)
++	adapter.SetTailnetServeOwner(nil)
++	t.Cleanup(func() {
++		adapter.SetTailnetServe(nil)
++		adapter.SetTailnetServeOwner(nil)
++	})
++	server := &tsnet.Server{
++		Dir: t.TempDir(), Store: &serveTestStore{state: make(map[ipn.StateKey][]byte)}, Ephemeral: true, Hostname: "engine", ControlURL: "http://127.0.0.1:1",
++		Dialer: noNetwork{}, Logf: logger.Discard, UserLogf: logger.Discard,
++	}
++	endpoint := &Endpoint{
++		Adapter: endpoint.NewAdapter(C.TypeTailscale, "tailscale", []string{"tcp", "udp"}, nil),
++		ctx:     t.Context(), logger: log.NewNOPFactory().NewLogger("serve"), server: server,
++	}
++	done := endpoint.takeFlowsFromStart(func(netip.Addr) bool { return false })
++	t.Cleanup(func() { _ = done() })
++	if err := server.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = server.Close() })
++	stack := server.ExportNetstack().ExportIPStack()
++	_ = stack
++	var prefixes []netip.Prefix
++	for _, address := range []string{serveTestPeerIP, "fd7a:115c:a1e0::1", "192.0.2.7"} {
++		one := netip.MustParseAddr(address)
++		prefixes = append(prefixes, netip.PrefixFrom(one, one.BitLen()))
++	}
++	server.ExportNetstack().UpdateNetstackIPs(&netmap.NetworkMap{SelfNode: (&tailcfg.Node{Addresses: prefixes}).View()})
++	localBackend := server.ExportLocalBackend()
++	localBackend.ForTest().SetNetMap(&netmap.NetworkMap{
++		SelfNode: (&tailcfg.Node{
++			Addresses: []netip.Prefix{netip.MustParsePrefix(serveTestPeerIP + "/32")},
++			Name:      serveTestHost,
++		}).View(),
++		DNS: tailcfg.DNSConfig{Proxied: true, CertDomains: certDomains},
++	})
++	prefs := ipn.NewPrefs()
++	prefs.WantRunning = true
++	prefs.Persist = &persist.Persist{NodeID: "1", PrivateNodeKey: key.NewNode(), UserProfile: tailcfg.UserProfile{ID: 1, LoginName: "user@example.com"}}
++	localBackend.ForTest().SetPrefs(prefs)
++	if getCert != nil {
++		localBackend.ForTest().ConfigureCerts(getCert)
++	}
++	scope := adapter.NewScope(t.Context(), nil)
++	t.Cleanup(func() { _ = scope.Close() })
++	endpoint.startServe(scope)
++	return &serveRig{T: t, server: server, endpoint: endpoint, scope: scope}
++}
++
++// share lists what this Mac shares, and answers whether the app lets peers reach the
++// target: asked is told of every time it is.
++func (r *serveRig) share(allow bool, entries ...adapter.TailnetServeEntry) *serveAsked {
++	r.Helper()
++	asked := &serveAsked{allow: allow}
++	adapter.SetTailnetServeOwner(asked.owner)
++	if !adapter.SetTailnetServe(entries) {
++		r.Fatal("the shared list was refused")
++	}
++	return asked
++}
++
++// serveAsked counts the times the app was asked about a target.
++type serveAsked struct {
++	access sync.Mutex
++	allow  bool
++	ports  []uint16
++}
++
++func (a *serveAsked) owner(target netip.AddrPort) bool {
++	a.access.Lock()
++	a.ports = append(a.ports, target.Port())
++	allow := a.allow
++	a.access.Unlock()
++	return allow
++}
++
++// refuse makes the owner answer no from now on, still counting the asks.
++func (a *serveAsked) refuse() {
++	a.access.Lock()
++	a.allow = false
++	a.access.Unlock()
++}
++
++func (a *serveAsked) times() []uint16 {
++	a.access.Lock()
++	defer a.access.Unlock()
++	return append([]uint16(nil), a.ports...)
++}
++
++// waitServe waits until what holds, and fails the test when it does not in time.
++func (r *serveRig) waitServe(what string, holds func() bool) {
++	r.Helper()
++	deadline := time.Now().Add(10 * time.Second)
++	for !holds() {
++		if time.Now().After(deadline) {
++			r.Fatal("did not happen in time: ", what)
++		}
++		time.Sleep(5 * time.Millisecond)
++	}
++}
++
++// statusOf is the state of one shared port, as the app is told about it.
++func (r *serveRig) statusOf(port uint16) adapter.TailnetServeStatus {
++	r.Helper()
++	for _, status := range r.endpoint.TailnetServeStatus() {
++		if status.Port == port {
++			return status
++		}
++	}
++	r.Fatal("no status for the shared port ", port)
++	return adapter.TailnetServeStatus{}
++}
++
++// connectTCP is what a device of the tailnet does: it connects to the shared port.
++func (r *serveRig) connectTCP(port uint16) net.Conn {
++	r.Helper()
++	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
++	defer cancel()
++	stack := r.server.ExportNetstack().ExportIPStack()
++	address := tcpip.FullAddress{NIC: tun.DefaultNIC, Addr: tcpip.AddrFromSlice(netip.MustParseAddr(serveTestPeerIP).AsSlice()), Port: port}
++	conn, err := gonet.DialContextTCP(ctx, stack, address, header.IPv4ProtocolNumber)
++	if err != nil {
++		r.Fatal(err)
++	}
++	return conn
++}
++
++// newServeTarget is the local target of a shared entry: a server on this Mac's loopback
++// that answers any request with 200 OK and echoes anything else.
++func newServeTarget(t *testing.T) uint16 {
++	t.Helper()
++	listener, err := net.Listen("tcp4", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = listener.Close() })
++	go func() {
++		for {
++			conn, err := listener.Accept()
++			if err != nil {
++				return
++			}
++			go func() {
++				defer conn.Close()
++				reader := bufio.NewReader(conn)
++				// A request of the tailnet is answered; anything else is echoed.
++				if head, err := reader.Peek(3); err != nil || string(head) == "GET" {
++					if request, err := http.ReadRequest(reader); err == nil {
++						_ = request.Body.Close()
++						_, _ = conn.Write([]byte("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"))
++						return
++					}
++				}
++				_, _ = io.Copy(conn, reader)
++			}()
++		}
++	}()
++	return uint16(listener.Addr().(*net.TCPAddr).Port)
++}
++
++// testServeCert is a certificate of the engine's own, made in the test.
++func testServeCert(domain string) (*ipnlocal.TLSCertKeyPair, error) {
++	private, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		return nil, err
++	}
++	template := &x509.Certificate{
++		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: domain}, DNSNames: []string{domain},
++		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
++	}
++	der, err := x509.CreateCertificate(rand.Reader, template, template, private.Public(), private)
++	if err != nil {
++		return nil, err
++	}
++	keyDER, err := x509.MarshalECPrivateKey(private)
++	if err != nil {
++		return nil, err
++	}
++	return &ipnlocal.TLSCertKeyPair{
++		CertPEM: pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
++		KeyPEM:  pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER}),
++	}, nil
++}
++
++// The configuration the endpoint builds is everything the LocalBackend is ever told: whole ports that reach this Mac's
++// loopback, and nothing else. Without a certificate name a web page is left out.
++func TestServeBuildsOnlyAllowedConfigs(t *testing.T) {
++	web := adapter.TailnetServeEntry{Port: 443, Target: 3000, Mode: adapter.TailnetServeWeb}
++	tcp := adapter.TailnetServeEntry{Port: 9443, Target: 5900, Mode: adapter.TailnetServeTCP}
++	forward := map[uint16]*ipn.TCPPortHandler{9443: {TCPForward: "127.0.0.1:5900"}}
++	for _, testCase := range []struct {
++		entries []adapter.TailnetServeEntry
++		host    string
++		want    *ipn.ServeConfig
++	}{
++		{[]adapter.TailnetServeEntry{web, tcp}, serveTestHost, &ipn.ServeConfig{
++			TCP: map[uint16]*ipn.TCPPortHandler{443: {HTTPS: true}, 9443: {TCPForward: "127.0.0.1:5900"}},
++			Web: map[ipn.HostPort]*ipn.WebServerConfig{serveTestHost + ":443": {
++				Handlers: map[string]*ipn.HTTPHandler{"/": {Proxy: "http://127.0.0.1:3000"}},
++			}},
++		}},
++		{[]adapter.TailnetServeEntry{web, tcp}, "", &ipn.ServeConfig{TCP: forward, Web: map[ipn.HostPort]*ipn.WebServerConfig{}}},
++		{[]adapter.TailnetServeEntry{web}, "", nil},
++		{nil, serveTestHost, nil},
++	} {
++		if config := buildServeConfig(testCase.entries, testCase.host); !reflect.DeepEqual(config, testCase.want) {
++			t.Error("the configuration of ", testCase.entries, " under ", testCase.host, " is ", config)
++		}
++	}
++}
++
++// A shared TCP port carries the peer to the target behind it, and the app is asked about
++// the target before every single dial.
++func TestServeSharesTCPAndAsksBeforeEveryDial(t *testing.T) {
++	r := newServeRig(t, nil)
++	target := newServeTarget(r.T)
++	asked := r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeTCP})
++	r.waitServe("the port is ready", func() bool {
++		return r.statusOf(9443).State == adapter.TailnetServeReady
++	})
++	if address := r.statusOf(9443).Address; address != serveTestHost+":9443" {
++		t.Error("the address of the shared port is ", address)
++	}
++	for range 3 {
++		conn := r.connectTCP(9443)
++		if _, err := conn.Write([]byte("hello")); err != nil {
++			t.Fatal(err)
++		}
++		answer := make([]byte, len("hello"))
++		if _, err := io.ReadFull(conn, answer); err != nil {
++			t.Fatal(err)
++		}
++		if string(answer) != "hello" {
++			t.Error("the target behind the port said ", answer)
++		}
++		_ = conn.Close()
++	}
++	askedFor := asked.times()
++	if len(askedFor) != 3 {
++		t.Error("the app was asked ", len(askedFor), " times, not once per dial")
++	}
++	for _, port := range askedFor {
++		if port != target {
++			t.Error("the app was asked about port ", port, ", not the target's ", target)
++		}
++	}
++}
++
++// A refusal, or nobody to ask, reaches the peer as an ended connection: the target is
++// never dialed.
++func TestServeRefusalEndsTheConnection(t *testing.T) {
++	r := newServeRig(t, nil)
++	target := newServeTarget(r.T)
++	asked := r.share(false, adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeTCP})
++	r.waitServe("the port is ready", func() bool {
++		return r.statusOf(9443).State == adapter.TailnetServeReady
++	})
++	ended := func() {
++		r.Helper()
++		conn := r.connectTCP(9443)
++		_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++		if _, err := conn.Read(make([]byte, 1)); err == nil {
++			t.Error("the refused connection goes on")
++		}
++	}
++	ended()
++	// Nobody to ask: the same refusal, never a dial.
++	adapter.SetTailnetServeOwner(nil)
++	ended()
++	if times := asked.times(); times[len(times)-1] != target {
++		t.Error("the app was asked about ", times, ", not the target's ", target)
++	}
++}
++
++// A shared web port answers HTTPS with this Mac's name, and its certificate is there
++// before the first visitor; a refusal reaches the visitor as a 502.
++func TestServeSharesWebOverHTTPS(t *testing.T) {
++	r := newServeRig(t, testServeCert, serveTestHost)
++	target := newServeTarget(r.T)
++	asked := r.share(true, adapter.TailnetServeEntry{Port: 8443, Target: target, Mode: adapter.TailnetServeWeb})
++	r.waitServe("the port is ready", func() bool {
++		return r.statusOf(8443).State == adapter.TailnetServeReady
++	})
++	if address := r.statusOf(8443).Address; address != "https://"+serveTestHost+":8443" {
++		t.Error("the address of the shared port is ", address)
++	}
++	visit := func() *http.Response {
++		r.Helper()
++		conn := r.connectTCP(8443)
++		transport := &http.Transport{
++			DialContext: func(context.Context, string, string) (net.Conn, error) { return conn, nil },
++			TLSClientConfig: &tls.Config{
++				InsecureSkipVerify: true, ServerName: serveTestHost,
++				// The web server of Serve speaks what its certificate lets it; the
++				// test asks for the one every visitor can count on.
++				NextProtos: []string{"http/1.1"},
++			},
++		}
++		defer transport.CloseIdleConnections()
++		client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++		request, err := http.NewRequest(http.MethodGet, "https://"+serveTestHost+":8443/", nil)
++		if err != nil {
++			t.Fatal(err)
++		}
++		response, err := client.Do(request)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = io.Copy(io.Discard, response.Body)
++		return response
++	}
++	if response := visit(); response.StatusCode != http.StatusOK {
++		t.Error("the target behind the web port answered ", response.Status)
++	}
++	askedFor := asked.times()
++	if len(askedFor) == 0 || askedFor[len(askedFor)-1] != target {
++		t.Error("the app was not asked about the target ", target, ": ", askedFor)
++	}
++	// The refusal of the app reaches the visitor as a 502, and the target is not dialed.
++	askedBefore := len(asked.times())
++	asked.refuse()
++	adapter.SetTailnetServeOwner(asked.owner)
++	if response := visit(); response.StatusCode != http.StatusBadGateway {
++		t.Error("the refused web request answered ", response.Status)
++	}
++	if times := asked.times(); len(times) != askedBefore+2 {
++		t.Error("the app was not asked about both addresses: ", times[askedBefore:])
++	}
++}
++
++// openWebConn is an HTTPS connection of a visitor through a shared web port, held open
++// after its first request was answered.
++func (r *serveRig) openWebConn(port uint16) *tls.Conn {
++	r.Helper()
++	conn := tls.Client(r.connectTCP(port), &tls.Config{
++		InsecureSkipVerify: true, ServerName: serveTestHost, NextProtos: []string{"http/1.1"},
++	})
++	request, err := http.NewRequest(http.MethodGet, "https://"+serveTestHost+":"+strconv.Itoa(int(port))+"/", nil)
++	if err != nil {
++		r.Fatal(err)
++	}
++	if err = request.Write(conn); err != nil {
++		r.Fatal(err)
++	}
++	response, err := http.ReadResponse(bufio.NewReader(conn), request)
++	if err != nil {
++		r.Fatal(err)
++	}
++	_, _ = io.Copy(io.Discard, response.Body)
++	_ = response.Body.Close()
++	if response.StatusCode != http.StatusOK {
++		r.Fatal("the target behind the web port answered ", response.Status)
++	}
++	return conn
++}
++
++// When a port leaves the shared list, every connection open through it ends at once,
++// a plain one and a web one alike; a port that stays keeps its connections.
++func TestServeRemovalEndsItsConnections(t *testing.T) {
++	r := newServeRig(t, testServeCert, serveTestHost)
++	tcpTarget, webTarget := newServeTarget(r.T), newServeTarget(r.T)
++	r.share(true,
++		adapter.TailnetServeEntry{Port: 8443, Target: webTarget, Mode: adapter.TailnetServeWeb},
++		adapter.TailnetServeEntry{Port: 9443, Target: tcpTarget, Mode: adapter.TailnetServeTCP})
++	r.waitServe("both ports are ready", func() bool {
++		return r.statusOf(8443).State == adapter.TailnetServeReady && r.statusOf(9443).State == adapter.TailnetServeReady
++	})
++	web := r.openWebConn(8443)
++	conn := r.connectTCP(9443)
++	if _, err := conn.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	answer := make([]byte, len("hello"))
++	if _, err := io.ReadFull(conn, answer); err != nil {
++		t.Fatal(err)
++	}
++	// The web port leaves; the plain one stays.
++	if !adapter.SetTailnetServe([]adapter.TailnetServeEntry{{Port: 9443, Target: tcpTarget, Mode: adapter.TailnetServeTCP}}) {
++		t.Fatal("the shared list was refused")
++	}
++	r.waitServe("the web connection ended", func() bool {
++		_ = web.SetReadDeadline(time.Now().Add(20 * time.Millisecond))
++		_, err := web.Read(make([]byte, 1))
++		return err != nil && !isTimeout(err)
++	})
++	// The connection of the port that stayed is open as before.
++	if state := r.statusOf(9443).State; state != adapter.TailnetServeReady {
++		t.Error("the port that stayed is ", state)
++	}
++	_ = conn.SetReadDeadline(time.Now().Add(100 * time.Millisecond))
++	if _, err := conn.Read(make([]byte, 1)); err == nil {
++		t.Error("the kept connection said something")
++	} else if !isTimeout(err) {
++		t.Error("the connection of the port that stayed was ended: ", err)
++	}
++	_ = conn.Close()
++	_ = web.Close()
++}
++
++// The end of the endpoint takes everything away: the serve configuration, the
++// connections open through it, and the dial to the target.
++func TestServeEndTakesEverythingAway(t *testing.T) {
++	r := newServeRig(t, nil)
++	target := newServeTarget(r.T)
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeTCP})
++	r.waitServe("the port is ready", func() bool {
++		return r.statusOf(9443).State == adapter.TailnetServeReady
++	})
++	conn := r.connectTCP(9443)
++	if err := r.scope.Close(); err != nil {
++		t.Fatal(err)
++	}
++	if r.server.ExportLocalBackend().ServeConfig().Valid() {
++		t.Error("the serve configuration is still there")
++	}
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); err == nil {
++		t.Error("a connection outlived the end of the endpoint")
++	}
++	for _, status := range r.endpoint.TailnetServeStatus() {
++		if status.State != adapter.TailnetServeOff {
++			t.Error("a shared port is still ", status.State)
++		}
++	}
++}
++
++// Without a certificate name nothing is configured and the entry says it needs setup;
++// when the tailnet gives one, the entry is shared under it.
++func TestServeNeedsSetupWithoutACertName(t *testing.T) {
++	r := newServeRig(t, nil)
++	target := newServeTarget(r.T)
++	entry := adapter.TailnetServeEntry{Port: 8443, Target: target, Mode: adapter.TailnetServeWeb}
++	r.share(true, entry)
++	r.waitServe("the entry needs setup", func() bool {
++		return r.statusOf(8443).State == adapter.TailnetServeNeedsSetup
++	})
++	if r.server.ExportLocalBackend().ServeConfig().Valid() {
++		t.Error("a web entry is configured without a certificate name")
++	}
++	// The tailnet gives this Mac a certificate name: the entry is shared under it.
++	localBackend := r.server.ExportLocalBackend()
++	localBackend.ForTest().SetNetMap(&netmap.NetworkMap{
++		SelfNode: (&tailcfg.Node{
++			Addresses: []netip.Prefix{netip.MustParsePrefix(serveTestPeerIP + "/32")},
++			Name:      serveTestHost,
++		}).View(),
++		DNS: tailcfg.DNSConfig{Proxied: true, CertDomains: []string{serveTestHost}},
++	})
++	localBackend.ForTest().ConfigureCerts(testServeCert)
++	r.endpoint.wakeServe()
++	r.waitServe("the port is ready", func() bool {
++		return r.statusOf(8443).State == adapter.TailnetServeReady
++	})
++	if config := localBackend.ServeConfig(); !config.Valid() {
++		t.Error("the web entry is not configured under its certificate name")
++	} else if _, served := config.FindTCP(8443); !served {
++		t.Error("the web port is not served under its certificate name")
++	}
++}
++
++// A web entry whose certificate does not come is failed, and tried again after a while.
++func TestServeCertificateFailureIsRetried(t *testing.T) {
++	previous, previousRetry := serveGetCert, serveCertRetry
++	var asked atomic.Int64
++	serveGetCert = func(context.Context, *Endpoint, string) error {
++		asked.Add(1)
++		return errServeTestCert
++	}
++	serveCertRetry = []time.Duration{10 * time.Millisecond}
++	t.Cleanup(func() {
++		serveGetCert, serveCertRetry = previous, previousRetry
++	})
++	r := newServeRig(t, nil, serveTestHost)
++	target := newServeTarget(r.T)
++	r.share(true, adapter.TailnetServeEntry{Port: 8443, Target: target, Mode: adapter.TailnetServeWeb})
++	r.waitServe("the port failed", func() bool {
++		return r.statusOf(8443).State == adapter.TailnetServeFailed
++	})
++	r.waitServe("the certificate was tried again", func() bool {
++		return asked.Load() >= 2
++	})
++	if state := r.statusOf(8443); state.Address != "" {
++		t.Error("a failed port has an address: ", state.Address)
++	}
++}
++
++// Let's Encrypt may take minutes. What leaves the list meanwhile is closed at once, and the request ends with it.
++func TestServeRemovalNeverWaitsForACertificate(t *testing.T) {
++	previous := serveGetCert
++	ended := make(chan struct{})
++	serveGetCert = func(ctx context.Context, _ *Endpoint, _ string) error {
++		<-ctx.Done()
++		close(ended)
++		return ctx.Err()
++	}
++	t.Cleanup(func() { serveGetCert = previous })
++	r := newServeRig(t, nil, serveTestHost)
++	target := newServeTarget(r.T)
++	r.share(true, adapter.TailnetServeEntry{Port: 8443, Target: target, Mode: adapter.TailnetServeWeb},
++		adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeTCP})
++	localBackend := r.server.ExportLocalBackend()
++	r.waitServe("both are configured", func() bool { return localBackend.ServeConfig().Valid() })
++	if state := r.statusOf(8443).State; state != adapter.TailnetServeStarting {
++		t.Error("the web page without its certificate is ", state)
++	}
++	r.waitServe("the plain port is ready", func() bool { return r.statusOf(9443).State == adapter.TailnetServeReady })
++	// Before the certificate is there, a visitor would ask for one.
++	if _, served := localBackend.ServeConfig().FindTCP(8443); served {
++		t.Error("the web page is shared before its certificate is there")
++	}
++	adapter.SetTailnetServe(nil)
++	r.waitServe("nothing is configured", func() bool { return !localBackend.ServeConfig().Valid() })
++	select {
++	case <-ended:
++	case <-time.After(5 * time.Second):
++		t.Error("the certificate is still being fetched")
++	}
++}
++
++// Tailscale takes no configuration before it knows its tailnet: it is offered again when it does.
++func TestServeWaitsForTheTailnet(t *testing.T) {
++	r := newServeRig(t, nil)
++	localBackend := r.server.ExportLocalBackend()
++	known := localBackend.NetMapNoPeers()
++	localBackend.ForTest().SetNetMap(nil)
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: newServeTarget(r.T), Mode: adapter.TailnetServeTCP})
++	time.Sleep(100 * time.Millisecond)
++	if status := r.statusOf(9443); status.State != adapter.TailnetServeStarting || status.Address != "" {
++		t.Error("without a tailnet the port is ", status)
++	}
++	localBackend.ForTest().SetNetMap(known)
++	r.endpoint.wakeServe()
++	r.waitServe("the port is ready", func() bool { return r.statusOf(9443).State == adapter.TailnetServeReady })
++	if !localBackend.ServeConfig().Valid() {
++		t.Error("the port is ready and not configured")
++	}
++}
++
++// A WebSocket lives on after the web server let go of its connection: it ends with its port all the same.
++func TestServeRemovalEndsAnUpgradedConnection(t *testing.T) {
++	r := newServeRig(t, testServeCert, serveTestHost)
++	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		conn, _, err := w.(http.Hijacker).Hijack()
++		if err != nil {
++			return
++		}
++		defer conn.Close()
++		_, _ = conn.Write([]byte("HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"))
++		_, _ = io.Copy(conn, conn)
++	}))
++	t.Cleanup(server.Close)
++	target := uint16(server.Listener.Addr().(*net.TCPAddr).Port)
++	r.share(true, adapter.TailnetServeEntry{Port: 8443, Target: target, Mode: adapter.TailnetServeWeb})
++	r.waitServe("the port is ready", func() bool { return r.statusOf(8443).State == adapter.TailnetServeReady })
++	conn := tls.Client(r.connectTCP(8443), &tls.Config{InsecureSkipVerify: true, ServerName: serveTestHost, NextProtos: []string{"http/1.1"}})
++	defer conn.Close()
++	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
++	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: "+serveTestHost+"\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n"); err != nil {
++		t.Fatal(err)
++	}
++	reader := bufio.NewReader(conn)
++	response, err := http.ReadResponse(reader, nil)
++	if err != nil || response.StatusCode != http.StatusSwitchingProtocols {
++		t.Fatal("not upgraded: ", response, err)
++	}
++	echo := make([]byte, 5)
++	if _, err = io.WriteString(conn, "hello"); err != nil {
++		t.Fatal(err)
++	}
++	if _, err = io.ReadFull(reader, echo); err != nil || string(echo) != "hello" {
++		t.Fatal("no echo: ", string(echo), err)
++	}
++	adapter.SetTailnetServe(nil)
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err = reader.ReadByte(); err == nil || isTimeout(err) {
++		t.Error("the WebSocket outlived its port: ", err)
++	}
++}
++
++// Two programs may listen on one port, each on its own loopback address. Only the one the app shares is reached.
++func TestServeReachesOnlyTheProgramThatIsShared(t *testing.T) {
++	mine, err := net.Listen("tcp6", "[::1]:0")
++	if err != nil {
++		t.Skip("no IPv6 loopback: ", err)
++	}
++	defer mine.Close()
++	port := uint16(mine.Addr().(*net.TCPAddr).Port)
++	other, err := net.Listen("tcp4", "127.0.0.1:"+strconv.Itoa(int(port)))
++	if err != nil {
++		t.Skip("the port is taken: ", err)
++	}
++	defer other.Close()
++	var reached atomic.Int64
++	go func() {
++		for {
++			conn, err := other.Accept()
++			if err != nil {
++				return
++			}
++			reached.Add(1)
++			_ = conn.Close()
++		}
++	}()
++	go func() {
++		conn, err := mine.Accept()
++		if err != nil {
++			return
++		}
++		_, _ = conn.Write([]byte("mine!"))
++		_ = conn.Close()
++	}()
++	r := newServeRig(t, nil)
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: port, Mode: adapter.TailnetServeTCP})
++	adapter.SetTailnetServeOwner(func(target netip.AddrPort) bool { return target.Addr().Is6() })
++	r.waitServe("the port is ready", func() bool { return r.statusOf(9443).State == adapter.TailnetServeReady })
++	conn := r.connectTCP(9443)
++	defer conn.Close()
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	said := make([]byte, 5)
++	if _, err := io.ReadFull(conn, said); err != nil || string(said) != "mine!" {
++		t.Error("the shared program was not reached: ", string(said), err)
++	}
++	if reached.Load() != 0 {
++		t.Error("a program that is not shared was reached")
++	}
++}
++
++// A port may come back as something else in one step. Tailscale refuses that while the old one stands.
++func TestServeAPortThatChangesItsKind(t *testing.T) {
++	r := newServeRig(t, testServeCert, serveTestHost)
++	target := newServeTarget(r.T)
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeTCP})
++	r.waitServe("the plain port is ready", func() bool { return r.statusOf(9443).State == adapter.TailnetServeReady })
++	conn := r.connectTCP(9443)
++	defer conn.Close()
++	if _, err := conn.Write([]byte("hello")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := io.ReadFull(conn, make([]byte, 5)); err != nil {
++		t.Fatal(err)
++	}
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: target, Mode: adapter.TailnetServeWeb})
++	r.waitServe("the web page is ready", func() bool {
++		return r.statusOf(9443).Address == "https://"+serveTestHost+":9443"
++	})
++	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
++	if _, err := conn.Read(make([]byte, 1)); err == nil || isTimeout(err) {
++		t.Error("the plain connection outlived its port: ", err)
++	}
++	_ = r.openWebConn(9443).Close()
++}
++
++// Tailscale drops its configuration by itself when it changes identity. What is listed is shared again.
++func TestServeSharesAgainWhatTailscaleDropped(t *testing.T) {
++	r := newServeRig(t, nil)
++	r.share(true, adapter.TailnetServeEntry{Port: 9443, Target: newServeTarget(r.T), Mode: adapter.TailnetServeTCP})
++	r.waitServe("the port is ready", func() bool { return r.statusOf(9443).State == adapter.TailnetServeReady })
++	localBackend := r.server.ExportLocalBackend()
++	if err := localBackend.SetServeConfig(nil, ""); err != nil {
++		t.Fatal(err)
++	}
++	r.endpoint.wakeServe()
++	r.waitServe("it is configured again", func() bool { return localBackend.ServeConfig().Valid() })
++}

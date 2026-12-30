@@ -18,6 +18,7 @@ struct MenuBarPanel: View {
         VStack(alignment: .leading, spacing: 0) {
             header(v)
             if v.phase == .on && model.setup.prefs.stats { PanelLive().padding(.top, 12) }
+            if let send = FilesControl.shared.board.running { section { FileSendLine(send: send) { FilesControl.shared.cancelSend() } } }
             if let e = v.error { Text(e).font(.caption).foregroundStyle(Ink.failedText).fixedSize(horizontal: false, vertical: true).padding(.top, 8) }
             if model.signedIn {
                 // Choosing a route for an app comes after the disclosure, like everywhere else.
@@ -133,7 +134,7 @@ struct MenuBarPanel: View {
 
     private func title(_ v: VpnState) -> String {
         switch v.phase {
-        case .on: v.runState.protection(blocked: Set(v.blocked.keys)).map { $0 ? "Protected" : "Connected" } ?? "Connected"
+        case .on: v.runState.protection(blocked: Set(v.blocked.keys), tailscale: TailscaleStatus(model.vpn.tsStatus?.state)) == true ? "Protected" : "Connected"
         case .connecting: "Connecting"
         case .paused: "Paused"
         case .off: RunState.OffStatus(error: v.error).title

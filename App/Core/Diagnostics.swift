@@ -31,6 +31,11 @@ nonisolated struct DiagnosticsReport: Equatable, Sendable {
     var sites = Diagnostics.Sites()
     /// How many local DNS rules the setup holds, never their names or servers. No line while there are none.
     var localRules = 0
+    /// The filter and sign-in lines, then one per route: fixed words and counts (`Diagnostics.routeLines`).
+    var settings: [String] = []
+    var routes: [String] = []
+    /// The last connect nobody asked for that failed.
+    var restart: Diagnostics.Failure?
 
     func text(now: Date, names: (String) -> String?) -> String {
         func flag(_ requested: Bool, _ applied: Bool?) -> String {
@@ -56,10 +61,12 @@ nonisolated struct DiagnosticsReport: Equatable, Sendable {
         ]
         if localRules > 0 { lines.append("Local DNS rules: \(localRules)") }
         if let home { lines.append("Home network: \(home)") }
+        lines += settings
+        if let a = restart { lines.append("Automatic restart failed (\(ago(a.at))): \(a.kind)") }
         if let f = failure { lines.append("Last failure (\(ago(f.at))): \(f.kind), \(f.facts)") }
         if let s = stop { lines.append("Tunnel last stopped on its own (\(ago(s.at))): \(s.facts)") }
         if let r = rejection { lines.append("Engine refused a setup (\(ago(r.at))): \(r.text)") }
-        return lines.joined(separator: "\n")
+        return (lines + routes).joined(separator: "\n")
     }
 }
 
@@ -86,6 +93,25 @@ nonisolated enum Diagnostics {
     /// The local DNS rules in use, counted: their endings and servers stay out of a report.
     static func localRules(_ setup: Setup) -> Int { setup.prefs.dnsRules.count }
 
+    static func routeKind(_ route: Route) -> String? {
+        if route.tsExit != nil { return "tailscale" }
+        if route.nbExit != nil { return "netbird" }
+        return route.imported ? nil : route.loc.provider
+    }
+
+    static func homeKinds(_ setup: Setup) -> [String] {
+        [setup.home.tailscale ? "Tailscale" : nil, setup.home.wg != nil ? "WireGuard" : nil,
+         setup.netbird ? "NetBird" : nil].compactMap { $0 }
+    }
+
+    static func netbirdValues(_ setup: Setup) -> [String] {
+        let h = setup.home
+        return [h.nbManagementUrl, h.nbManagementUrl.flatMap { URLComponents(string: $0)?.host },
+                h.nbSetupKey, h.nbPrivateKey, h.nbAccount, h.nbHost, h.nbSignInHost, h.nbSignInApp, h.nbFilter, h.nbSuffixAllowed]
+            .compactMap { $0 } + h.nbDns.flatMap { [$0.names] + $0.servers.map(\.addr) }
+            + setup.routes.flatMap { [$0.nbExit, $0.nbName].compactMap { $0 } }
+    }
+
     struct Rejection: Equatable, Sendable {
         var at: Date
         /// Already cleaned.
@@ -99,7 +125,90 @@ nonisolated enum Diagnostics {
         var facts: String
     }
 
+    /// What the running connection says about its routes, by route id.
+    struct Live: Equatable, Sendable {
+        var on = false
+        var blocked: Set<String> = [], signIn: Set<String> = [], silent: Set<String> = [], dropping: Set<String> = []
+        var trouble: [String: RouteHealth.ExitTrouble] = [:]
+        /// Routes whose last exit check saw an address, and those it got none for.
+        var seen: Set<String> = [], failed: Set<String> = []
+    }
+
+    static func status(_ id: String, used: Bool, _ live: Live) -> String {
+        if live.on, used, live.blocked.contains(id) { return "no tunnel" }
+        if live.silent.contains(id) { return "not answering" }
+        if live.dropping.contains(id) { return "dropping" }
+        if !used { return "unused" }
+        if !live.on { return "active" }
+        return switch live.trouble[id] {
+        case .gone: "withdrawn"
+        case .offline: "offline"
+        case .signedOut: "needs sign-in"
+        case .unavailable: "no tunnel"
+        case nil: live.seen.contains(id) ? "address seen" : live.failed.contains(id) ? "last check failed" : "unchecked"
+        }
+    }
+
+    /// Who carries a route, in words unbraid wrote itself: never its name.
+    private static func kind(_ r: Route) -> String {
+        if r.wg != nil { return "Own WireGuard" }
+        if r.ovpn != nil { return "Own OpenVPN" }
+        if r.ss != nil { return "Own Shadowsocks" }
+        if r.socks5 != nil { return "Own SOCKS5" }
+        if r.tsExit != nil { return "Tailscale exit" }
+        if r.nbExit != nil { return "NetBird exit" }
+        if r.loc.provider == "nord" {
+            return "NordVPN " + (["wireguard_udp": "NordLynx", "openvpn_udp": "OpenVPN UDP", "openvpn_tcp": "OpenVPN TCP"][Nord.tech(r.loc)] ?? "unknown protocol")
+        }
+        return Providers.get(r.loc.provider)?.name ?? "Other provider"
+    }
+
+    static func routeLines(_ s: Setup, _ live: Live) -> [String] {
+        let used = Set(s.activeRoutes.map(\.id)), sites = WebsiteRules.applied(s).values
+        func carried(_ id: String) -> String {
+            let apps = s.apps.values.count { $0 == id }, pages = sites.count { $0 == id }
+            return (id == s.defaultRoute ? "the rest of the apps" : "\(apps) app\(apps == 1 ? "" : "s")")
+                + (pages == 0 ? "" : ", \(pages) website\(pages == 1 ? "" : "s")")
+        }
+        let number = s.routes.firstIndex { $0.id == s.defaultRoute }.map { "#\($0 + 1)" }
+        var lines = ["Routes (default: \(s.defaultRoute == DIRECT ? "Direct" : number ?? "none"))"]
+        lines += s.routes.enumerated().map { n, r in "\(n + 1). \(kind(r)), \(status(r.id, used: used.contains(r.id), live)), \(carried(r.id))" }
+        for (id, name) in [(DIRECT, "Direct"), (BLOCK, "Block")] where s.defaultRoute == id || s.apps.values.contains(id) || sites.contains(id) {
+            lines.append("- \(name), \(carried(id))")
+        }
+        return lines
+    }
+
+    static func filterLine(_ s: Setup) -> String {
+        let filter = s.prefs.effectiveFilter
+        guard let id = filter.id else { return "Protection filter: off" }
+        let kind = id == "own" ? "own server" : id == "nextdns" ? "personal profile" : "public resolver"
+        func on(_ b: Bool) -> String { b ? "on" : "off" }
+        let direct = filter.server != nil && filter.direct
+        let apps = s.apps.count { $0.value == DIRECT && filter.through($0.key) }
+        let sites = WebsiteRules.applied(s).values.contains(DIRECT)
+            ? ", Direct websites \(on(filter.server != nil && (filter.direct || filter.directApps)))" : ""
+        return "Protection filter: \(kind) (VPN routes \(on(filter.routes)), Direct default \(on(s.defaultRoute == DIRECT && direct)), filtered Direct apps: \(apps)\(sites))"
+    }
+
+    static func tunnelLine(_ s: Setup, _ live: Live) -> String {
+        let ids = Set(s.routes.map(\.id))
+        let signIn = live.signIn.union(live.trouble.filter { $0.value == .signedOut }.keys)
+        return "Routes without a tunnel: \(live.blocked.intersection(ids).count), needing sign-in: \(signIn.intersection(ids).count)"
+    }
+
+    /// The connects nobody asks for.
+    enum Restart: String { case resume = "resume after a pause", update = "reconnect after an update" }
+
+    static func noteRestart(_ why: Restart, at: Date = .now) {
+        let f = Failure(at: at, kind: why.rawValue, facts: "")
+        lock.withLock { restart = f }
+    }
+
+    static var lastRestart: Failure? { lock.withLock { restart } }
+
     private static let lock = NSLock()
+    nonisolated(unsafe) private static var restart: Failure?
     nonisolated(unsafe) private static var rejection: Rejection?
     nonisolated(unsafe) private static var failure: Failure?
     nonisolated(unsafe) private static var stop: Failure?
@@ -167,7 +276,7 @@ nonisolated enum Diagnostics {
         "direct", "block", "local", "resolve", "reject", "hijack-dns", "predefined", "ignore", "sniff", "route", "logical",
         "udp", "tcp", "icmp", "dns", "tun", "mixed", "fake", "fakeip", "probe", "gvisor", "system", "warn", "info", "error",
         "wireguard", "tailscale", "openvpn", "openvpn-client", "shadowsocks", "client", "server", "subject", "tls_auth",
-        "tls_crypt", "ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6", "AAAA", "HTTPS", "SVCB", "NOERROR", "NXDOMAIN",
+        "tls_crypt", "tls_crypt_v2", "ipv4_only", "ipv6_only", "prefer_ipv4", "prefer_ipv6", "AAAA", "HTTPS", "SVCB", "NOERROR", "NXDOMAIN",
         "home-ts", "home-wg", "dns-tailnet", "cache.db", "unbraid",
     ]
 

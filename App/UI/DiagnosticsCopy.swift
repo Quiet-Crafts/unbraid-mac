@@ -13,7 +13,7 @@ extension DiagnosticsReport {
         var providers: [String] = []
         var imported = 0
         for r in s.activeRoutes {
-            if r.tsExit != nil { providers.append("tailscale") } else if r.imported { imported += 1 } else { providers.append(r.loc.provider) }
+            if let kind = Diagnostics.routeKind(r) { providers.append(kind) } else { imported += 1 }
         }
         let ext: String = switch t.ext {
         case .unknown: "unknown"
@@ -25,7 +25,44 @@ extension DiagnosticsReport {
         }
         // The extension's XPC service is named after its build, so an answer means this build's extension runs.
         let answers = await EngineLink.call(timeout: 3) { $0.revisions(reply: $1) } != nil
-        let home = [s.home.tailscale ? "Tailscale" : nil, s.home.wg != nil ? "WireGuard" : nil].compactMap { $0 }.joined(separator: " & ")
+        let home = Diagnostics.homeKinds(s).joined(separator: " & ")
+        let values = Diagnostics.netbirdValues(s) + (m.vpn.running.map(Diagnostics.netbirdValues) ?? [])
+        var rejection = Diagnostics.lastRejection
+        if !values.isEmpty, let text = rejection?.text { rejection?.text = Diagnostics.clean(text, values: values) }
+        // The routes as the engine runs them, when it does.
+        let shown = m.vpn.running ?? s, v = m.vpn.state, checks = ExitCheck.shared
+        var live = Diagnostics.Live()
+        live.on = v.phase == .on
+        live.blocked = Set(v.blocked.keys)
+        live.signIn = m.vpn.needingSignIn
+        live.silent = Set(v.silent)
+        live.dropping = Set(v.dropping)
+        live.seen = Set(checks.state.answers.keys)
+        if checks.state.attempts > 0, !checks.checking { live.failed = Set(checks.state.routes.keys).subtracting(live.seen) }
+        let nodes = v.tsExitNodes.map(\.exitDevice)
+        for r in shown.routes {
+            guard let ip = r.tsExit else { continue }
+            live.trouble[r.id] = RouteHealth.exitTrouble(ip: ip, name: r.tsName, status: TailscaleStatus(v.tsState), nodes: nodes,
+                                                         listed: m.vpn.tsDevices != nil)
+        }
+        var explainedNetbird: Set<String> = []
+        if live.on, Setup.netbirdSupported, let running = m.vpn.running {
+            for r in running.routes {
+                // Use the same fixed state words as for Tailscale. No name from NetBird goes into the report.
+                switch NbPicker.warning(r, home: running.home, status: v.runState.netbird) {
+                case .signedOut, .refused: live.trouble[r.id] = .signedOut
+                case .unreachable: live.trouble[r.id] = .offline("")
+                case .gone: live.trouble[r.id] = .gone("")
+                case nil: continue
+                }
+                explainedNetbird.insert(r.id)
+            }
+        }
+        // The known reason takes precedence over the generic route status. Keep the actual blocked count for the summary.
+        var routeLive = live
+        routeLive.blocked.subtract(explainedNetbird)
+        routeLive.silent.subtract(explainedNetbird)
+        routeLive.dropping.subtract(explainedNetbird)
         return DiagnosticsReport(
             app: "\(info?["CFBundleShortVersionString"] as? String ?? "?") (\(info?["CFBundleVersion"] as? String ?? "?"))",
             system: "macOS \(ProcessInfo.processInfo.operatingSystemVersionString)",
@@ -34,11 +71,17 @@ extension DiagnosticsReport {
             onDemand: s.prefs.alwaysOn, onDemandApplied: t.profile?.onDemand, onDemandUnavailable: t.onDemandUnavailable,
             providers: providers, imported: imported, home: home.isEmpty ? nil : home,
             runningDiffers: m.vpn.running.map { $0 != s },
-            failure: Diagnostics.lastFailure, stop: Diagnostics.lastStop, rejection: Diagnostics.lastRejection,
-            sites: Diagnostics.Sites(s), localRules: Diagnostics.localRules(s))
+            failure: Diagnostics.lastFailure, stop: Diagnostics.lastStop, rejection: rejection,
+            sites: Diagnostics.Sites(s), localRules: Diagnostics.localRules(s),
+            settings: [Diagnostics.filterLine(shown), Diagnostics.tunnelLine(shown, live)], routes: Diagnostics.routeLines(shown, routeLive),
+            restart: Diagnostics.lastRestart)
     }
 
-    static func providerName(_ id: String) -> String? { id == "tailscale" ? "Tailscale exit node" : Providers.get(id)?.name }
+    static func providerName(_ id: String) -> String? {
+        if id == "tailscale" { return "Tailscale exit node" }
+        if id == "netbird" { return "NetBird exit" }
+        return Providers.get(id)?.name
+    }
 }
 
 /// Shows the report, then copies it on request: nothing leaves the Mac unless the user pastes it somewhere.

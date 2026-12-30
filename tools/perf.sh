@@ -12,7 +12,7 @@
 #                                     Test (apps, websites, route, direct, blocked, traffic, activity, speed), the same six
 #                                     without Direct and Blocked at the smallest window, 770x564 (min-apps, min-websites,
 #                                     min-route, min-traffic, min-activity, min-speed), the location picker (picker), Add
-#                                     Website (add-website), Websites with none (empty-websites), the menu bar panel (panel) and
+#                                     Website (add-website), Import List (import-list, import-list-empty), Websites with none (empty-websites), the menu bar panel (panel) and
 #                                     every Settings pane (settings-general, -providers, -home, -tailscale, -protection,
 #                                     -statistics, -about, and -about-update with a newer release found), the update
 #                                     notice and the one-time update question (update-notice, update-ask), the

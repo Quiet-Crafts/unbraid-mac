@@ -68,7 +68,7 @@ nonisolated struct ViaField {
     static func entryLabel(_ entry: Route, setup: Setup, excluding exitID: String?) -> String {
         let label = setup.label(entry.id)
         let matches = setup.routes.filter {
-            $0.id != entry.id && $0.id != exitID && $0.via == nil && $0.tsExit == nil && setup.label($0.id) == label
+            $0.id != entry.id && $0.id != exitID && $0.via == nil && !$0.meshExit && setup.label($0.id) == label
         }
         guard !matches.isEmpty else { return label }
         let qualified = "\(label) · \(entry.source)"
@@ -78,14 +78,14 @@ nonisolated struct ViaField {
     static func problem(_ choice: ViaChoice, setup: Setup, pending: Route?) -> String? {
         guard var pending, setup.route(pending.id) != nil else { return nil }
         (pending.via, pending.viaNative) = (choice.entry, choice.native)
-        return setup.viaProblem(pending)
+        return setup.viaProblemReplacing(pending)
     }
 }
 
 private func placeOnly(_ r: Route, _ live: [String: Server], tcp: [String], shadowsocks: Bool = false) -> String {
     if let own = r.ownPlace { return own }
     let nord = r.loc.provider == "nord"
-    let city = r.loc.pinned?.name ?? r.loc.city ?? live[r.id]?.city.nilIfEmpty ?? "Fastest"
+    let city = r.loc.pinName ?? r.loc.city ?? live[r.id]?.city.nilIfEmpty ?? "Fastest"
     let country = r.customName != nil && r.loc.country != city ? r.loc.country : nil
     let tech: String? = nord ? ["openvpn_udp": "OpenVPN", "openvpn_tcp": "OpenVPN TCP"][Nord.tech(r.loc)] : AutoProtocol.label(r, onTcp: tcp, running: live[r.id] != nil)
     return [r.source, nord ? nordGroups.first { $0.key != nil && $0.key == r.loc.group }?.label : nil, country, city, tech, shadowsocks ? "through Shadowsocks" : nil].compactMap { $0 }.joined(separator: " · ")
@@ -139,10 +139,14 @@ nonisolated struct DefaultRouteAppCount: Equatable {
 nonisolated enum HomeNetwork: Equatable {
     case tailscale(subnets: [String], domain: String?)
     case wireGuard(host: String, networks: [String])
+    case netbird(NbPicker.HomeRow)
 }
 
+/// The home card's second line. It never says "from every app": one left outside unbraid doesn't use these networks.
+func homeSubtitle(rows: Int) -> String? { rows == 2 ? "Tailscale and WireGuard" : nil }
+
 /// A WireGuard home has its own private networks, even when Tailscale is also on.
-func homeRows(home: Home) -> [HomeNetwork] {
+func homeRows(home: Home, netbird: NbPicker.HomeRow? = nil) -> [HomeNetwork] {
     var rows: [HomeNetwork] = []
     if home.tailscale {
         let domain = Compiler.tsSuffix(Compiler.trustedStoredSuffix(home))
@@ -151,6 +155,7 @@ func homeRows(home: Home) -> [HomeNetwork] {
     if let peer = home.wg {
         rows.append(.wireGuard(host: peer.endpointHost, networks: Compiler.homeCidrs(peer)))
     }
+    if let netbird { rows.append(.netbird(netbird)) }
     return rows
 }
 

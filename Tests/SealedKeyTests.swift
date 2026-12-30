@@ -4,6 +4,98 @@ import XCTest
 
 /// Where the app's sealing key comes from, in release and in development builds.
 final class SealedKeyTests: XCTestCase {
+    func testSharingFollowsOnlySuccessfulStopsForOneUser() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256), vault = Sealed(dir: dir, key: { key })
+        let other = "abcd1234"
+        var stops = 0
+        func select(_ id: String) -> Bool { vault.prepareSharing(501, account: id) { stops += 1 } }
+        XCTAssertTrue(select(""))
+        XCTAssertFalse(vault.prepareSharing(501, account: other) { throw Fail("fixture") })
+        XCTAssertNil(try vault.open("sharing-501"))
+        XCTAssertTrue(select(other))
+        XCTAssertTrue(select(other))
+        XCTAssertEqual(stops, 1)
+        XCTAssertTrue(vault.prepareSharing(502, account: "") { XCTFail() })
+        try vault.removeSharing(501, account: "") { XCTFail() }
+        XCTAssertTrue(select(other))
+        XCTAssertEqual(stops, 1)
+        try vault.removeSharing(501, account: other) {}
+        XCTAssertNil(try vault.open("sharing-501"))
+        XCTAssertTrue(select(other))
+        XCTAssertTrue(select(""))
+        XCTAssertEqual(stops, 3)
+        try vault.removeSharing(501, account: nil) {}
+        XCTAssertNil(try vault.open("sharing-501"))
+        XCTAssertFalse(Sealed(dir: dir, key: { nil }).prepareSharing(501, account: other) {})
+    }
+
+    func testADamagedSharingRecordNeverHoldsUpAnErase() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256), vault = Sealed(dir: dir, key: { key })
+        XCTAssertTrue(vault.prepareSharing(501, account: "abcd1234") {})
+        try Data("damaged".utf8).write(to: dir.appending(path: "sharing-501"))
+        var stops = 0
+        try vault.removeSharing(501, account: "") { stops += 1 }
+        XCTAssertEqual(stops, 1)
+        XCTAssertNil(try vault.open("sharing-501"))
+    }
+
+    func testAnErasedIdentityGetsNewCallbacksOnlyWithTheNextTailscale() {
+        XCTAssertFalse(TailscaleIdentity.needsNewCallbacks(current: "", retired: true, next: nil), "nothing reads the state")
+        XCTAssertTrue(TailscaleIdentity.needsNewCallbacks(current: "", retired: true, next: ""), "the same account signs in again")
+        XCTAssertFalse(TailscaleIdentity.needsNewCallbacks(current: "", retired: false, next: ""))
+        XCTAssertFalse(TailscaleIdentity.needsNewCallbacks(current: "a1", retired: false, next: nil))
+        XCTAssertTrue(TailscaleIdentity.needsNewCallbacks(current: "a1", retired: false, next: "a2"))
+        XCTAssertTrue(TailscaleIdentity.needsNewCallbacks(current: nil, retired: false, next: nil))
+    }
+
+    func testLateStateWriteOnlyReachesItsOwnAccount() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256), vault = Sealed(dir: dir, key: { key })
+        let old = TailscaleIdentity.Record(owner: 501, account: "")
+        let new = TailscaleIdentity.Record(owner: 501, account: "abcd1234")
+        XCTAssertTrue(old.write(Data([1]), in: vault))
+        XCTAssertNil(try new.read(vault))
+        XCTAssertTrue(new.write(Data([2]), in: vault))
+        XCTAssertTrue(old.write(Data([3]), in: vault))
+        XCTAssertEqual(try new.read(vault), Data([2]))
+        XCTAssertTrue(new.write(nil, in: vault))
+        XCTAssertEqual(try old.read(vault), Data([3]))
+    }
+
+    func testRemovingOneOrAllAccountsNeverCrossesUsers() throws {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256), vault = Sealed(dir: dir, key: { key })
+        let names = ["tailscale-501", "tailscale-501-abcd1234", "tailscale-501-abcd1235", "tailscale-5010", "tailscale-5010-abcd1234"]
+        for name in names { XCTAssertTrue(vault.write(name, Data(name.utf8))) }
+        for account in ["abcd1234", nil] {
+            for name in names where ConfigVet.matchesState(name, uid: 501, account: account) { XCTAssertTrue(vault.write(name, nil)) }
+            for (i, name) in names.enumerated() {
+                let kept = i >= 3 || (account != nil && i != 1)
+                XCTAssertEqual(try vault.open(name), kept ? Data(name.utf8) : nil)
+            }
+        }
+    }
+
+    /// An Off with nothing saved is done, also asked twice (an app that quit before it heard the answer asks again): on
+    /// real files, where removing one that isn't there is an error.
+    func testAnOffWithNothingSavedIsDone() {
+        let dir = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let key = SymmetricKey(size: .bits256), vault = Sealed(dir: dir, key: { key })
+        let choices = Taildrop.Choices(read: { try vault.open($0) }, write: { vault.write($0, $1) })
+        XCTAssertEqual(choices.off(501, at: 1, close: {}, delete: {}), true, "Never on")
+        XCTAssertTrue(choices.turnOn(501, at: 2))
+        XCTAssertEqual(choices.off(501, at: 3, close: {}, delete: {}), true)
+        XCTAssertEqual(choices.off(501, at: 4, close: {}, delete: {}), true, "Asked again")
+        XCTAssertFalse(choices.isOn(501))
+    }
+
     private let planted = SymmetricKey(size: .bits256)
     private let own = SymmetricKey(size: .bits256)
 

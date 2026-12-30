@@ -7,6 +7,7 @@ private enum Choice: Hashable {
     /// A proxy server, by its keychain item (`Setup.proxyServers`, or one just added here).
     case proxy(String)
     case ts(ip: String, name: String)
+    case nb(id: String, name: String)
 }
 
 /// Double VPN and Onion only run over OpenVPN: UDP unless TCP was chosen. A provider with a protocol choice (`Provider.protocols`)
@@ -36,6 +37,7 @@ struct PickerSheet: View {
 
     private let model = AppModel.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.undoManager) private var undo
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.addProvider) private var addProvider
     @Environment(\.openSettings) private var openSettings
@@ -53,10 +55,10 @@ struct PickerSheet: View {
     /// only on "Use". Closing the sheet any other way leaves nothing behind.
     @State private var addedProxy: PendingProxy?
     @State private var addingProxy = false
-    /// Why "Use" couldn't save the added proxy's password.
-    @State private var proxyError: String?
-    /// Countries offering the chosen Nord server type; nil while unknown.
-    @State private var allowed: Set<String>?
+    /// Why "Use" couldn't save the choice.
+    @State private var choiceError: String?
+    @State private var groupResult: (lookup: Nord.PickerLookup, places: NordApi.GroupPlaces?)?
+    @State private var retryGroup = 0
     @State private var timedOut = false
     /// Provider blocking chosen for this route in the sheet (nil = untouched; then nil = as set in Settings), applied on "Use".
     @State private var filterChoice: Bool??
@@ -76,10 +78,13 @@ struct PickerSheet: View {
         let m = AppModel.shared
         let s = m.setup
         let route = s.route(target)
-        let current = route.flatMap { $0.imported ? nil : $0.loc }
+        let current = route.flatMap { $0.imported ? nil : Nord.pickerOpening($0.loc) }
+        let exitTarget = NbPicker.routeID(target, in: s)
+        let nbRoute = Setup.netbirdSupported ? s.route(exitTarget) : nil
+        let nbChoice = nbRoute.flatMap { r in r.nbExit.map { Choice.nb(id: $0, name: NbPicker.name(r, id: $0)) } }
         let signed = Providers.all.filter { m.accounts[$0.id] != nil }
         // A route that already uses a Tailscale exit or a saved server opens on "My Servers".
-        _mine = State(initialValue: route?.imported == true || signed.isEmpty && (s.tailscale || !s.servers.isEmpty || !s.proxyServers.isEmpty))
+        _mine = State(initialValue: route?.imported == true || nbChoice != nil || signed.isEmpty && (s.tailscale || !s.servers.isEmpty || !s.proxyServers.isEmpty || Setup.netbirdSupported && s.home.netbirdReady))
         _viaChoice = State(initialValue: ViaChoice(entry: route?.via, native: route?.viaNative ?? false))
         _groupChoice = State(initialValue: current?.group)
         if let current, m.protonSetup(current.provider) != nil {
@@ -89,7 +94,9 @@ struct PickerSheet: View {
         // Preselect the current place with the protocol the rows will carry, so its row is highlighted.
         var l = current.flatMap { stale($0) ? nil : $0 }
         if let place = l { l?.proto = effectiveProtocol(place.provider, group: place.group, choice: place.proto) }
-        _selection = State(initialValue: l.map(Choice.loc) ?? route.flatMap { r in r.own.map(Choice.own) ?? r.socks5.map { Choice.proxy($0.item) } ?? r.tsExit.map { Choice.ts(ip: $0, name: r.tsName ?? $0) } })
+        let exit = Automation.exitRoutes(in: s).first { $0.id == exitTarget }
+        _selection = State(initialValue: nbChoice ?? l.map(Choice.loc) ?? route.flatMap { r in r.own.map(Choice.own) ?? r.socks5.map { Choice.proxy($0.item) } }
+            ?? exit.flatMap { r in r.tsExit.map { Choice.ts(ip: $0, name: r.tsName ?? $0) } })
     }
 
     // MARK: Derived
@@ -103,6 +110,22 @@ struct PickerSheet: View {
     }
     private var group: String? { provider?.id == "nord" ? groupChoice : nil }
     private var proto: String? { effectiveProtocol(provider?.id, group: group, choice: protocolChoice) }
+    private var specialty: Nord.GroupKey? {
+        guard provider?.id == "nord", let g = group, g != "legacy_standard" else { return nil }
+        return Nord.groupKey(g, protocol: proto)
+    }
+    private var dedicatedAccount: String? { specialty?.group == Nord.dedicatedIp ? model.accounts["nord"] : nil }
+    private var nordAccountIdentity: String? { model.accounts["nord"].map(Running.fingerprint) }
+    private var groupLookup: Nord.PickerLookup? {
+        specialty.map { Nord.PickerLookup($0, retry: retryGroup, account: nordAccountIdentity) }
+    }
+    private var allowed: NordApi.GroupPlaces? { groupResult?.lookup == groupLookup ? groupResult?.places : nil }
+    private var groupFailed: Bool { groupResult != nil && groupResult?.lookup == groupLookup && allowed == nil }
+    private var groupLabel: String { nordGroups.first { $0.key == group }?.label ?? "Other" }
+    private var savedPins: [Location]? {
+        guard groupFailed, group == "legacy_p2p" else { return nil }
+        return Nord.savedP2pPins(model.setup, protocol: proto).filter { hit($0.label) }
+    }
     private var protonSetup: ProtonSetup? { provider.flatMap { model.protonSetup($0.id) } }
     private var protonAccount: KeyAccount? {
         guard let plan = provider as? any ProtonPlan, protonSetup != nil, let blob = model.accounts[plan.id] else { return nil }
@@ -128,11 +151,23 @@ struct PickerSheet: View {
     }
 
     private var selectionIsBrowsable: Bool {
-        guard !mine, protonSetup != nil, let selectedLocation else { return true }
+        if case .nb(let id, _) = selection {
+            return NbPicker.canPick(id, home: model.setup.home, status: model.netbirdPresentationStatus)
+        }
+        guard !mine, let selectedLocation else { return true }
+        if selectedLocation.provider == "nord" {
+            guard Nord.pickerSelection(selectedLocation, group: group) != nil else { return false }
+            if group == Nord.dedicatedIp { return Nord.matchesNordGroup(selectedLocation, group, allowed) }
+        }
+        guard protonSetup != nil else { return true }
         return !catalog.isEmpty && protonSourceText?.canSelect(selectedLocation) == true
     }
-    /// Specialty groups exist in a few countries only: list just those.
-    private var countries: [Country] { allowed.map { a in catalog.filter { a.contains($0.code) } } ?? catalog }
+    private var exitSelected: Bool { switch selection { case .ts, .nb: true; default: false } }
+    /// Specialty groups exist in a few countries and cities only: list just those.
+    private var countries: [Country] {
+        if specialty != nil { return allowed?.countries(catalog) ?? [] }
+        return catalog
+    }
     private var hasLoad: Bool { provider?.hasLoad == true }
     private var q: String { query.trimmingCharacters(in: .whitespaces) }
     private var selectedLocation: Location? { if case .loc(let l) = selection { l } else { nil } }
@@ -153,6 +188,7 @@ struct PickerSheet: View {
     // MARK: Body
 
     var body: some View {
+        let lookup = groupLookup, account = dedicatedAccount
         SheetFrame(title: title, subtitle: subtitle, width: SheetWidth.browser) {
             sourceRow
             if !mine {
@@ -173,29 +209,44 @@ struct PickerSheet: View {
             if mine { searchRow }
             if route != nil { viaRow }
             Divider()
-            content
+            content.id(lookup)
         } status: {
             status
         } actions: {
             Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(applying)
             Button(existingRoute != nil ? "Show \(picked ?? "…")" : "Use \(picked ?? "…")") { apply() }
-                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || viaField.problem != nil || !selectionIsBrowsable)
+                .contentButton(prominent: true).keyboardShortcut(.defaultAction).disabled(picked == nil || applying || !exitSelected && viaField.problem != nil || !selectionIsBrowsable)
         }
         .frame(height: 620)
-        .task(id: "\(provider?.id ?? "")\(group ?? "")") {
-            allowed = nil
-            if provider?.id == "nord", let g = group {
-                let countries = await model.nordGroupCountries(g)
-                // A lookup cancelled by a newer group comes back nil; it must not overwrite the newer filter.
-                guard !Task.isCancelled else { return }
-                allowed = countries
+        .onChange(of: nordAccountIdentity) {
+            if selectedLocation?.group == Nord.dedicatedIp { selection = nil }
+        }
+        .task(id: lookup) {
+            guard let lookup else { groupResult = nil; return }
+            let places: NordApi.GroupPlaces?
+            if lookup.key.group == Nord.dedicatedIp {
+                if let account {
+                    places = try? await Nord.dedicatedPlaces(account, protocol: lookup.key.tech)
+                } else {
+                    places = nil
+                }
+            } else {
+                places = await model.nordGroupPlaces(lookup.key)
             }
+            guard !Task.isCancelled, lookup == groupLookup else { return }
+            groupResult = (lookup, places)
         }
         .task(id: "\(provider?.id ?? "")\(catalog.isEmpty)\(protonSourceText?.title ?? "")") { await load() }
         .protonSignInSheet($protonFlow)
         // After saving, the new server is selected, so "Use [Name]" applies it.
         .sheet(isPresented: $addingProxy) { ProxySheet { addedProxy = $0; selection = .proxy($0.profile.item); return nil } }
-        .onChange(of: selection) { proxyError = nil }
+        .onChange(of: selection) { choiceError = nil }
+        .onChange(of: viaChoice) { choiceError = nil }
+        .onChange(of: choiceError) { _, error in
+            if Setup.netbirdSupported, case .nb = selection, let error {
+                AccessibilityNotification.Announcement(error).post()
+            }
+        }
         // Asked here while the picker is open: the main window can't show an alert behind this sheet, and Use waits for it.
         .limitAlert(shown: true)
     }
@@ -235,9 +286,10 @@ struct PickerSheet: View {
 
     private var subtitle: String {
         if route?.tsExit != nil { return "Tailscale exit node" }
+        if Setup.netbirdSupported, route?.nbExit != nil { return NbPicker.subtitle }
         if route?.imported == true { return "My Servers" }
         guard let c = current else { return "Pick where this route exits" }
-        return [Providers.get(c.provider)?.name ?? route?.source, c.pinned?.name ?? c.city, c.pinned == nil ? (hasLoad ? "fastest server" : "automatic server") : nil].compactMap { $0 }.joined(separator: " · ")
+        return [Providers.get(c.provider)?.name ?? route?.source, c.pinName ?? c.city, c.pinned == nil ? (hasLoad ? "fastest server" : "automatic server") : nil].compactMap { $0 }.joined(separator: " · ")
     }
 
     private var sourceRow: some View {
@@ -256,7 +308,7 @@ struct PickerSheet: View {
     private func keepSelection(mine: Bool, provider: String?) {
         switch selection {
         case .loc(let l): if mine || l.provider != provider { selection = nil }
-        case .own, .proxy, .ts: if !mine { selection = nil }
+        case .own, .proxy, .ts, .nb: if !mine { selection = nil }
         case nil: break
         }
     }
@@ -354,11 +406,9 @@ struct PickerSheet: View {
     /// The pending place follows the options, so "Use" applies what the sheet shows.
     private func retag() {
         guard case .loc(var l) = selection, l.provider == provider?.id, provider?.protocols.isEmpty == false else { return }
-        if l.provider == "nord" { l.group = groupChoice }
+        if l.provider == "nord", Nord.pickerSelection(l, group: groupChoice) == nil { selection = nil; return }
         l.proto = effectiveProtocol(l.provider, group: l.group, choice: protocolChoice)
-        // A server found over OpenVPN may have no NordLynx key: under NordLynx it is picked again instead.
-        if l.provider == "nord", l.proto == nil, l.pinned?.publicKey.isEmpty == true { l.pinned = nil }
-        selection = .loc(l)
+        selection = .loc(Nord.pickerToSave(l))
     }
 
     private func setProtocol(_ p: String?) {
@@ -381,6 +431,7 @@ struct PickerSheet: View {
         case .own(let id): if let o = model.setup.servers.first(where: { $0.id == id }) { (p.wg, p.ovpn, p.ss) = (o.wg, o.ovpn, o.ss) } else { return r }
         case .proxy(let item): if let x = proxy(item) { p.socks5 = x } else { return r }
         case .ts(let ip, let name): (p.tsExit, p.tsName) = (ip, name)
+        case .nb(let id, let name): (p.nbExit, p.nbName) = (id, name)
         case nil: return r
         }
         return p
@@ -401,7 +452,7 @@ struct PickerSheet: View {
             let setup = model.setup
             let pending = self.pending
             let field = ViaField(viaChoice, setup: setup, pending: pending)
-            let entries = setup.routes.filter { $0.id != r.id && $0.via == nil && $0.tsExit == nil }
+            let entries = setup.routes.filter { $0.id != r.id && $0.via == nil && !$0.meshExit }
             let hops = pending.flatMap { p in p.imported ? nil : Providers.get(p.loc.provider).flatMap { $0.nativeHop ? $0 : nil } }
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
@@ -430,7 +481,8 @@ struct PickerSheet: View {
                     }.accessibilityLabel("Via").accessibilityValue(Text(field.title))
                     Spacer()
                 }
-                if let why = field.problem {
+                let exitViaProblem: String? = if case .nb = selection { NbPicker.viaRefusal } else { Automation.Failure.exitUsesVia.errorDescription }
+                if let why = exitSelected && !field.straight ? exitViaProblem : field.problem {
                     Text(why).font(.caption).foregroundStyle(Ink.warningText).fixedSize(horizontal: false, vertical: true)
                 } else if !field.straight {
                     Text(viaChoice.native ? "One tunnel: your network sees which server you leave from." : "Two tunnels: the first route sees this Mac's address, this one only the first's. If the first isn't connected, this one waits instead of going straight.")
@@ -469,6 +521,22 @@ struct PickerSheet: View {
                     Button("Retry") { retrying = true; Task { await load() } }
                 } else { ProgressView("Loading locations") }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else if specialty != nil, countries.isEmpty {
+            List(selection: $selection) {
+                Section {
+                    if groupFailed {
+                        Text("Couldn't load \(groupLabel) locations.").foregroundStyle(.secondary)
+                        Button("Retry") { retryGroup += 1 }
+                    } else if allowed == nil {
+                        ProgressView("Loading locations…")
+                    } else if dedicatedAccount != nil, allowed?.cities.isEmpty == true {
+                        Text("No Dedicated IP is available for this account and protocol.").foregroundStyle(.secondary)
+                    } else {
+                        Text("No country offers \(groupLabel) right now. Choose another server type in Route options.").foregroundStyle(.secondary)
+                    }
+                }
+                if let savedPins { favouriteRows((locations: savedPins, hint: nil)) }
+            }
         } else {
             List(selection: $selection) {
                 if q.isEmpty { browse } else { results }
@@ -507,7 +575,8 @@ struct PickerSheet: View {
 
     private var favourites: (locations: [Location], hint: String?) {
         let providerID = provider?.id
-        let saved = model.setup.favorites.filter { $0.provider == providerID && !stale($0) }
+        let saved = model.setup.favorites.filter { $0.provider == providerID && !stale($0) && Nord.matchesNordGroup($0, group, allowed)
+            && ($0.provider != "surfshark" || Surfshark.offers($0, countries)) }
         let visible: (locations: [Location], hint: String?) =
             protonSetup == nil ? (saved, nil) : (protonSourceText?.favourites(saved) ?? ([], nil))
         var seen = Set<Location>()
@@ -558,8 +627,11 @@ struct PickerSheet: View {
         let devices = nodes.filter { hit($0.name) || hit($0.ip) }
         let own = s.servers.filter { hit($0.name) || hit($0.kind) }
         let socks = proxies.filter { hit($0.name) || hit($0.caption) }
-        let exit = s.routes.first { $0.tsExit != nil }
-        let typed = s.tailscale && !q.isEmpty && validNode(q) && !nodes.contains { $0.ip == q || $0.name.caseInsensitiveCompare(q) == .orderedSame } ? q : nil
+        let exits = Automation.exitRoutes(in: s)
+        let exit = exits.first
+        let typed = s.tailscale && !q.isEmpty && validNode(q) && !nodes.contains { $0.isExit(q) || $0.name.caseInsensitiveCompare(q) == .orderedSame } ? q : nil
+        let netbird = NbPicker.Rows(setup: s, target: target, status: model.netbirdPresentationStatus,
+                                     nodes: model.netbirdExitNodes, query: query)
         return List(selection: $selection) {
             if s.tailscale {
                 Section("Tailscale Exit Node") {
@@ -567,21 +639,53 @@ struct PickerSheet: View {
                                 (exit?.tsName ?? exit?.tsExit).map { "One exit node at a time. Choosing another replaces \($0)." }].compactMap { $0 }.joined(separator: " ")
                     if !note.isEmpty && q.isEmpty { Text(note).font(.callout).foregroundStyle(.secondary) }
                     ForEach(devices, id: \.ip) { n in
-                        let used = s.routes.filter { $0.tsExit == n.ip }.count
+                        let used = exits.filter { n.isExit($0.tsExit) }.count
+                        let tag: Choice = if case .ts(let ip, _) = selection, n.isExit(ip), let selection { selection }
+                                          else { .ts(ip: n.ip, name: n.name) }
                         HStack(spacing: 8) {
                             StatusDot(color: n.online ? Ink.successText : Ink.off)
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(n.name).foregroundStyle(n.online ? .primary : .secondary)
                                 Text("\(n.ip) · \(n.online ? "online" : "offline") · " + (used == 0 ? "not used" : "used by \(used) route\(used == 1 ? "" : "s")")).font(.caption).foregroundStyle(.secondary)
                             }
-                        }.tag(Choice.ts(ip: n.ip, name: n.name))
+                        }.tag(tag)
                     }
                     // A device the tailnet hasn't listed yet (not connected, or just added) can still be named.
                     if let t = typed {
-                        VStack(alignment: .leading, spacing: 0) {
-                            Text("Use \(t)")
-                            Text("As this route's Tailscale exit node").font(.caption).foregroundStyle(.secondary)
-                        }.tag(Choice.ts(ip: t, name: t))
+                        exitRow("Use \(t)", detail: "As this route's Tailscale exit node")
+                            .tag(Choice.ts(ip: t, name: t))
+                    }
+                }
+            }
+            if let signIn = netbird.signIn {
+                Section(NbPicker.section) {
+                    Text(signIn).font(.callout).fixedSize(horizontal: false, vertical: true).selectionDisabled()
+                    Button {
+                        dismiss()
+                        AppModel.openNetbirdSettings()
+                    } label: {
+                        exitRow(NbPicker.signInTitle, detail: NbPicker.settingsCaption).accessibilityElement(children: .combine)
+                    }.selectionDisabled()
+                }
+            } else if netbird.showSection {
+                Section(NbPicker.section) {
+                    if let note = netbird.note {
+                        Text(note).font(.callout).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true).selectionDisabled()
+                    }
+                    if let gone = netbird.gone {
+                        Text(gone).font(.callout).fixedSize(horizontal: false, vertical: true).selectionDisabled()
+                    }
+                    ForEach(netbird.matches, id: \.id) { node in
+                        let name = NbPicker.nodeName(node)
+                        let id = NbPicker.label(node.id)
+                        let tag: Choice = if case .nb(let chosen, _) = selection, chosen == node.id, let selection { selection }
+                                          else { .nb(id: node.id, name: name) }
+                        exitRow(name, detail: id == name ? nil : id).accessibilityElement(children: .combine).tag(tag)
+                    }
+                    if let id = netbird.typed {
+                        exitRow(NbPicker.typedTitle(id), detail: NbPicker.typedDetail)
+                            .accessibilityElement(children: .combine).tag(Choice.nb(id: id, name: NbPicker.label(id)))
                     }
                 }
             }
@@ -592,7 +696,7 @@ struct PickerSheet: View {
                             Text(o.code).font(.system(size: 11, weight: .bold)).foregroundStyle(.secondary).frame(width: 34)
                             VStack(alignment: .leading, spacing: 0) {
                                 Text(o.name)
-                                Text(o.kind).font(.caption).foregroundStyle(.secondary)
+                                Text(o.pickerKind).font(.caption).foregroundStyle(.secondary)
                             }
                         }.tag(Choice.own(o.id))
                     }
@@ -607,13 +711,11 @@ struct PickerSheet: View {
                     }
                 }
             }
-            if devices.isEmpty && own.isEmpty && socks.isEmpty && typed == nil && !q.isEmpty { Text("No matches").foregroundStyle(.secondary) }
+            if devices.isEmpty && own.isEmpty && socks.isEmpty && typed == nil && netbird.matches.isEmpty && netbird.typed == nil && netbird.signIn == nil && !q.isEmpty { Text("No matches").foregroundStyle(.secondary) }
             if q.isEmpty {
                 Section {
                     HStack {
-                        Text(!s.tailscale && s.servers.isEmpty && proxies.isEmpty
-                             ? "No servers yet. Add a WireGuard, OpenVPN or Shadowsocks server, or turn on Tailscale, in Settings."
-                             : "Add or manage servers in Settings.")
+                        Text(NbPicker.serversNote(hasServers: s.tailscale || netbird.ready || !s.servers.isEmpty || !proxies.isEmpty))
                             .font(.callout).foregroundStyle(.secondary)
                         Spacer()
                         Button("Add Proxy Server…") { addingProxy = true }
@@ -624,14 +726,21 @@ struct PickerSheet: View {
         }
     }
 
+    private func exitRow(_ title: String, detail: String?) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title)
+            if let detail { Text(detail).font(.caption).foregroundStyle(.secondary) }
+        }
+    }
+
     // MARK: Footer
 
     private var picked: String? {
         switch selection {
-        case .loc(let l): return l.pinned?.name ?? l.country.map { _ in l.label } ?? (hasLoad ? "Fastest anywhere" : "Automatic")
+        case .loc(let l): return l.pinName ?? l.country.map { _ in l.label } ?? (hasLoad ? "Fastest anywhere" : "Automatic")
         case .own(let id): return model.setup.servers.first { $0.id == id }?.name
         case .proxy(let item): return proxy(item)?.name
-        case .ts(_, let name): return name
+        case .ts(_, let name), .nb(_, let name): return name
         case nil: return nil
         }
     }
@@ -644,18 +753,17 @@ struct PickerSheet: View {
 
     private var status: some View {
         let who = target.hasPrefix("app:") ? model.apps.app(String(target.dropFirst(4)))?.name ?? "This app" : "This route"
-        if let proxyError { return Text(proxyError).lineLimit(1) }
-        if existingRoute != nil, let picked { return Text("\(picked) is already a route.").lineLimit(1) }
-        return Text(picked.map { "\(who) will leave through \($0)." } ?? "Pick where this route exits").lineLimit(1)
+        let text = choiceError ?? picked.map { existingRoute != nil ? "\($0) is already a route." : "\(who) will leave through \($0)." }
+        return Text(text ?? "Pick where this route exits").lineLimit(choiceError == nil ? 1 : nil)
+            .fixedSize(horizontal: false, vertical: choiceError != nil)
     }
 
     /// Follows Android: "" adds a route, a route id changes it, "app:<key>" adds one and moves the app onto it.
     private func apply() {
         guard selectionIsBrowsable else { return }
         switch selection {
-        case .loc(var l):
-            // A Nord server found over OpenVPN may have no NordLynx key: it is kept only where it can be used.
-            l.pinned = l.pinned.flatMap { l.provider != "nord" || l.proto != nil || !$0.publicKey.isEmpty ? $0 : nil }
+        case .loc(let chosen):
+            let l = Nord.pickerToSave(chosen)
             if target.isEmpty {
                 // A place that is already a route is shown instead of added twice.
                 if let existing = existingRoute { Presentation.shared.page = .apps(existing.id) } else { model.addRoute(l) }
@@ -672,11 +780,16 @@ struct PickerSheet: View {
         case .own(let id): if let s = model.setup.servers.first(where: { $0.id == id }) { model.useServer(target, s, via: route == nil || !viaTouched ? nil : viaChoice) }
         case .proxy(let item):
             if let a = addedProxy, a.profile.item == item {
-                if let e = model.addProxy(target, a) { proxyError = e; return }
+                if let e = model.addProxy(target, a) { choiceError = e; return }
             } else if let x = proxy(item) { model.useProxy(target, x) }
             // The default route now runs a proxy on this Mac: the same question as Make Default, once this closes.
             if model.setup.defaultRoute == target, model.setup.asksProxyApp(target) { Presentation.shared.proxyAppNext = target }
-        case .ts(let ip, let name): model.addTsExit(target, ip: ip, name: name)
+        case .ts(let ip, let name):
+            do { try model.addTsExit(target, ip: ip, name: name, via: viaTouched ? viaChoice : nil, undo: undo) }
+            catch { choiceError = error.localizedDescription; return }
+        case .nb(let id, let name):
+            do { try model.addNbExit(target, id: id, name: name, via: viaTouched ? viaChoice : nil, undo: undo) }
+            catch { choiceError = error.localizedDescription; return }
         case nil: return
         }
         dismiss()
@@ -730,7 +843,7 @@ private struct PlaceRow: View {
                         }
                     }
             }
-            if count > 0 { Text("\(count.formatted()) servers").font(.callout).foregroundStyle(.secondary) }
+            if count > 0 { Text("\(count.formatted()) server\(count == 1 ? "" : "s")").font(.callout).foregroundStyle(.secondary) }
             Button { model.toggleFavorite(favourite) } label: { Image(systemName: fav ? "star.fill" : "star") }
                 .buttonStyle(.quiet).foregroundStyle(fav ? AnyShapeStyle(Ink.warningText) : AnyShapeStyle(.secondary))
                 .help(fav ? "Remove from Favourites" : "Add to Favourites")

@@ -255,12 +255,18 @@ private struct TimelineCard: View {
             .accessibilityElement(children: .ignore)
             .accessibilityLabel("Connected and paused time")
             .accessibilityValue(loaded ? "\(StatsMath.hm(total(spans, paused: false))) connected, \(StatsMath.hm(total(spans, paused: true))) paused" : "Loading day")
-            HStack {
-                ForEach(0..<5) { i in
-                    if i > 0 { Spacer() }
-                    Text(time(start + Int64(Double(i) / 4 * length)))
+            // Each label at its clock time's place on the bar; the end ones stay inside it.
+            GeometryReader { g in
+                ZStack(alignment: .topLeading) {
+                    Color.clear
+                    ForEach(Array(StatsMath.journalTicks(StatsMath.dayOf(start)).enumerated()), id: \.offset) { _, tick in
+                        let at = min(max(Double(tick - start) / length, 0), 1)
+                        Text(time(tick)).alignmentGuide(.leading) { d in (d.width - g.size.width) * at }
+                    }
                 }
-            }.font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
+            }
+            .frame(height: 16)
+            .font(.system(size: 12, design: .monospaced)).foregroundStyle(Ink.dim)
             HStack(spacing: 16) {
                 Label { Text("Connected") } icon: { RoundedRectangle(cornerRadius: Corner.mark - 2).fill(Ink.successText).frame(width: 12, height: 12) }
                 Label { Text("Paused") } icon: { Hatching().frame(width: 12, height: 12) }
@@ -282,7 +288,7 @@ private struct Facts: View {
         HStack(alignment: .top, spacing: 16) {
             Fact(value: StatsMath.hmParts(total(spans, paused: false)), label: "connected")
             Fact(value: StatsMath.hmParts(on.map { $0.end - $0.start }.max() ?? 0), label: "longest")
-            Fact(value: [("\(pauses.count)", "")], label: pauses.isEmpty ? "pauses" : "pauses · \(StatsMath.hm(total(spans, paused: true)))")
+            Fact(value: [("\(pauses.count)", "")], label: StatsMath.pausesLabel(pauses.count, ms: total(spans, paused: true)))
         }
     }
 }

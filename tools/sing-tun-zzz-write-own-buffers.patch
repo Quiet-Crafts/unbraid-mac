@@ -1,0 +1,137 @@
+diff --git a/tun_darwin_gvisor.go b/tun_darwin_gvisor.go
+index b506db4..9457983 100644
+--- a/tun_darwin_gvisor.go
++++ b/tun_darwin_gvisor.go
+@@ -14,8 +14,11 @@ import (
+ 
+ var _ GVisorTun = (*NativeTun)(nil)
+ 
++// Packets are written one list per call: the list of pieces belongs to the call and not to the tunnel. An empty piece is
++// left out. Eight pieces need no allocation.
+ func (t *NativeTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
+-	iovecs := t.iovecsOutputDefault
++	var storage [8]unix.Iovec
++	iovecs := storage[:0]
+ 	if pkt.NetworkProtocolNumber == header.IPv4ProtocolNumber {
+ 		iovecs = append(iovecs, packetHeaderVec4)
+ 	} else {
+@@ -23,6 +26,9 @@ func (t *NativeTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
+ 	}
+ 	var dataLen int
+ 	for _, packetSlice := range pkt.AsSlices() {
++		if len(packetSlice) == 0 {
++			continue
++		}
+ 		dataLen += len(packetSlice)
+ 		iovec := unix.Iovec{
+ 			Base: &packetSlice[0],
+@@ -30,9 +36,6 @@ func (t *NativeTun) WritePacket(pkt *stack.PacketBuffer) (int, error) {
+ 		iovec.SetLen(len(packetSlice))
+ 		iovecs = append(iovecs, iovec)
+ 	}
+-	if cap(iovecs) > cap(t.iovecsOutputDefault) {
+-		t.iovecsOutputDefault = iovecs[:0]
+-	}
+ 	errno := rawfile.NonBlockingWriteIovec(t.tunFd, iovecs)
+ 	if errno == 0 {
+ 		return dataLen, nil
+diff --git a/tun_darwin_write_test.go b/tun_darwin_write_test.go
+new file mode 100644
+index 0000000..c38ba99
+--- /dev/null
++++ b/tun_darwin_write_test.go
+@@ -0,0 +1,94 @@
++//go:build with_gvisor && darwin
++
++package tun
++
++import (
++	"encoding/binary"
++	"sync"
++	"sync/atomic"
++	"testing"
++
++	"github.com/sagernet/gvisor/pkg/buffer"
++	"github.com/sagernet/gvisor/pkg/tcpip/header"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++
++	"golang.org/x/sys/unix"
++)
++
++// Packets are written one list per call.
++func TestDarwinWritesOneListPerCall(t *testing.T) {
++	const writers, packets, parts, partLen = 6, 4000, 10, 20
++	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
++	checkTransportError(t, err)
++	defer unix.Close(fds[0])
++	checkTransportError(t, unix.SetNonblock(fds[0], true))
++	checkTransportError(t, unix.SetsockoptInt(fds[1], unix.SOL_SOCKET, unix.SO_RCVBUF, 1<<20))
++	device := &NativeTun{tunFd: fds[0]}
++
++	var other, read atomic.Int64
++	done := make(chan struct{})
++	go func() {
++		defer close(done)
++		frame := make([]byte, 2048)
++		for {
++			n, readErr := unix.Read(fds[1], frame)
++			if readErr == unix.EINTR {
++				continue
++			}
++			if readErr != nil || n <= 1 { // the final marker
++				return
++			}
++			read.Add(1)
++			whole := n == 4+parts*partLen
++			family := binary.BigEndian.Uint32(frame[:4])
++			writer := frame[4]
++			for _, value := range frame[4:n] {
++				whole = whole && value == writer
++			}
++			want := uint32(unix.AF_INET)
++			if writer%2 == 1 {
++				want = unix.AF_INET6
++			}
++			if !whole || family != want {
++				other.Add(1)
++			}
++		}
++	}()
++
++	var group sync.WaitGroup
++	for writer := range writers {
++		group.Add(1)
++		go func() {
++			defer group.Done()
++			for range packets {
++				var payload buffer.Buffer
++				for range parts {
++					part := make([]byte, partLen)
++					for index := range part {
++						part[index] = byte(writer)
++					}
++					_ = payload.Append(buffer.NewViewWithData(part))
++				}
++				packet := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: payload})
++				packet.NetworkProtocolNumber = header.IPv4ProtocolNumber
++				if writer%2 == 1 {
++					packet.NetworkProtocolNumber = header.IPv6ProtocolNumber
++				}
++				_, _ = device.WritePacket(packet) // a full socket drops the packet, as the tunnel does
++				packet.DecRef()
++			}
++		}()
++	}
++	group.Wait()
++	checkTransportError(t, unix.SetNonblock(fds[0], false))
++	_, err = unix.Write(fds[0], []byte{0})
++	checkTransportError(t, err)
++	<-done
++	unix.Close(fds[1])
++	if read.Load() < writers*packets/100 {
++		t.Fatalf("only %d packets read", read.Load())
++	}
++	if other.Load() != 0 {
++		t.Fatalf("%d of %d packets differ", other.Load(), read.Load())
++	}
++}

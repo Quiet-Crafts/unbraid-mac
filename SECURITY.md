@@ -90,6 +90,30 @@ The app runs the timer, so a start while unbraid is closed can bring up the full
 If macOS stops a paused VPN and can't save the change that turns off *Connect on demand*, it can restart the VPN
 while unbraid shows *Off*.
 
+### Screen Sharing, File Sharing and Remote Login over Tailscale
+
+macOS starts these three services itself, on ports 5900, 445 and 22. When you let your devices reach them, unbraid goes
+by the port and by macOS holding it. If an administrator set up another program on one of these ports in the same way,
+unbraid takes that program for macOS's own service and lets devices reach it too.
+
+### Signing in to Tailscale with a browser on a Tailscale exit
+
+unbraid asks before it lets your browser connect directly for the sign-in. If you allow it, every tab of that browser
+uses your regular connection until you are signed in, for ten minutes at most. If another user is signed in on this Mac
+at the same time, their copy of the same browser does too, because routes go by app and not by user. Websites with a
+route of their own keep it.
+
+### Signing in to NetBird with a browser
+
+While a sign-in is open and a route uses a NetBird exit, the apps and websites on that exit reach the sign-in host and
+the NetBird server directly, for ten minutes at most: otherwise the exit would wait for the sign-in and the sign-in for
+the exit. Apps on other routes keep their route. If your browser itself uses that exit, unbraid asks first, and every
+tab of it then connects directly until you are signed in. Websites with a route of their own keep it, except the
+sign-in host and the NetBird server: those go direct unless you blocked them.
+
+A new device whose browser sign-in finishes in the very moment it is cancelled can stay listed at the NetBird server.
+Remove it there, on the server's *Peers* page.
+
 ### Saved settings and passwords
 
 If unbraid writes a new proxy password to the Keychain and then can't save the setup, the unused password stays

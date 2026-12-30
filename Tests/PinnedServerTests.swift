@@ -137,6 +137,39 @@ final class PinnedServerTests: XCTestCase {
         XCTAssertEqual(try ExpressVpn.link(bundled, Location(provider: "expressvpn", pinned: moved), a).server.ip, "203.0.113.40")
     }
 
+    /// A name PIA lists at several addresses is told apart by the pin's region or city; still ambiguous, it asks again.
+    func testPiaPinStaysInItsPlace() throws {
+        func region(_ id: String, _ name: String, _ ips: [String]) -> Pia.Region {
+            var r = Pia.Region(id: id, name: name, country: "US")
+            r.servers.wg = ips.map { Pia.Wg(ip: $0, cn: "same") }
+            return r
+        }
+        let regions = [region("us_a", "Denver", ["203.0.113.1", "203.0.113.2"]), region("us_b", "Boston", ["203.0.113.3"])]
+        let pin = Server(name: "same", host: "same", ip: "203.0.113.9", publicKey: "", load: 0, city: "Boston")
+        let loc = Location(provider: "pia", countryCode: "US", pinned: pin)
+        XCTAssertEqual(try Pia.target(regions, pin, in: loc).ip, "203.0.113.3")
+        XCTAssertEqual(try Pia.target(regions, pin, in: Location(provider: "pia", region: "us_b")).ip, "203.0.113.3")
+        var denver = pin; denver.city = "Denver"
+        XCTAssertThrowsError(try Pia.target(regions, denver, in: loc)) {
+            XCTAssertEqual($0.localizedDescription, "PIA can't confirm same in this location. Pick the server again")
+        }
+        var saved = denver; saved.ip = "203.0.113.2"
+        XCTAssertEqual(try Pia.target(regions, saved, in: loc).ip, "203.0.113.2")
+        var away = pin; away.city = "Austin"
+        XCTAssertThrowsError(try Pia.target(regions, away, in: loc))
+    }
+
+    func testPiaPinsInTwoCitiesAreTwoPlaces() {
+        let pin = Server(name: "same", host: "same", ip: "203.0.113.1", publicKey: "", load: 0, city: "Denver")
+        var other = pin; other.city = "Boston"
+        let a = Route(id: "a", loc: Location(provider: "pia", pinned: pin)), b = Route(id: "b", loc: Location(provider: "pia", pinned: other))
+        XCTAssertNotEqual(a.loc.ident, b.loc.ident)
+        XCTAssertNotEqual(a.loc.favKey, b.loc.favKey)
+        var s = Setup(); s.routes = [a, b]; s.defaultRoute = "a"; s.apps = ["app.b": "b"]
+        XCTAssertEqual(Limits.tunnels(s, "pia"), 2)
+        XCTAssertNotEqual(LinkPicker.cacheKey(a, account: "x"), LinkPicker.cacheKey(b, account: "x"))
+    }
+
     func testPia() throws {
         let regions = try Pia.parseRegions(Fixture.data("pia_servers_v6.txt"))
         let wg = try XCTUnwrap(regions.first { $0.id == "us_denver" }?.servers.wg)
@@ -146,9 +179,30 @@ final class PinnedServerTests: XCTestCase {
         XCTAssertEqual(try Pia.target(regions, moved).ip, wg[0].ip)
         XCTAssertEqual(try Pia.target(nil, moved).ip, "203.0.113.50")
         var gonePin = pin; gonePin.host = "nowhere999"
-        XCTAssertEqual(gone { try Pia.target(regions, gonePin) }, "PIA no longer lists denver. Pick another server.")
+        XCTAssertEqual(try Pia.target(regions, gonePin), Pia.Wg(ip: pin.ip, cn: "nowhere999"), "PIA lists only some servers")
+        gonePin.ip = ""
+        XCTAssertThrowsError(try Pia.target(regions, gonePin)) { XCTAssertTrue($0 is Unsupported, "\($0)") }
         var lan = pin; lan.ip = "10.0.0.1"
         XCTAssertThrowsError(try Pia.target(nil, lan))
+    }
+
+    func testAnOfflineMullvadPinWaitsForItsRelay() async throws {
+        let list = try Mullvad.parse(Fixture.data("mullvad_relays.json"))
+        let blob = JSON.encode(Mullvad.Account(account: "1234567890123456", privateKey: F.priv, ipv4Address: "10.66.12.34/32", deviceId: "d"))
+        let loc = Location(provider: "mullvad", pinned: Server(name: "se-mma-wg-101", host: "se-mma-wg-101", ip: "45.83.220.68", publicKey: key, load: 0))
+        var p = Mullvad()
+        let catalogues: [@Sendable () async throws -> Mullvad.RelayList] = [{ list }, { throw Fail("offline") }]
+        for catalogue in catalogues {
+            p.catalogue = catalogue
+            do {
+                _ = try await p.connect(loc, blob, opts: [:])
+                XCTFail("linked to an offline relay")
+            } catch {
+                XCTAssertTrue(error is Unsupported, "\(error)")
+                XCTAssertEqual(error.localizedDescription, "se-mma-wg-101 is offline. Trying again soon")
+            }
+        }
+        Mullvad.owned.reset()
     }
 
     func testMullvadGoneIsNotAnOutage() throws {
@@ -156,6 +210,9 @@ final class PinnedServerTests: XCTestCase {
         let acct = Mullvad.Account(account: "1234567890123456", privateKey: F.priv, ipv4Address: "10.66.12.34/32", deviceId: "d")
         let pin = Server(name: "gone", host: "xx-zzz-wg-999", ip: "203.0.113.60", publicKey: key, load: 0)
         XCTAssertEqual(gone { try Mullvad.link(list, Location(provider: "mullvad", pinned: pin), acct) }, "Mullvad no longer lists gone. Pick another server.")
+        // Its old address on another relay is that relay, not the pinned one.
+        var taken = pin; taken.ip = try XCTUnwrap(list.listed.first).ip
+        XCTAssertNotNil(gone { try Mullvad.link(list, Location(provider: "mullvad", pinned: taken), acct) })
         var lan = pin; lan.ip = "10.9.9.9"
         XCTAssertThrowsError(try Mullvad.link(nil, Location(provider: "mullvad", pinned: lan), acct))
     }

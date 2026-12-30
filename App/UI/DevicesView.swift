@@ -61,11 +61,30 @@ struct DevicesView: View {
     let unavailable: String
     let isConnected: () -> Bool
     let current: () -> TailnetDevices.Session?
+    private var netbird: NetbirdDirectory?
     @State private var directory: TailnetDevices?
+
+    init(session: TailnetDevices.Session?, unavailable: String, isConnected: @escaping () -> Bool,
+         current: @escaping () -> TailnetDevices.Session?) {
+        self.session = session
+        self.unavailable = unavailable
+        self.isConnected = isConnected
+        self.current = current
+    }
+
+    init(netbird: NbStatus.Directory?, unavailable: String, connect: (() -> Void)?) {
+        session = nil
+        self.unavailable = unavailable
+        isConnected = { false }
+        current = { nil }
+        self.netbird = NetbirdDirectory(directory: netbird, unavailable: unavailable, connect: connect)
+    }
 
     var body: some View {
         Group {
-            if let session {
+            if let netbird {
+                netbird
+            } else if let session {
                 let shown = directory.flatMap { $0.epoch == session.epoch ? $0 : nil } ?? TailnetDevices(session)
                 DeviceList(directory: shown, current: current, isConnected: isConnected)
                     .id(session.epoch)
@@ -99,6 +118,9 @@ private struct DeviceList: View {
     let isConnected: () -> Bool
     @State private var query = ""
     @State private var selection: TailnetDevices.Reference?
+    /// The row files are being dragged over.
+    @State private var targeted: String?
+    private let files = FilesControl.shared
 
     var body: some View {
         let groups = directory.matching(query)
@@ -158,41 +180,195 @@ private struct DeviceList: View {
     }
 
     private func row(_ row: TailnetDevices.Row, now: Date) -> some View {
-        let online = row.reference.group == nil || row.device.online
-        return Button {
-            guard let live = current(), live.epoch == directory.epoch,
-                  TailnetDevices.row(row.reference, in: live) != nil else { return }
-            selection = row.reference
+        let online = row.device.expired != true && (row.reference.group == nil || row.device.online)
+        let button = Button {
+            _ = open(row)
         } label: {
-            HStack(spacing: 10) {
-                Circle()
-                    .fill(online ? Ink.connected : .clear)
-                    .overlay { Circle().strokeBorder(online ? .clear : Ink.dim, lineWidth: 1.5) }
-                    .frame(width: 8, height: 8)
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(row.device.name.isEmpty ? "Unknown device" : row.device.name).fontWeight(.medium)
-                    Text(deviceStatus(row.device, online: online, now: now))
-                        .font(.caption).foregroundStyle(Ink.dim)
-                }
-                Spacer(minLength: 8)
-                if let address = row.device.ipv4 {
-                    Text(address).font(.system(.caption, design: .monospaced))
-                        .foregroundStyle(Ink.dim).lineLimit(1)
-                }
-                Image(systemName: "chevron.right").foregroundStyle(Ink.dim).accessibilityHidden(true)
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(Palette.surface, in: .rect(cornerRadius: 8))
-            .contentShape(.rect)
+            DeviceRow(device: row.device, online: online, now: now, dropping: targeted == row.reference.id)
         }
         .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
+        let takes = FileSend.canSend(choice: files.choice, connected: isConnected(), thisMac: row.reference.group == nil,
+                                     online: row.device.online, receives: row.device.canReceiveFiles)
+        return Group {
+            if takes {
+                button.dropDestination(for: URL.self) { urls, _ in
+                    let chosen = urls.filter(\.isFileURL)
+                    // The sheet shows the progress, or why nothing went.
+                    guard !chosen.isEmpty, open(row) else { return false }
+                    files.send(chosen, to: row.reference.id, device: row.device.name)
+                    return true
+                } isTargeted: { over in
+                    if over { targeted = row.reference.id } else if targeted == row.reference.id { targeted = nil }
+                }
+            } else {
+                button
+            }
+        }
+    }
+
+    private func open(_ row: TailnetDevices.Row) -> Bool {
+        guard let live = current(), live.epoch == directory.epoch,
+              TailnetDevices.row(row.reference, in: live) != nil else { return false }
+        selection = row.reference
+        return true
+    }
+}
+
+struct NetbirdDevicesPage: View {
+    private let model = AppModel.shared
+
+    var body: some View {
+        let vpn = model.vpn, phase = vpn.state.phase, status = vpn.state.runState.netbird
+        let page = NbTexts.Page(setup: model.setup, on: phase == .on, status: status)
+        VStack(spacing: 0) {
+            PageHeader(title: NbTexts.devices, subtitle: NbTexts.title) { EmptyView() }
+            DevicesView(netbird: page.showDevices ? status?.directory() : nil,
+                        unavailable: NbTexts.deviceWait(ready: page.signedIn, phase: phase, status),
+                        connect: page.signedIn && NbTexts.canConnectDevices(phase) ? { model.connect() } : nil)
+        }.pageGround()
+    }
+}
+
+private struct NetbirdDirectory: View {
+    private enum Selection: Hashable, Identifiable {
+        case thisMac, peer(String)
+        var id: Self { self }
+    }
+
+    let directory: NbStatus.Directory?
+    let unavailable: String
+    let connect: (() -> Void)?
+    @State private var query = ""
+    @State private var selection: Selection?
+
+    var body: some View {
+        Group {
+            if let directory {
+                let peers = directory.peers.filter { NbTexts.matches($0, query: query) }
+                VStack(alignment: .leading, spacing: 10) {
+                    VStack(alignment: .leading, spacing: 5) {
+                        Text(NbTexts.thisMac).font(.subheadline.weight(.semibold)).accessibilityAddTraits(.isHeader)
+                        row(directory.device, selection: .thisMac)
+                    }
+                    HStack(spacing: 12) {
+                        SearchField(text: $query, prompt: NbTexts.searchDevices).frame(maxWidth: 320)
+                        Spacer(minLength: 0)
+                        Text(NbTexts.peerCount(peers.count, total: directory.peers.count)).font(.caption).foregroundStyle(Ink.dim)
+                    }
+                    if directory.peers.isEmpty {
+                        ContentUnavailableView(NbTexts.noDevices, systemImage: "network")
+                    } else if peers.isEmpty {
+                        ContentUnavailableView.search(text: query)
+                    } else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 7) {
+                                ForEach(peers, id: \.ip) { peer in row(peer, selection: .peer(peer.ip ?? peer.id)) }
+                            }.padding(.bottom, 12)
+                        }
+                    }
+                }.padding(.horizontal, 22).padding(.top, 6)
+            } else {
+                VStack {
+                    ContentUnavailableView(unavailable, systemImage: "network")
+                    if let connect { Button(NbTexts.connect, action: connect).contentButton(prominent: true) }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .safeAreaInset(edge: .bottom) {
+            if directory != nil {
+                Text(NbTexts.devicesNote).font(.caption).foregroundStyle(Ink.dim)
+                    .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 22).padding(.vertical, 10)
+            }
+        }
+        .sheet(item: $selection) { selected in
+            SheetFrame(title: device(selected).map(NbTexts.peerName) ?? NbTexts.deviceUnavailable, width: 460) {
+                if let device = device(selected) {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text(device.status).foregroundStyle(Ink.dim)
+                        ForEach(NbTexts.details(device), id: \.title) { field in
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(field.title).font(.caption).foregroundStyle(Ink.dim)
+                                Text(field.caption).font(.system(.body, design: .monospaced)).textSelection(.enabled)
+                            }.accessibilityElement(children: .combine)
+                        }
+                        if NbTexts.details(device).isEmpty { Text(NbTexts.noAddresses).foregroundStyle(Ink.dim) }
+                    }.frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, Layout.gutter).padding(.bottom, 18)
+                }
+            } actions: {
+                Button(NbTexts.close) { selection = nil }.contentButton().keyboardShortcut(.cancelAction)
+            }
+        }
+        .onChange(of: directory) { _, _ in if let selection, device(selection) == nil { self.selection = nil } }
+    }
+
+    private func row(_ device: NbStatus.Device, selection: Selection) -> some View {
+        Button { self.selection = selection } label: {
+            DeviceRowLabel(name: NbTexts.peerName(device), detail: device.status, address: device.ip ?? device.ipv6, connected: device.online)
+        }.buttonStyle(.plain).accessibilityElement(children: .combine)
+    }
+
+    private func device(_ selection: Selection) -> NbStatus.Device? {
+        switch selection {
+        case .thisMac: directory?.device
+        case .peer(let id): directory?.peers.first { ($0.ip ?? $0.id) == id }
+        }
     }
 }
 
 #endif
+
+/// One device in the list.
+struct DeviceRow: View {
+    let device: TailnetDevices.Device
+    let online: Bool
+    let now: Date
+    /// Files are being dragged over a device that can take them now.
+    var dropping = false
+
+    var body: some View {
+        DeviceRowLabel(name: device.name.isEmpty ? "Unknown device" : device.name,
+                       detail: dropping ? "Drop to send" : TailnetDevices.state(device, online: online, now: now),
+                       address: device.ipv4, connected: online, dropping: dropping)
+    }
+}
+
+private struct DeviceRowLabel: View {
+    let name: String
+    let detail: String
+    let address: String?
+    let connected: Bool
+    var dropping = false
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Circle()
+                .fill(connected ? Ink.connected : .clear)
+                .overlay { Circle().strokeBorder(connected ? .clear : Ink.dim, lineWidth: 1.5) }
+                .frame(width: 8, height: 8)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 3) {
+                Text(name).fontWeight(.medium)
+                Text(detail).font(.caption).foregroundStyle(Ink.dim)
+            }
+            Spacer(minLength: 8)
+            if let address {
+                Text(address).font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(Ink.dim).lineLimit(1)
+            }
+            Image(systemName: "chevron.right").foregroundStyle(Ink.dim).accessibilityHidden(true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background {
+            RoundedRectangle(cornerRadius: 8).fill(Palette.surface)
+            if dropping { RoundedRectangle(cornerRadius: 8).fill(Ink.accentText.opacity(0.14)) }
+        }
+        .overlay { if dropping { RoundedRectangle(cornerRadius: 8).strokeBorder(Ink.accentText, lineWidth: 2) } }
+        .contentShape(.rect)
+    }
+}
 
 struct DeviceDetails: View {
     struct RenameSetup {
@@ -215,6 +391,8 @@ struct DeviceDetails: View {
     /// Tests can supply the inputs directly. The app builds them only when the Ping gate is open.
     var ping: PingSetup? = nil
     var rename: RenameSetup? = nil
+    /// Tests supply what the sheet shows about files; the app builds it from the one send.
+    var files: FileSend.Sheet? = nil
     var isConnected: () -> Bool = { true }
     @Environment(\.dismiss) private var dismiss
     @State private var visible = false
@@ -237,7 +415,7 @@ struct DeviceDetails: View {
                         .help("Rename This Mac")
                     }
                 }
-                Text(deviceStatus(device, online: reference.group == nil || device.online, now: .now))
+                Text(TailnetDevices.state(device, online: reference.group == nil || device.online, now: .now))
                     .foregroundStyle(Palette.dim)
                 if !TailnetDevices.Field.allCases.contains(where: { $0.value(in: device) != nil }) {
                     Text("No addresses available").foregroundStyle(Palette.dim)
@@ -267,24 +445,30 @@ struct DeviceDetails: View {
                     }
                 }
                 let target = TsPingText.Target(name: device.name, ipv4: device.ipv4, isThisMac: reference.group == nil)
+                let files = reference.group == nil ? nil : sheetFiles(for: device)
                 if let setup = ping ?? productionPing(for: target) {
-                    PingRow(setup: setup, target: target, isConnected: isConnected, bridge: $pingBridge)
+                    PingRow(setup: setup, target: target, files: files, isConnected: isConnected, bridge: $pingBridge)
                         .onChange(of: target.address) { _, _ in closePing() }
                         .onDisappear { closePing() }
+                } else if let files {
+                    FileSendButton(files: files)
+                }
+                if let files {
+                    FileSendStatus(files: files)
+                        .onAppear(perform: files.appear)
+                        .onDisappear(perform: files.disappear)
                 }
             } else {
                 Text("Device unavailable")
             }
-            Button("Done") {
-                visible = false
-                closePing()
-                dismiss()
-            }
-            .keyboardShortcut(.defaultAction)
+            Button(closeTitle, action: close)
+                .keyboardShortcut(.defaultAction)
             .frame(maxWidth: .infinity, alignment: .trailing)
         }
         .padding(22)
         .frame(width: 430)
+        // Escape closes the sheet; it never cancels a send.
+        .onExitCommand(perform: close)
         .onAppear { visible = true }
         .onDisappear {
             visible = false
@@ -300,6 +484,37 @@ struct DeviceDetails: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.willHideNotification)) { _ in
             stopPing()
         }
+    }
+
+    private func close() {
+        visible = false
+        closePing()
+        dismiss()
+    }
+
+    /// "Close" while it sends: closing doesn't stop it.
+    private var closeTitle: String {
+        guard reference.group != nil, let session = current(),
+              let device = TailnetDevices.row(reference, in: session)?.device,
+              sheetFiles(for: device)?.sending == true else { return "Done" }
+        return "Close"
+    }
+
+    private func sheetFiles(for device: TailnetDevices.Device) -> FileSend.Sheet? {
+        if let files { return files }
+        #if UNBRAID_TESTS
+        return nil
+        #else
+        let control = FilesControl.shared
+        let (peer, name) = (reference.id, device.name)
+        var sheet = FileSend.Sheet(board: control.board, peer: peer,
+                                   canSend: FileSend.canSend(choice: control.choice, connected: isConnected(), thisMac: false,
+                                                             online: device.online, receives: device.canReceiveFiles),
+                                   choose: { control.choose(for: peer, device: name) }, cancel: { control.cancelSend() })
+        sheet.appear = { control.watch(peer) }
+        sheet.disappear = { control.unwatch(peer) }
+        return sheet
+        #endif
     }
 
     private var isCurrentMac: Bool {
@@ -382,6 +597,7 @@ struct PingSetup {
 private struct PingRow: View {
     let setup: PingSetup
     let target: TsPingText.Target
+    var files: FileSend.Sheet? = nil
     let isConnected: () -> Bool
     @Binding var bridge: PingBridge?
 
@@ -394,9 +610,12 @@ private struct PingRow: View {
             if let row {
                 let stopping = bridge?.attempt?.running == true
                 VStack(alignment: .leading, spacing: 6) {
-                    Button(row.title) { act(row, stopping: stopping) }
-                        .disabled(!row.enabled)
-                        .accessibilityLabel(row.voiceOver)
+                    HStack(spacing: 8) {
+                        if let files { FileSendButton(files: files) }
+                        Button(row.title) { act(row, stopping: stopping) }
+                            .disabled(!row.enabled)
+                            .accessibilityLabel(row.voiceOver)
+                    }
                     ForEach(Array(row.replies.enumerated()), id: \.offset) { _, line in
                         Text(line)
                             .font(.system(.caption, design: .monospaced))
@@ -410,6 +629,8 @@ private struct PingRow: View {
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
+            } else if let files {
+                FileSendButton(files: files)
             }
         }
         .onChange(of: setup.connected) { _, connected in
@@ -514,10 +735,4 @@ final class PingBridge {
             clock.soon(work)
         }
     }
-}
-
-private func deviceStatus(_ device: TailnetDevices.Device, online: Bool, now: Date) -> String {
-    [online ? "Online" : "Offline", online ? nil : TailnetDevices.seen(device.lastSeen, now: now),
-     device.os.isEmpty ? nil : device.os, device.exitOption ? "Exit node" : nil]
-        .compactMap { $0 }.joined(separator: " · ")
 }

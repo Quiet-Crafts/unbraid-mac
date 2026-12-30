@@ -159,7 +159,7 @@ private struct BackupSheets: ViewModifier {
 }
 
 /// Reports the window it lands in.
-private struct WindowProbe: NSViewRepresentable {
+struct WindowProbe: NSViewRepresentable {
     let found: (NSWindow) -> Void
     func makeNSView(context: Context) -> Probe { Probe(found: found) }
     func updateNSView(_ view: Probe, context: Context) { view.found = found }
@@ -209,7 +209,7 @@ private struct SaveSheet: View {
     var body: some View {
         let s = model.setup
         let check = BackupTexts.saveCheck(passphrase, again, keys: keys)
-        SheetFrame(title: "Back Up Settings", subtitle: BackupTexts.saveFacts(s, keys: keys)) {
+        SheetFrame(title: "Back Up Settings", subtitle: BackupTexts.saveFacts(s, keys: keys, wifi: Backup.Wifi(model.store.networks, profiles: s.profiles.map(\.name)))) {
             VStack(alignment: .leading, spacing: 10) {
                 PassField(label: "Passphrase", text: $passphrase).focused($focus)
                 PassField(label: "Type it again", text: $again)
@@ -254,9 +254,10 @@ private struct SaveSheet: View {
         busy = true
         error = nil
         let (setup, keys, pass, app, generation) = (model.setup, keys, passphrase, BackupFlow.appVersion, flow.generation)
+        let wifi = Backup.Wifi(model.store.networks, profiles: setup.profiles.map(\.name))
         Task {
             let (notice, failure) = await Task.detached(priority: .userInitiated) { () -> (notice: String?, failure: String?) in
-                do { return (try BackupFile.save(setup, app: app, keys: keys, passphrase: pass, to: url) ? BackupTexts.saved : BackupTexts.savedUnconfirmed, nil) }
+                do { return (try BackupFile.save(setup, app: app, keys: keys, passphrase: pass, to: url, wifi: wifi) ? BackupTexts.saved : BackupTexts.savedUnconfirmed, nil) }
                 catch { return (nil, BackupTexts.saveFailure(error)) }
             }.value
             busy = false
@@ -307,7 +308,7 @@ private struct SwitchCard: View {
                 Text(caption).font(.system(size: 12)).foregroundStyle(Ink.dim).fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: 8)
-            Toggle(title, isOn: $isOn).labelsHidden().toggleStyle(.switch).controlSize(.small).disabled(!enabled).accessibilityHint(caption)
+            Toggle(title, isOn: $isOn).rowSwitch().disabled(!enabled).accessibilityHint(caption)
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -402,7 +403,9 @@ private struct RestoreSheet: View {
             return p
         }()
         let phase = model.vpn.state.phase
-        let notes = BackupTexts.restoreNotes(plan, accounts: model.accounts, tunnelUp: phase == .on || phase == .paused, includeSummaryWarnings: false)
+        let account = model.currentAccount
+        let signIn: BackupTexts.TailscaleSignIn = account?.expired == true ? .ended : account?.known == true ? .done : .none
+        let notes = BackupTexts.restoreNotes(plan, accounts: model.accounts, tailscale: signIn, tunnelUp: phase == .on || phase == .paused, includeSummaryWarnings: false)
         SheetFrame(title: "Restore Settings", subtitle: BackupTexts.restoreFacts(file: flow.fileName, content)) {
             // As tall as it needs, and scrolling when that is taller than the window: a restore can have a lot to say.
             ViewThatFits(in: .vertical) {
@@ -425,7 +428,9 @@ private struct RestoreSheet: View {
             guard let patterns else { return }
             weakens = nil
             let restored = Backup.plan(onto: current, from: content, keepPrevious: false, now: .now, held: mine, judge: false).setup
-            let found = await Task.detached(priority: .userInitiated) { Backup.weakens(current, restored, apps: patterns) }.value
+            let devices = model.vpn.state.tsExitNodes.map { (id: $0.id, ip: $0.ip, name: $0.name, dns: $0.dns) }
+            let nets = current.home.nbAccount.flatMap { model.store.netbirdRules(for: $0) }?.nets ?? .init()
+            let found = await Task.detached(priority: .userInitiated) { Backup.weakens(current, restored, apps: patterns, devices: devices, nbNets: nets) }.value
             if !Task.isCancelled { weakens = found }
         }
         .onAppear {
@@ -440,6 +445,7 @@ private struct RestoreSheet: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("In this backup").overline()
                 Text(Backup.inBackup(content.summary)).fixedSize(horizontal: false, vertical: true)
+                if let wifi = BackupTexts.restoresWifi(content.wifi, replacing: model.store.networks) { Text(wifi).fixedSize(horizontal: false, vertical: true) }
                 Text("It replaces").overline().padding(.top, 4)
                 Text(Backup.replaces(plan.replaces, keptAs: plan.keptAs)).fixedSize(horizontal: false, vertical: true)
                 ForEach(plan.summaryWarnings, id: \.self) { warning in

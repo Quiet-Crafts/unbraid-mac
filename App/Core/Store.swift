@@ -60,6 +60,7 @@ final class Store {
     private let dir: URL
     private let vault: Sealed
     private let defaults: UserDefaults
+    private let netbirdSupported: Bool
     // Supplied only with a provisioned, pinned sidecar. Production has no publication session yet.
     private let publicationLock: PublicationLock?
 
@@ -83,6 +84,8 @@ final class Store {
                 issuedTailscaleKey = nil
                 invalidateTailscaleSubmission()
             }
+            // Recovering the actual setup from a stand-in doesn't change accounts on disk.
+            if !held.contains("setup.bin"), setup.home.nbAccount != oldValue.home.nbAccount { clearNetbirdMap() }
             if setup.operationalTailscaleName != oldValue.operationalTailscaleName { renewStamp() }
         }
     }
@@ -182,12 +185,14 @@ final class Store {
     @ObservationIgnored private var linksVersion = 0
 
     init(dir: URL = URL.applicationSupportDirectory.appending(path: "unbraid"), vault: Sealed? = nil,
-         defaults: UserDefaults = .standard, publicationLock: PublicationLock? = nil) {
+         defaults: UserDefaults = .standard, publicationLock: PublicationLock? = nil, netbirdSupported: Bool = Setup.netbirdSupported) {
         let vault = vault ?? Sealed(dir: dir)
+        self.netbirdSupported = netbirdSupported
         self.dir = dir
         self.vault = vault
         self.defaults = defaults
         self.publicationLock = publicationLock
+        Self.oweRetiring(defaults)
         _ = Sealed.sweepTemps(dir)
         if defaults.bool(forKey: "linksCleanupPending") {
             let remaining = Self.delete(dir, ["links.bin"])
@@ -209,9 +214,12 @@ final class Store {
         let readable = { (name: String) in !left.contains(name) }
         var unkept: Set<String> = []
         var blocked: SetupBlockObservation?
-        let loaded = readable("setup.bin") ? Self.load(vault, "setup.bin", Setup.self, dir, keyed: keyed, unkept: &unkept, blocked: &blocked) : nil
+        // Only a Mac without a saved setup is new: one that can't be read held someone's choices.
+        let new = !FileManager.default.fileExists(atPath: dir.appending(path: "setup.bin").path)
+        let loaded = readable("setup.bin") ? Self.load(vault, "setup.bin", Setup.self, dir, keyed: keyed, unkept: &unkept,
+                                                       blocked: &blocked, netbirdSupported: netbirdSupported) : nil
         setupBlock = blocked
-        var s = loaded ?? Setup()
+        var s = loaded.map(Backup.linked) ?? Setup(pristine: new)
         if loaded != nil, s.profileSalt == nil { s.profileSalt = UUID().uuidString }
         setup = s
         widgetSetupReady = loaded != nil
@@ -227,7 +235,7 @@ final class Store {
         let kept = NudgeState.load(defaults), noted = Nudges.installed(kept, now: .now)
         nudge = noted
         if noted != kept { noted.save(defaults) }
-        if loaded != nil, loaded?.profileSalt == nil { save("setup", setup) }
+        if loaded != nil, loaded?.profileSalt == nil || loaded != setup { save("setup", setup) }
         // Kept in plain defaults before it moved into the sealed setup: Tailscale's own domain carries over, any other is
         // asked about again (a file any process running as the user can write is no one's consent).
         if held.isEmpty, !newerSetup, let legacy = defaults.string(forKey: "tsSuffix") {
@@ -235,6 +243,7 @@ final class Store {
             defaults.removeObject(forKey: "tsSuffix")
         }
         loadNetworks(keyed: keyed, readable: readable("networks.bin"))
+        loadTsAccounts(keyed: keyed)
     }
 
     // A busy or unavailable gate leaves the write pending. If the gate is lost after the
@@ -256,12 +265,36 @@ final class Store {
         // The real files first, if they can be opened now: the change then applies to them, never to the stand-in.
         reloadHeld()
         var s = Self.edited(setup, f)
-        guard s != setup || s.profileSalt != setup.profileSalt else { return }
+        guard s != setup || s.profileSalt != setup.profileSalt || s.pristine != setup.pristine else { return }
         if s.profileSalt == nil { s.profileSalt = UUID().uuidString }
         withdrawPublication()
         setup = s
         // A keychain hiccup must not lose the change in memory; the next change writes again.
         save("setup", s)
+    }
+
+    func editProfile(_ old: String, to name: String?) -> Bool {
+        reloadHeld()
+        guard !setupStandIn, !tsAccountsHeld, !forgetAllRequested,
+              setup.profiles.contains(where: { $0.name == old }) else { return false }
+        if let name, setup.profileName(name, except: old) != name { return false }
+        if name == old { return true }
+        if let name {
+            var accounts = tsAccounts
+            if accounts.stageProfileRename(old, to: name), !saveTsAccounts(accounts) { return false }
+        }
+        // The old name's parked choices go once the setup without it is on disk: a crash before that finds them under
+        // whichever name the saved setup has. Not when a profile took the name again meanwhile.
+        afterSave("setup") { [weak self] in
+            guard let self, !setup.profiles.contains(where: { $0.name == old }) else { return }
+            var accounts = tsAccounts
+            if accounts.editProfile(old, to: nil) { _ = saveTsAccounts(accounts) }
+        }
+        update { s in
+            if let name { s.rename(old, name) }
+            else { s.forget(old) }
+        }
+        return true
     }
 
     /// Queue the app's credential clear for the normal quit drain even while the remote logout waits.
@@ -279,15 +312,22 @@ final class Store {
     nonisolated static func edited(_ setup: Setup, _ f: (inout Setup) -> Void) -> Setup {
         var s = setup
         f(&s)
-        if s.home.tsDns != nil {
+        if s.home.tsAccount == setup.home.tsAccount, s.home.tsDns != nil {
             let hasNewKey = s.home.tsAuthKey.map { setup.home.tsAuthKey?.utf8.elementsEqual($0.utf8) != true } ?? false
             if hasNewKey || !TsLogin.sameServer(setup.home.tsControlUrl, s.home.tsControlUrl) {
                 s.home.tsDns = nil
             }
         }
+        if let filter = s.home.nbFilter, !s.home.netbird || !s.home.netbirdReady || filter != s.prefs.filter.server?.address {
+            s.home.nbFilter = nil
+        }
+        // Trusted for one home tunnel: another one, or none, starts untrusted.
+        if s.home.pauseOnWifi != nil, s.home.wg?.publicKey != setup.home.wg?.publicKey { s.home.pauseOnWifi = nil }
         if s.apps.values.contains(BLOCK), s.prefs.killLevel == .off, setup.prefs.killLevel != .off { s.prefs.killLevel = setup.prefs.killLevel }
         s.requireKillSwitchForBlocks()
         s.profiles = s.saved
+        if s.routes != setup.routes || s.defaultRoute != setup.defaultRoute || s.apps != setup.apps || s.sites != setup.sites
+            || s.profiles != setup.profiles || s.profile != setup.profile { s.pristine = false }
         return s
     }
 
@@ -517,6 +557,7 @@ final class Store {
             }
         }
         accounts[provider] = blob
+        if setup.pristine { update { $0.pristine = false } }
         if provider == "mullvad" { receiptDeparting = false }
         // A sign-out that couldn't be written would come back after a restart: say so like any unsaved change.
         save("accounts", accounts, completion: completion)
@@ -577,6 +618,10 @@ final class Store {
         do {
             try keepCopy("setup.bin", expectedDigest: expectedDigest)
             if FileManager.default.fileExists(atPath: dir.appending(path: "networks.bin").path) { try keepCopy("networks.bin") }
+            if FileManager.default.fileExists(atPath: dir.appending(path: "tailscale.bin").path) {
+                try keepCopy("tailscale.bin")
+                guard vault.write("tailscale.bin", nil) else { return .copyFailed }
+            }
         } catch is SetupChanged {
             setupBlock?.unsupportedReset = nil
             return .changed
@@ -584,6 +629,9 @@ final class Store {
             Log.error("store: newer setup not kept, nothing replaced", error: error)
             return .copyFailed
         }
+        tsAccounts = TsAccounts()
+        tsAccountsHeld = false
+        oweErase(account: nil)
         setupBlock = nil
         setupUnsaved = false
         var s = Setup()
@@ -618,13 +666,17 @@ final class Store {
     @discardableResult
     func reloadHeld() -> Set<String> {
         reloadNetworks()
+        if tsAccountsHeld, vault.keyAvailable { loadTsAccounts(keyed: true) }
         guard !held.isEmpty, vault.keyAvailable else { return [] }
         // With the key read, a file that still won't open is kept as ".bad" before the stand-in may be written over it.
         var migrate = false, unkept: Set<String> = []
         var blocked: SetupBlockObservation?
-        if held.contains("setup.bin"), var s = Self.load(vault, "setup.bin", Setup.self, dir, keyed: true, unkept: &unkept, blocked: &blocked) {
-            migrate = s.profileSalt == nil
-            if migrate { s.profileSalt = UUID().uuidString }
+        if held.contains("setup.bin"), var s = Self.load(vault, "setup.bin", Setup.self, dir, keyed: true, unkept: &unkept,
+                                                          blocked: &blocked, netbirdSupported: netbirdSupported) {
+            let linked = Backup.linked(s)
+            migrate = s.profileSalt == nil || linked != s
+            s = linked
+            if s.profileSalt == nil { s.profileSalt = UUID().uuidString }
             setup = s; setupUnsaved = false; widgetSetupReady = true
         }
         if held.contains("accounts.bin"), let a = Self.load(vault, "accounts.bin", [String: String].self, dir, keyed: true, unkept: &unkept) { accounts = a; accountsUnsaved = false }
@@ -699,7 +751,7 @@ final class Store {
             return false
         }
         pendingTailscaleWipeStep = step
-        noteExtensionWipe(preserveSubmission: true)
+        oweErase(account: setup.home.tsAccount ?? "", preserveSubmission: true)
         return true
     }
 
@@ -755,6 +807,7 @@ final class Store {
         if !preserveSubmission { invalidateTailscaleSubmission() }
         pendingTailscaleKeyWrite?.revoke()
         defaults.set(true, forKey: "extensionWipePending")
+        eraseRevision += 1
     }
 
     @ObservationIgnored private var tailscaleKeyIntentID: UUID?
@@ -1199,6 +1252,93 @@ final class Store {
         persistForgetting()
     }
 
+    private(set) var tsAccounts = TsAccounts()
+    private(set) var tsAccountsHeld = false
+
+    private func loadTsAccounts(keyed: Bool) {
+        let file = "tailscale.bin"
+        guard !forgetting.contains(file), FileManager.default.fileExists(atPath: dir.appending(path: file).path) else {
+            tsAccountsHeld = false
+            return
+        }
+        var unkept: Set<String> = []
+        let saved = SavedDecoding.$format11DNS.withValue(true) {
+            Self.load(vault, file, TsAccounts.self, dir, keyed: keyed, unkept: &unkept)
+        }
+        tsAccountsHeld = saved == nil && (!keyed || !unkept.isEmpty)
+        if var saved {
+            saved.entries = saved.entries.map { $0.withoutNetbird() }
+            tsAccounts = saved
+        }
+    }
+
+    /// The outgoing account must be safe on disk before a setup can point at another one.
+    @discardableResult
+    func saveTsAccounts(_ list: TsAccounts) -> Bool {
+        var list = list
+        list.entries = list.entries.map { $0.withoutNetbird() }
+        guard !tsAccountsHeld, !setupStandIn, !forgetAllRequested, list.entries.count <= 8,
+              list.entries.allSatisfy({ $0.id.isEmpty || ConfigVet.validAccount($0.id) }),
+              let data = try? Setup.trustedEncoder().encode(list), vault.write("tailscale.bin", data) else { return false }
+        written("tailscale.bin", forgetEpoch)
+        tsAccounts = list
+        return true
+    }
+
+    // MARK: The last network report from this Mac's NetBird account
+
+    private nonisolated static let netbirdMapFile = "netbird-map.bin"
+    @ObservationIgnored private var netbirdMapLoaded = false
+    @ObservationIgnored private var netbirdMapVersion = 0
+    @ObservationIgnored private var netbirdMap: NbStatus.SavedMap?
+
+    func netbirdRules(for account: String) -> NbStatus.Rules? { netbirdReport(for: account)?.rules }
+
+    func netbirdExitNodes(for account: String) -> [NbStatus.ExitNode] { netbirdReport(for: account)?.exitNodes ?? [] }
+
+    private func netbirdReport(for account: String) -> NbStatus.SavedMap? {
+        guard !setupStandIn, !forgetAllRequested, setup.home.nbAccount == account else { return nil }
+        if !netbirdMapLoaded {
+            netbirdMapLoaded = true
+            if !awaitsDeletion(Self.netbirdMapFile), let data = vault.read(Self.netbirdMapFile) {
+                netbirdMap = NbStatus.SavedMap.open(data, account: account)
+            }
+        }
+        return netbirdMap?.account == account ? netbirdMap : nil
+    }
+
+    func saveNetbirdRules(_ rules: NbStatus.Rules, exitNodes: [NbStatus.ExitNode], account: String) {
+        guard !setupStandIn, !forgetAllRequested, setup.home.nbAccount == account else { return }
+        let map = NbStatus.SavedMap(account: account, rules: rules, exitNodes: exitNodes)
+        guard netbirdReport(for: account) != map else { return }
+        let epoch = forgetEpoch, version = netbirdMapVersion
+        netbirdMap = map
+        FileWork.shared.submit { [vault, weak self] in
+            let file = Self.netbirdMapFile
+            let ok = (try? JSONEncoder().encode(map)).map { vault.write(file, $0) } ?? false
+            Task { @MainActor in
+                guard let self, version == self.netbirdMapVersion else { return }
+                if ok { self.written(file, epoch) }
+                else if self.netbirdMap == map { self.netbirdMap = nil }
+            }
+        }
+    }
+
+    private func clearNetbirdMap() {
+        netbirdMapLoaded = true
+        netbirdMap = nil
+        netbirdMapVersion += 1
+        let file = Self.netbirdMapFile, epoch = forgetEpoch, version = netbirdMapVersion
+        forgetting.insert(file)
+        persistForgetting()
+        FileWork.shared.submit { [vault, weak self] in
+            guard vault.write(file, nil) else { Log.error("store: not deleted", facts: "netbird map"); return }
+            Task { @MainActor in
+                if let self, version == self.netbirdMapVersion { self.written(file, epoch) }
+            }
+        }
+    }
+
     // MARK: Networks that switch profile by themselves (sealed: they say where this Mac goes)
 
     /// The networks the user remembered and the profile for each. Kept apart from the setup, in its own sealed file: a
@@ -1274,6 +1414,12 @@ final class Store {
             guard let data = try? JSONEncoder().encode(cache), vault.write(Self.countryFile(provider), data) else { return }
             try? FileManager.default.removeItem(at: dir.appending(path: "countries-\(provider).json")) // the plain file of older builds
         }
+    }
+
+    /// A list that no longer fits the provider's options: not offered again, even if the next fetch fails.
+    func forgetCountries(_ provider: String) {
+        let file = dir.appending(path: Self.countryFile(provider))
+        FileWork.shared.submit { try? FileManager.default.removeItem(at: file) }
     }
 
     // MARK: Last good tunnels (hold keys, so sealed)
@@ -1515,11 +1661,60 @@ final class Store {
 
     /// The extension still holds a sealed copy of the setup and a Tailscale identity that a sign-out asked it to erase,
     /// and it hasn't confirmed: every start erases first, and a tunnel still running isn't taken over. Not secret.
+    var pendingErasures: [String?] {
+        guard extensionWipePending else { return [] }
+        // An older version only had the flag. Its sole account used the original record.
+        guard let ids = defaults.stringArray(forKey: "tailscaleErasures") else { return [""] }
+        return ids.contains("*") ? [nil] : ids
+    }
+
+    func oweErase(account: String?, preserveSubmission: Bool = false) {
+        var ids = Set(pendingErasures.map { $0 ?? "*" })
+        ids.insert(account ?? "*")
+        defaults.set(ids.sorted(), forKey: "tailscaleErasures")
+        noteExtensionWipe(preserveSubmission: preserveSubmission)
+    }
+
+    /// The account a sign-out that leaves the VPN on is erasing (`TailscaleSignOut`). Not an owed erase, which would hold
+    /// back the very engine change that lets go of the account; on disk, so a quit or crash meanwhile owes it at the next
+    /// launch (`oweRetiring`).
+    private(set) var retiringErase: String?
+    private static let retiringKey = "tailscaleRetiring"
+
+    /// Turns the owed erase of [account] into a retiring one. False when anything else is owed too: that needs the VPN off.
+    func retireErase(account: String) -> Bool {
+        guard pendingErasures == [account] else { return false }
+        // This record first: a crash between the two leaves both, never neither.
+        defaults.set(account, forKey: Self.retiringKey)
+        retiringErase = account
+        extensionWipePending = false
+        return true
+    }
+
+    /// The extension erased it, or it is owed again (`oweErase` first).
+    func endRetiring() {
+        defaults.removeObject(forKey: Self.retiringKey)
+        retiringErase = nil
+    }
+
+    private static func oweRetiring(_ defaults: UserDefaults) {
+        guard let account = defaults.string(forKey: retiringKey) else { return }
+        let owed = defaults.bool(forKey: "extensionWipePending") ? defaults.stringArray(forKey: "tailscaleErasures") ?? [""] : []
+        defaults.set(Set(owed + [account]).sorted(), forKey: "tailscaleErasures")
+        defaults.set(true, forKey: "extensionWipePending")
+        defaults.removeObject(forKey: retiringKey)
+    }
+
+    private var eraseRevision = 0
     var extensionWipePending: Bool {
-        get { defaults.bool(forKey: "extensionWipePending") }
+        get { _ = eraseRevision; return defaults.bool(forKey: "extensionWipePending") }
         set {
-            if newValue { noteExtensionWipe(preserveSubmission: false) }
-            else { defaults.set(false, forKey: "extensionWipePending") }
+            if newValue { oweErase(account: nil) }
+            else {
+                defaults.set(false, forKey: "extensionWipePending")
+                defaults.removeObject(forKey: "tailscaleErasures")
+                eraseRevision += 1
+            }
         }
     }
     /// The user read what unbraid does with the app list and network traffic.
@@ -1604,6 +1799,7 @@ final class Store {
         accounts = [:]
         setup = Setup(routes: [], defaultRoute: DIRECT)
         networks = NetworkRules(); networksHeld = false
+        tsAccounts = TsAccounts(); tsAccountsHeld = false
         tsSuffix = nil
         let all = forgetting
         linksVersion += 1
@@ -1631,7 +1827,10 @@ final class Store {
         persistForgetting()
     }
 
-    nonisolated static func isFullDeletion(_ pending: Set<String>) -> Bool { !pending.isEmpty && pending == Set(credentialFiles) }
+    nonisolated static func isFullDeletion(_ pending: Set<String>) -> Bool {
+        let files = Set(credentialFiles)
+        return pending == files || pending == files.subtracting([netbirdMapFile, "\(netbirdMapFile).bad"])
+    }
 
     private func persistForgetting() {
         // A write or a smaller cleanup during the stop cannot withdraw the full deletion request.
@@ -1642,7 +1841,7 @@ final class Store {
     /// Everything that holds credentials: the setup, accounts, cached tunnels, the running tunnel's state, the record of
     /// what the extension sealed, the remembered networks, copies kept of unreadable ones, and a newer unbraid's setup
     /// and networks kept by Start Fresh.
-    nonisolated static let credentialFiles = ["accounts.bin", "setup.bin", "links.bin", "running.bin", "sealed.bin", "airvpn-devices.bin", "networks.bin", receiptFile].flatMap { [$0, "\($0).bad"] } + ["setup.bin.newer", "networks.bin.newer"]
+    nonisolated static let credentialFiles = ["accounts.bin", "setup.bin", "links.bin", "running.bin", "sealed.bin", "airvpn-devices.bin", "networks.bin", "tailscale.bin", netbirdMapFile, receiptFile].flatMap { [$0, "\($0).bad"] } + ["setup.bin.newer", "networks.bin.newer", "tailscale.bin.newer"]
         + KeyRenewal.Provider.allCases.map(\.file)
 
     /// The files a deletion still has to finish. Earlier versions kept only "something is pending" (true): all of them.
@@ -1684,11 +1883,13 @@ final class Store {
     /// [unkept]: damaged files that couldn't be kept as ".bad", to be held.
     /// [blocked]: a readable setup with an unsupported format or DNS policy; preserve the original without copying it.
     private nonisolated static func load<T: Decodable>(_ vault: Sealed, _ name: String, _ type: T.Type, _ dir: URL?, keyed: Bool,
-                                                       unkept: inout Set<String>, blocked: inout SetupBlockObservation?) -> T? {
+                                                       unkept: inout Set<String>, blocked: inout SetupBlockObservation?,
+                                                       netbirdSupported: Bool = Setup.netbirdSupported) -> T? {
         // `keyed` is asked before the read: a found key stays cached, so the read used it, and a key that turns up only
         // after a failed read can't make a healthy file look bad.
         if let data = vault.read(name) {
-            let decoder = name == "setup.bin" ? Setup.trustedDecoder() : JSONDecoder()
+            let decoder = name == "setup.bin" || name == "tailscale.bin" ? Setup.trustedDecoder() : JSONDecoder()
+            if name == "setup.bin" { decoder.userInfo[Setup.readNetbird] = netbirdSupported }
             do { return try SavedDecoding.$strict.withValue(true, operation: { try decoder.decode(type, from: data) }) }
             catch let reason as Setup.Newer {
                 blocked = .init(reason: .newer(format: reason.format))
@@ -2013,7 +2214,7 @@ private nonisolated final class PendingTailscaleKeyWrite: Sendable {
     struct Binding: Equatable {
         private let fields: [Data?]
         init(_ home: Home) {
-            fields = [home.tsAuthKey, home.tsControlUrl, home.tsEnrolled, home.tsMethod?.rawValue].map { $0.map { Data($0.utf8) } }
+            fields = [home.tsAccount, home.tsAuthKey, home.tsControlUrl, home.tsEnrolled, home.tsMethod?.rawValue].map { $0.map { Data($0.utf8) } }
         }
     }
 

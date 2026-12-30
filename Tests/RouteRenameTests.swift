@@ -154,4 +154,25 @@ final class RouteRenameTests: XCTestCase {
         XCTAssertFalse(s.label("p1").contains("proton"), s.label("p1"))
         XCTAssertTrue(s.label("p1").contains("Proton VPN"))
     }
+
+    func testPinnedServerNamesTheRoute() {
+        let pin = Server(name: "nl1", host: "nl1.example", ip: "", publicKey: "", load: 0)
+        let route = Route(id: "r1", loc: Location(provider: "nord", countryId: 153, countryCode: "NL", country: "Netherlands", pinned: pin))
+        let setup = Setup(routes: [route], defaultRoute: "r1")
+        XCTAssertEqual(setup.label("r1"), "nl1")
+        let id = StatsMath.idOf(route, setup: setup)
+        XCTAssertEqual(StatsMath.capturedLabel(id, setup: setup, tsNames: [:])?.name, "nl1")
+    }
+
+    func testPinnedServerNamesTheRouteInSpeedTestChoices() {
+        let pin = Server(name: "nl1", host: "nl1.example", ip: "", publicKey: "", load: 0)
+        let route = Route(id: "r1", loc: Location(provider: "nord", countryId: 153, countryCode: "NL", country: "Netherlands", pinned: pin))
+        XCTAssertEqual(route.choiceName, "nl1")
+        XCTAssertEqual(route.loc.pinName, "nl1")
+        let pia = Location(provider: "pia", pinned: Server(name: "nl1", host: "nl1.example", ip: "", publicKey: "", load: 0, city: "Amsterdam"))
+        XCTAssertEqual(pia.pinName, "Amsterdam · nl1")
+        XCTAssertEqual(pia.label, "Amsterdam · nl1")
+        let s = Setup(routes: [route], defaultRoute: route.id)
+        XCTAssertEqual(StatsMath.statsExits(setup: s, stored: [:])[StatsMath.idOf(route, setup: s)]?.name, "nl1")
+    }
 }

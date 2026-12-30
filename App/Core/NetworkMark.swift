@@ -17,17 +17,6 @@ nonisolated enum NetworkMark {
         SHA256.hash(data: Data("\(salt)|\(router)".utf8)).prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 
-    /// The network the Mac is on now, as a reading: the fingerprints of its routers (`NetworkRules.members`); nil when it
-    /// has no router to tell it by (no network, one whose router hasn't answered yet, or one this app can't tell apart:
-    /// see above). `interface`: the one macOS prefers (Wi-Fi or Ethernet, never a tunnel). The IPv6 routers first,
-    /// always: the two ways would otherwise take turns naming one network.
-    static func current(salt: String, interface: String) async -> String? {
-        let routers = routers6(on: interface, routes: table(AF_INET6, RTF_GATEWAY))
-        if !routers.isEmpty { return reading(routers.map { mark(salt: salt, router: "v6 " + $0) }) }
-        guard let gateway = gateway(on: interface, routes: routes()), let hardware = await hardware(of: gateway, on: interface) else { return nil }
-        return mark(salt: salt, router: "mac " + hardware)
-    }
-
     /// Several routers' fingerprints as one reading, the same in any order; one router's is its fingerprint alone.
     static func reading(_ marks: [String]) -> String { Set(marks).sorted().joined(separator: ",") }
 
@@ -120,28 +109,16 @@ nonisolated enum NetworkMark {
         }
     }
 
-    /// The hardware address of IPv4 `address` on the local network, as macOS's own `arp` reports it; nil when it isn't
-    /// known, which it never is to an app without access to the local network. The interface's whole table is
-    /// listed: asked for one address, `arp` looks it up through the routing table, which sends it into the VPN's tunnel
-    /// while one runs, and finds no entry.
-    static func hardware(of address: String, on interface: String) async -> String? {
-        guard address.split(separator: ".").count == 4, address.allSatisfy({ $0.isNumber || $0 == "." }),
-              interface.allSatisfy({ $0.isLetter || $0.isNumber }) else { return nil }
-        return await withCheckedContinuation { done in
-            DispatchQueue.global(qos: .utility).async {
-                let p = Process(), pipe = Pipe()
-                p.executableURL = URL(fileURLWithPath: "/usr/sbin/arp")
-                p.arguments = ["-a", "-n", "-i", interface]
-                p.standardOutput = pipe; p.standardError = FileHandle.nullDevice; p.standardInput = FileHandle.nullDevice
-                guard (try? p.run()) != nil else { return done.resume(returning: nil) }
-                // It only reads a table: a few milliseconds. One that hangs is ended, and counts as no answer.
-                let limit = DispatchWorkItem { if p.isRunning { p.terminate() } }
-                DispatchQueue.global().asyncAfter(deadline: .now() + 2, execute: limit)
-                let data = pipe.fileHandleForReading.readDataToEndOfFile()
-                p.waitUntilExit(); limit.cancel()
-                done.resume(returning: p.terminationStatus == 0 ? parseArp(String(decoding: data.prefix(1 << 20), as: UTF8.self), for: address) : nil)
-            }
+    /// The gateway's hardware address from the kernel, never an entry on another interface.
+    static func neighbour(_ gateway: String, on name: String, neighbours: [Record]) -> String? {
+        for r in neighbours where r.interface == name && v4(r.addresses[0]) == gateway {
+            // sockaddr_dl: the link address follows the interface name in sdl_data.
+            guard let a = r.addresses[1], a.count >= 8, a[1] == AF_LINK, a[6] == 6 else { continue }
+            let bytes = a.dropFirst(8 + Int(a[5])).prefix(6)
+            guard bytes.count == 6, bytes.contains(where: { $0 != 0 }), bytes.contains(where: { $0 != 255 }) else { continue }
+            return bytes.map { String(format: "%02x", $0) }.joined(separator: ":")
         }
+        return nil
     }
 
     /// The hardware address in `arp -n` output, each part two digits ("0:1b:…" → "00:1b:…"): on the line for `address`

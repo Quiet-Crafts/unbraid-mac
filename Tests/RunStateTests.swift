@@ -115,6 +115,25 @@ final class RunStateTests: XCTestCase {
         XCTAssertEqual(state.protection(blocked: []), true)
         XCTAssertEqual(state.protection(blocked: ["nl"]), false)
     }
+    func testTailscaleExitOnlyProtectsWhileRunning() {
+        let exit = Route(id: "ts", tsExit: "100.64.0.2")
+        var setup = Setup(routes: [exit], defaultRoute: exit.id, apps: ["blocked": BLOCK])
+        setup.prefs.killSwitch = true
+        var state = RunState()
+        state.committed(revision: RunState.revision(setup), setup: setup, fresh: true)
+        XCTAssertEqual(state.protection(blocked: []), false)
+        for backend in ["NeedsLogin", "NeedsMachineAuth", "Starting", "Stopped"] {
+            XCTAssertEqual(state.protection(blocked: [], tailscale: TailscaleStatus(backend)), false, backend)
+        }
+        XCTAssertEqual(state.protection(blocked: [], tailscale: TailscaleStatus("Running")), true)
+        XCTAssertEqual(state.protection(blocked: [exit.id], tailscale: .connected), false)
+
+        setup.routes.append(Route(id: "other"))
+        setup.sites["example.org"] = "other"
+        state.committed(revision: RunState.revision(setup), setup: setup, fresh: true)
+        XCTAssertEqual(state.protection(blocked: [], tailscale: .stopped), true)
+    }
+
     func testStandInsKeepTheLastAppliedSetupForRollback() {
         var state = RunState()
         let setup = Setup(), revision = RunState.revision(setup)

@@ -33,8 +33,10 @@ nonisolated enum BackupTexts {
     static let needsConfig = "Needs its config again"
 
     /// The save sheet's line under its title.
-    static func saveFacts(_ s: Setup, keys: Bool) -> String {
-        "One file, locked with a passphrase you choose. " + Backup.holds(Backup.Summary(Backup.contents(s, keys: keys)))
+    static func saveFacts(_ s: Setup, keys: Bool, wifi: Backup.Wifi? = nil) -> String {
+        var summary = Backup.Summary(Backup.contents(s, keys: keys))
+        summary.wifiNames = wifi?.names.count ?? 0
+        return "One file, locked with a passphrase you choose. " + Backup.holds(summary)
     }
 
     /// Why "Save Backup…" can't be clicked yet, and what to say about it.
@@ -107,6 +109,23 @@ nonisolated enum BackupTexts {
         var style = Date.FormatStyle(date: .abbreviated, time: .omitted, locale: locale)
         style.timeZone = timeZone
         return "\(file) · saved \(c.created.formatted(style)) with unbraid" + (c.app.isEmpty ? "" : " \(c.app)")
+    }
+
+    /// How many Wi-Fi assignments change, without showing their names.
+    static func restoresWifi(_ wifi: Backup.Wifi?, replacing current: NetworkRules) -> String? {
+        guard let wifi else { return nil }
+        func count(_ n: Int) -> String { "\(n) assignment\(n == 1 ? "" : "s")" }
+        var removed = 0, replaced = 0
+        for (name, profile) in current.onWifi {
+            if let i = wifi.names.index(forKey: name), wifi.names[i].key.utf8.elementsEqual(name.utf8) {
+                if wifi.names[i].value != profile { replaced += 1 }
+            } else { removed += 1 }
+        }
+        let incoming = wifi.names.isEmpty ? "no assignments" : count(wifi.names.count)
+        var text = "Switch profiles by Wi-Fi name will be \(wifi.on ? "on" : "off"), with \(incoming)."
+        if removed > 0 { text += " This removes \(count(removed)) on this Mac." }
+        if replaced > 0 { text += " This replaces \(count(replaced)) on this Mac." }
+        return text
     }
 
     /// The switch Restore waits for when the backup holds a server the import would warn about (`Plan.weak`).
@@ -186,8 +205,11 @@ nonisolated enum BackupTexts {
         return "\(host):\(port)"
     }
 
+    enum TailscaleSignIn { case done, none, ended }
+
     /// What else the restore does, each said only when it is true.
-    static func restoreNotes(_ plan: Backup.Plan, accounts: [String: String], tunnelUp: Bool,
+    /// [tailscale]: this Mac's own sign-in, which a restore never brings.
+    static func restoreNotes(_ plan: Backup.Plan, accounts: [String: String], tailscale: TailscaleSignIn = .done, tunnelUp: Bool,
                              includeSummaryWarnings: Bool = true, comparison: RestoreComparison? = nil) -> [String] {
         var notes = includeSummaryWarnings ? plan.summaryWarnings : []
         let names = plan.needConfig.map { "\"\($0)\"" }
@@ -203,6 +225,21 @@ nonisolated enum BackupTexts {
         }
         if plan.setup.routes.contains(where: { !$0.imported && accounts[$0.loc.provider] == nil }) {
             notes.append("Routes on a provider you aren't signed in to stay blocked until you sign in.")
+        }
+        let exit = plan.setup.routes.contains { $0.tsExit != nil }
+        if tailscale != .done, exit || plan.setup.prefs.dnsRules.contains(where: { $0.via == .tailscale }) {
+            let (why, again) = tailscale == .ended ? ("The Tailscale sign-in on this Mac has ended.", " again") : ("This Mac isn't signed in to Tailscale.", "")
+            let what = exit ? "Routes through a Tailscale exit have no internet" : "What goes through Tailscale is blocked"
+            notes.append("\(why) \(what) until you sign in\(again) under Settings › Tailscale.")
+        }
+        let nbExit = plan.setup.routes.contains { $0.nbExit != nil }
+        let nbRules = plan.setup.prefs.dnsRules.contains { $0.via == .netbird }
+        if !plan.setup.home.netbirdReady, nbExit || nbRules {
+            let what = nbExit ? "Routes through a NetBird exit have no internet" : "What goes through NetBird is blocked"
+            notes.append("\(what) until you sign in on this Mac.")
+        }
+        if nbRules, !plan.setup.home.netbird {
+            notes.append("NetBird Local names rules need “Reach your NetBird network” turned on.")
         }
         if plan.dropsHome { notes.append("The Home WireGuard tunnel on this Mac is removed: this backup has none.") }
         notes += plan.weakens
@@ -286,9 +323,10 @@ nonisolated extension BackupFile {
     /// reaching the drive is unconfirmed. Slow (the key derivation): never on the main actor.
     /// [passwords]: proxy server passwords by keychain item; nil reads this Mac's (`Socks5Secrets`), with keys only.
     @discardableResult
-    static func save(_ setup: Setup, app: String, keys: Bool, passphrase: String, to url: URL, now: Date = .now, passwords: [String: String]? = nil) throws -> Bool {
-        var plain = Backup.export(setup, app: app, created: now, keys: keys, passwords: passwords ?? (keys ? Socks5Secrets.passwords(setup) : [:]))
+    static func save(_ setup: Setup, app: String, keys: Bool, passphrase: String, to url: URL, now: Date = .now, passwords: [String: String]? = nil, wifi: Backup.Wifi? = nil) throws -> Bool {
+        var plain = Backup.export(setup, app: app, created: now, keys: keys, passwords: passwords ?? (keys ? Socks5Secrets.passwords(setup) : [:]), wifi: wifi)
         defer { plain.withUnsafeMutableBytes { if let p = $0.baseAddress { _ = memset_s(p, $0.count, 0, $0.count) } } }
+        guard plain.count <= maxSize else { throw Failure.tooLarge }
         // Read back before anything is written: a backup that couldn't be restored is said now, while the setup is
         // still here to mend, not on the day it is needed.
         do { _ = try Backup.read(plain) }

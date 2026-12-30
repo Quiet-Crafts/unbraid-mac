@@ -3,10 +3,19 @@ import Foundation
 /// Chooses the tunnel each active route runs.
 nonisolated enum LinkPicker {
     enum Blocked: Equatable, Sendable {
-        case signedOut(String), refused(String, String), removed(String), unreachable(String), noLongerOffered(String), clash, waiting
+        case signedOut(String), refused(String, String), removed(String), unreachable(String), noLongerOffered(String), noLongerOfferedInGroup(String), clash, waiting
         /// Restored from a backup saved without keys (`Route.keyless`): refused, never retried, until its config is back.
         case keyLeftOut
         case nativeEntryRemoved(server: String, message: String)
+        /// A second Tailscale exit route on another node: only an edit changes it.
+        case otherExit(String)
+
+        var needsSignIn: Bool {
+            switch self {
+            case .signedOut, .refused, .removed: true
+            default: false
+            }
+        }
 
         var text: String {
             switch self {
@@ -15,10 +24,12 @@ nonisolated enum LinkPicker {
             case .removed(let provider): "\(provider) no longer has this Mac. Sign in again."
             case .unreachable(let message): message
             case .noLongerOffered(let server): "\(server) is no longer offered. Pick another server"
+            case .noLongerOfferedInGroup(let server): "\(server) is no longer offered in this server group. Pick another server"
             case .clash: Compiler.clashMessage
             case .waiting: "waiting for a server"
             case .nativeEntryRemoved(_, let message): message
             case .keyLeftOut: "needs its config again"
+            case .otherExit(let message): message
             }
         }
     }
@@ -51,7 +62,7 @@ nonisolated enum LinkPicker {
                 let source: Route
                 let removal: Blocked
                 switch reason {
-                case .noLongerOffered:
+                case .noLongerOffered, .noLongerOfferedInGroup:
                     source = route
                     removal = reason
                 case .nativeEntryRemoved(let server, _):
@@ -76,29 +87,52 @@ nonisolated enum LinkPicker {
 
         func nativeEntryReason(for route: Route, in setup: Setup) -> Blocked? {
             guard route.viaNative, let entry = route.via.flatMap(setup.route),
-                  case .noLongerOffered(let server)? = reason(for: entry) else { return nil }
+                  let reason = reason(for: entry) else { return nil }
+            let server: String
+            switch reason {
+            case .noLongerOffered(let s), .noLongerOfferedInGroup(let s): server = s
+            default: return nil
+            }
             return LinkPicker.nativeEntryRemoved(route, entry: entry, server: server)
         }
 
-        private func appliedRemoval(for route: Route, in input: Compiler.Input) -> Blocked? {
-            guard !input.blocked.contains(route.id), let link = input.links[route.id], LinkPicker.hopped(link) else { return nil }
-            return nativeEntryReason(for: route, in: input.setup)
+        private func appliedRemoval(for route: Route, in input: Compiler.Input, includingNordPins: Bool) -> Blocked? {
+            guard !input.blocked.contains(route.id), let link = input.links[route.id] else { return nil }
+            if includingNordPins, route.loc.provider == "nord", let removal = reason(for: route) { return removal }
+            return LinkPicker.hopped(link) ? nativeEntryReason(for: route, in: input.setup) : nil
         }
 
         func hasAppliedRemovedNativeEntry(in input: Compiler.Input?) -> Bool {
-            guard let input else { return false }
-            return input.setup.activeRoutes(tailnet: input.websiteDomain).contains { appliedRemoval(for: $0, in: input) != nil }
+            appliedRemovedPins(in: input, includingNordPins: false)
         }
 
-        /// Recovery replays an earlier configuration without picking links. Do not revive a removed entry through it.
+        func appliedRemovedPins(in input: Compiler.Input?, includingNordPins: Bool = true) -> Bool {
+            guard let input else { return false }
+            return input.setup.activeRoutes(tailnet: input.websiteDomain).contains {
+                appliedRemoval(for: $0, in: input, includingNordPins: includingNordPins) != nil
+            }
+        }
+
         func holdRemovedNativeEntries(in input: inout Compiler.Input) -> [String: Blocked] {
+            holdRemovedPins(in: &input, includingNordPins: false)
+        }
+
+        /// Recovery replays an earlier configuration without picking links. Hold removed pins and routes using them.
+        func holdRemovedPins(in input: inout Compiler.Input, includingNordPins: Bool = true) -> [String: Blocked] {
             var held: [String: Blocked] = [:]
-            for route in input.setup.activeRoutes(tailnet: input.websiteDomain) {
-                if let reason = appliedRemoval(for: route, in: input) {
+            let routes = input.setup.activeRoutes(tailnet: input.websiteDomain)
+            for route in routes {
+                if let reason = appliedRemoval(for: route, in: input, includingNordPins: includingNordPins) {
                     held[route.id] = reason
-                    input.links.removeValue(forKey: route.id)
-                    input.blocked.insert(route.id)
                 }
+            }
+            for route in routes where !route.viaNative && input.links[route.id] != nil && held[route.id] == nil {
+                guard let entry = route.via.flatMap(input.setup.route), held[entry.id] != nil else { continue }
+                held[route.id] = .unreachable("\(route.name) waits for \(entry.name), the route it goes through")
+            }
+            for id in held.keys {
+                input.links.removeValue(forKey: id)
+                input.blocked.insert(id)
             }
             return held
         }
@@ -110,8 +144,10 @@ nonisolated enum LinkPicker {
     ///   when the caller has them: the first exit node turns it on with the switches and the saved domain alike.
     static func needsInterim(from old: Setup?, to new: Setup, revoking: Bool = false, suffixes: (old: String?, new: String?)? = nil) -> Bool {
         guard let old else { return false }
-        if revoking || old.prefs.directPing && !new.prefs.directPing { return true }
-        if localDNSRulesChanged(from: old, to: new) { return true }
+        if revoking || old.prefs.directPing && !new.prefs.directPing || old.prefs.lan && !new.prefs.lan { return true }
+        // "Block from your home network too": the running rules still let blocked apps reach it.
+        if old.prefs.blockedAppsReachLAN && !new.prefs.blockedAppsReachLAN && old.apps.values.contains(BLOCK) { return true }
+        if old.home.nbSuffixAllowed != new.home.nbSuffixAllowed || localDNSRulesChanged(from: old, to: new) { return true }
         let active = new.activeRoutes
         let routes = Set(active.map(\.id))
         let disguisedRoutes = Set(active.lazy.filter { !$0.imported && new.disguiseMode($0.loc.provider) != nil }.map(\.id))
@@ -142,9 +178,11 @@ nonisolated enum LinkPicker {
             || Set(old.apps.keys).union(new.apps.keys).contains { native.contains(new.routeOf($0)) && old.routeOf($0) != new.routeOf($0) }
             || new.sites.contains { native.contains($0.value) && old.sites[$0.key] != $0.value })
         return viaChanged || toNative || changes(old.defaultRoute, new.defaultRoute) || old.sites != new.sites
-            || !new.sites.isEmpty && (Sites.tailnet(of: old) != Sites.tailnet(of: new) || old.home.tailscale != new.home.tailscale
-                || old.prefs.lan != new.prefs.lan || old.prefs.effectiveFilter != new.prefs.effectiveFilter
-                || suffixes.map { Compiler.tsSuffix($0.old) != Compiler.tsSuffix($0.new) } == true)
+            || old.home.tailscale != new.home.tailscale
+            || Set(Compiler.homeSubnets(old)) != Set(Compiler.homeSubnets(new))
+            || Sites.tailnet(of: old) != Sites.tailnet(of: new)
+            || suffixes.map { Compiler.tsSuffix($0.old) != Compiler.tsSuffix($0.new) } == true
+            || !new.sites.isEmpty && old.prefs.effectiveFilter != new.prefs.effectiveFilter
             || Set(old.apps.keys).union(new.apps.keys).contains { changes(old.routeOf($0), new.routeOf($0)) }
             // "Mullvad-owned servers only" turned on: a running route on a rented server stops at once (the interim
             // pick holds it) rather than run on until Mullvad's list has been read for an owned one.
@@ -205,6 +243,7 @@ nonisolated enum LinkPicker {
         // The tailnet DNS switch changes which resolver private names may use, like a rule change.
         !canReplayLocalDNS(old.prefs.dnsRules, saved: new) || old.prefs.tailnetDns != new.prefs.tailnetDns
             || !localDNSTunnelsMatch(old.prefs.dnsRules, from: old.home, to: new.home)
+            || !netbirdReplayMatches(old, new)
     }
 
     static func canReplayLocalDNS(_ rules: [DnsRule], saved: Setup) -> Bool {
@@ -218,6 +257,60 @@ nonisolated enum LinkPicker {
             && previous.prefs.tailnetDns == saved.prefs.tailnetDns
             && localDNSTunnelsMatch(rules, from: previous.home, to: saved.home)
             && tailnetDNSTunnelMatches(previous, saved)
+            && netbirdReplayMatches(previous, saved)
+    }
+
+    /// A setup using a withdrawn account cannot run or be put back from a previous input.
+    static func netbirdAccountCurrent(_ input: Setup, saved: Setup?) -> Bool {
+        guard input.netbird else { return true }
+        guard let saved else { return true }
+        return saved.home.nbAccount == input.home.nbAccount
+    }
+
+    /// The NetBird exits among [blocked] that only wait: for a new sign-in, or for the network to offer them again.
+    static func heldNetbirdExits(_ blocked: [String: Blocked], in s: Setup) -> Set<String> {
+        Set(blocked.filter { id, why in
+            guard s.route(id)?.nbExit != nil else { return false }
+            return switch why {
+            case .noLongerOffered: true
+            case .signedOut: s.home.netbirdReady && s.home.nbRefused
+            default: false
+            }
+        }.keys)
+    }
+
+    static func netbirdSignedInAgain(_ input: Setup, committed: Setup?) -> Bool {
+        input.netbird && input.home.nbBrowserSignIn != committed?.home.nbBrowserSignIn
+    }
+
+    static func netbirdGrantStale(_ input: Setup, saved: Setup?) -> Bool {
+        guard let saved, input.home.nbSignInHost != nil || input.home.nbSignInApp != nil else { return false }
+        return input.home.nbSignInHost != saved.home.nbSignInHost || input.home.nbSignInApp != saved.home.nbSignInApp
+    }
+
+    static func netbirdCanInstall(_ input: Setup, saved: Setup?) -> Bool {
+        let home = input.home
+        guard input.netbird || home.nbSignInHost != nil || home.nbSignInApp != nil else { return true }
+        guard let saved, netbirdAccountCurrent(input, saved: saved) else { return false }
+        if input.netbird, !saved.netbird || home.nbSetupKey != saved.home.nbSetupKey || home.nbBrowserSignIn != saved.home.nbBrowserSignIn { return false }
+        return !netbirdGrantStale(input, saved: saved)
+    }
+
+    static func netbirdMayRetryInstall(_ input: Setup, saved: Setup?, ownsOperation: Bool) -> Bool {
+        ownsOperation && saved != nil && !netbirdCanInstall(input, saved: saved)
+    }
+
+    /// A replay may keep NetBird DNS only when the account, enabled names, and exit still agree.
+    private static func netbirdReplayMatches(_ old: Setup, _ new: Setup) -> Bool {
+        guard old.netbird || new.netbird || old.nbExit != nil || new.nbExit != nil else { return true }
+        return netbirdAccountCurrent(old, saved: new) && old.home.nbAccount == new.home.nbAccount
+            && old.home.nbSetupKey == new.home.nbSetupKey && old.home.nbBrowserSignIn == new.home.nbBrowserSignIn
+            && old.home.netbird == new.home.netbird
+            && old.home.nbSuffixAllowed == new.home.nbSuffixAllowed && old.home.nbRefused == new.home.nbRefused
+            && old.home.nbSignInHost == new.home.nbSignInHost && old.home.nbSignInApp == new.home.nbSignInApp
+            && old.prefs.netbirdDns == new.prefs.netbirdDns
+            && (!old.prefs.netbirdDns || old.home.nbDns == new.home.nbDns)
+            && old.nbExit == new.nbExit
     }
 
     /// Tailnet-derived rules travel through Tailscale too (Android's FakePool checks them like manual ones): with any in
@@ -233,6 +326,7 @@ nonisolated enum LinkPicker {
     private static func localDNSTunnelsMatch(_ rules: [DnsRule], from old: Home, to new: Home) -> Bool {
         rules.allSatisfy { rule in
             switch rule.via {
+            case .netbird: return old.netbird == new.netbird && old.nbAccount == new.nbAccount
             case .wireGuard: return old.wg == new.wg
             case .tailscale:
                 // A first enrolment on the same server is the same tunnel (Android compares only switch and server).
@@ -268,7 +362,7 @@ nonisolated enum LinkPicker {
             return .wg(Server(name: w.name, host: w.endpoint.split(separator: ":", omittingEmptySubsequences: false).dropLast().joined(separator: ":"), ip: "", publicKey: w.publicKey, load: 0), w)
         }
         if let o = r.ovpn { return .ovpn(Server(name: o.name, host: o.name, ip: "", publicKey: "", load: 0), o) }
-        if let s = r.ss { return .ss(Server(name: s.name, host: s.server, ip: s.server, publicKey: "", load: 0), s) }
+        if let s = r.ss { return .ss(Server(name: r.name, host: s.server, ip: s.server, publicKey: "", load: 0), s) }
         if let x = r.socks5 { return .socks5(Server(name: x.name, host: x.host, ip: x.host, publicKey: "", load: 0), x) }
         if let x = r.tsExit { return .ts(Server(name: r.name, host: x, ip: "", publicKey: "", load: 0)) }
         return nil
@@ -306,9 +400,12 @@ nonisolated enum LinkPicker {
         let encoder = JSONEncoder()
         encoder.outputFormatting = .sortedKeys
         let place = (try? encoder.encode(unpinned)).map { String(decoding: $0, as: UTF8.self) } ?? ""
-        // The first 8 bytes of the account's fingerprint: keys written by earlier builds read the same.
+        // Keep the account fingerprint prefix in the same format as earlier builds.
         let owner = account.map { String(Running.fingerprint($0).prefix(16)) } ?? ""
-        return "\(r.loc.provider)|@\(owner)|\(place)|\(r.loc.pinned.map(pinId) ?? "")"
+        let group = Nord.needsGroupCheck(r.loc) ? "|group" : ""
+        let pin = r.loc.pinned.map { r.loc.provider == "nord" ? "\($0.host.lowercased())|\(pinId($0))" : pinId($0) } ?? ""
+        let city = r.loc.pinCity.map { "|\($0)" } ?? ""
+        return "\(r.loc.provider)|@\(owner)|\(place)|\(pin)" + city + group
     }
 
     private static func serverId(_ s: Server) -> String { s.ip.isEmpty ? s.host : s.ip }
@@ -317,14 +414,17 @@ nonisolated enum LinkPicker {
     /// one host name, so the host alone would make two such pins one cached tunnel.
     private static func pinId(_ s: Server) -> String { s.ip.isEmpty ? "\(s.host)|\(s.name)" : s.ip }
 
+    /// A provider whose servers share a host name, so a pin is told apart by its server name too.
+    static func sharedHost(_ provider: String) -> Bool { provider == "airvpn" || provider == "proton" || provider == "proton-free" }
+
     /// Which pinned server a route names, for "this server is gone": the provider and host, plus the server's name where
     /// a host stands for several servers (AirVPN's per country) and the technology where a server can be gone for one
     /// and not another (NordVPN's NordLynx and OpenVPN lists). Nil for a route without a pin.
     static func pinKey(_ loc: Location) -> String? {
         guard let p = loc.pinned else { return nil }
         var key = "\(loc.provider)|\(p.host.lowercased())"
-        if loc.provider == "airvpn" { key += "|\(p.name)" }
-        if loc.provider == "nord" { key += "|\(Nord.tech(loc))" }
+        if sharedHost(loc.provider) { key += "|\(p.name)" }
+        if loc.provider == "nord" { key += "|\(Nord.tech(loc))|\(loc.group ?? "legacy_standard")" }
         return key
     }
 
@@ -335,23 +435,41 @@ nonisolated enum LinkPicker {
     /// - Parameter avoid: servers ("provider|ip") to stay away from: ones that just stopped answering.
     static func pick(
         _ setup: Setup, keep: [String: Link], applied: Setup?, appliedAccounts: [String: String], accounts: [String: String],
-        last: [String: Link], avoid: Set<String> = [], refused: [String: Blocked] = [:], gone: RemovedPins = RemovedPins(), deferred: [String: Blocked] = [:], portStep: [String: Int] = [:], offline: Bool = false, providers: (String) -> (any Provider)?
+        last: [String: Link], avoid: Set<String> = [], refused: [String: Blocked] = [:], gone: RemovedPins = RemovedPins(), deferred: [String: Blocked] = [:], portStep: [String: Int] = [:], offline: Bool = false,
+        offeredNetbirdExits: Set<String>? = nil, providers: (String) -> (any Provider)?
     ) async throws -> Result {
         var used = avoid
         var out: [String: Link] = [:]
         var blocked: [String: Blocked] = [:]
         var unusableKeys: [String: Blocked] = [:]
         let activeIDs = Set(setup.activeRoutes.map(\.id))
+        let otherNodes = Compiler.otherNodes(setup)
         func requireOfferedDisguise(_ link: Link, for route: Route) throws {
             let provider = route.loc.provider
             if let mode = setup.disguiseMode(provider), case .wg = link, !link.offers(mode) {
                 throw NoDisguise(provider: providers(provider)?.name ?? provider, server: link.server.name, mode: mode)
             }
         }
+        let nbExit = Compiler.netbirdExitChoice(setup, setup.activeRoutes)
+        // The provider's own multi-hop runs on as it was built while its route still goes by it to an unchanged entry.
+        func sameHop(_ r: Route, _ l: Link) -> Bool {
+            guard hopped(l) else { return true }
+            guard r.viaNative, let was = applied?.route(r.id), was.viaNative, was.via == r.via else { return false }
+            return applied?.route(r.via)?.loc == setup.route(r.via)?.loc
+        }
         for r in setup.activeRoutes {
+            if r.nbExit != nil {
+                blocked[r.id] = Compiler.netbirdExitBlock(r, in: setup, chosen: nbExit, offered: offeredNetbirdExits)
+                continue
+            }
             if keyLeftOut(r, in: setup) { blocked[r.id] = .keyLeftOut; continue }
             // A Via that can't be used stops the route before any provider is asked anything (PIA's set-up would reach the exit).
             if let why = setup.viaProblem(r) { blocked[r.id] = .unreachable(why); continue }
+            // Never retried, as only an edit changes it.
+            if let used = otherNodes[r.id] {
+                blocked[r.id] = .otherExit("Tailscale uses one exit node at a time, now the one of \(used.name). Choose the same node for \(r.name)")
+                continue
+            }
             if let reason = gone.reason(for: r) { blocked[r.id] = reason; continue }
             if let entry = r.via, !activeIDs.contains(entry), let reason = gone.nativeEntryReason(for: r, in: setup) {
                 blocked[r.id] = reason; continue
@@ -368,7 +486,7 @@ nonisolated enum LinkPicker {
             do {
                 if let l = imported(r) {
                     link = l
-                } else if let k = keep[r.id], let a = applied?.route(r.id), !a.imported, a.loc == r.loc, a.viaNative == r.viaNative, !hopped(k),
+                } else if let k = keep[r.id], let a = applied?.route(r.id), !a.imported, a.loc == r.loc, a.viaNative == r.viaNative, sameHop(r, k),
                           appliedAccounts[r.loc.provider] == accounts[r.loc.provider],
                           (r.loc.provider != "mullvad" || r.loc.pinned != nil || applied?.opt("mullvad", "owned") == setup.opt("mullvad", "owned")),
                           r.loc.pinned != nil || providers(r.loc.provider)?.suits(k.server, opts: setup.opts[r.loc.provider] ?? [:]) != false,
@@ -393,6 +511,7 @@ nonisolated enum LinkPicker {
                     link = try await fresh(r, accounts, last, used, avoid, setup.opts[r.loc.provider] ?? [:], providers)
                     try requireOfferedDisguise(link, for: r)
                 }
+                if let why = configProblem(link) { throw Unsupported(why) }
             } catch is CancellationError { throw CancellationError() }
             catch {
                 try Task.checkCancellation()
@@ -401,10 +520,11 @@ nonisolated enum LinkPicker {
                 if error is AuthError {
                     blocked[r.id] = accounts[r.loc.provider] == nil ? .signedOut(provider) : .refused(provider, error.localizedDescription)
                 } else if let gone = error as? Catalog.Gone {
-                    blocked[r.id] = .noLongerOffered(gone.server)
+                    blocked[r.id] = gone.group ? .noLongerOfferedInGroup(gone.server) : .noLongerOffered(gone.server)
                 } else if let e = error as? NoDisguise {
                     blocked[r.id] = .unreachable(e.localizedDescription)
-                } else if error is KeyNotReady || error is Unsupported {
+                } else if error is KeyNotReady || error is Unsupported || error is Nord.EmptyRecommendations ||
+                            (error is Fail && Nord.needsGroupCheck(r.loc)) {
                     blocked[r.id] = .unreachable(error.localizedDescription)
                 } else if let error = error as? Catalog.UnusableKey {
                     let reason = Blocked.unreachable(error.localizedDescription)
@@ -463,6 +583,7 @@ nonisolated enum LinkPicker {
                 guard !other.imported, other.loc.pinned != nil, pinKey(other.loc) == pinKey(r.loc),
                       let reason = blocked[other.id] else { return nil }
                 if case .noLongerOffered = reason { return reason }
+                if case .noLongerOfferedInGroup = reason { return reason }
                 return nil
             }).first {
                 blocked[r.id] = gone; out.removeValue(forKey: r.id)
@@ -475,8 +596,18 @@ nonisolated enum LinkPicker {
         // needs no tunnel of its own: its server is asked for when no app uses it. Anything missing blocks the route.
         var knownGone = gone
         knownGone.remember(blocked, setup: setup, accounts: accounts)
-        var bases: [String: Link] = [:] // the exits as picked, for the fallback cache: a multi-hop is never reused
+        var bases: [String: Link] = [:] // the exits as picked, for the fallback cache: a multi-hop is never kept there
         for r in setup.activeRoutes where r.viaNative && out[r.id] != nil {
+            // Running as it was built (`sameHop`): built again only if the entry's own tunnel is on another server now.
+            if case .wg(_, let peer, _, _)? = out[r.id], let was = peer.hopEntry, let entry = r.via {
+                if case .wg(let s, _, _, _)? = out[entry] { if s.ip == was { continue } } else {
+                    // An entry that only waits for its own tunnel still forwards; a removed or refused one is never used.
+                    switch blocked[entry] {
+                    case nil, .waiting, .unreachable: continue
+                    default: break
+                    }
+                }
+            }
             do {
                 let hopped = try await nativeHop(r, setup: setup, out: out, blocked: blocked, gone: knownGone, refused: refused, accounts: accounts, offline: offline, providers: providers)
                 bases[r.id] = out[r.id]
@@ -516,11 +647,20 @@ nonisolated enum LinkPicker {
             guard let link = out[r.id] else { return nil }
             // A Shadowsocks hop uses the relay's inner WireGuard port from the original pick.
             let ssBase = setup.disguiseMode(r.loc.provider) == .shadowsocks ? selected[r.id] : nil
-            return (cacheKey(r, account: accounts[r.loc.provider]), bases[r.id] ?? ssBase ?? link)
+            let kept = bases[r.id] ?? ssBase ?? link
+            return hopped(kept) ? nil : (cacheKey(r, account: accounts[r.loc.provider]), kept)
         }) { $1 }
         // A provider can return success after its request was cancelled. Its answer no longer belongs to this pick.
         try Task.checkCancellation()
         return Result(links: out, remember: remember, blocked: blocked)
+    }
+
+    private static func configProblem(_ l: Link) -> String? {
+        switch l {
+        case .ovpn(_, let o): return Manual.ovpnProblem(o)
+        case .ss(_, let p): return Manual.ssModeProblem(p)
+        default: return nil
+        }
     }
 
     /// Why a Via route can't be used with the tunnels picked, or nil when it can.
@@ -702,16 +842,16 @@ nonisolated enum LinkPicker {
             }
             return .wg(server, peer, ports: ports, entries: entries)
         }
-        // A tunnel inside another one loses its outer headers' room: 1280 less WireGuard's 80.
+        // The exit's packet and WireGuard's outer headers must fit inside the entry tunnel.
         return plain.mapValuesWithKey { id, link in
-            guard case .wg(let server, var peer, let ports, let entries) = link, let route = setup.route(id), route.via != nil, !route.viaNative else { return link }
-            peer.mtu = min(peer.mtu, viaMtu)
+            guard case .wg(let server, var peer, let ports, let entries) = link,
+                  let route = setup.route(id), let via = route.via, !route.viaNative else { return link }
+            let entryMtu: Int
+            if case .wg(_, let entry, _, _)? = plain[via] { entryMtu = max(entry.mtu, 1280) } else { entryMtu = 1280 }
+            peer.mtu = min(peer.mtu, entryMtu - 80)
             return .wg(server, peer, ports: ports, entries: entries)
         }
     }
-
-    /// The largest packet size of a tunnel that goes through another route.
-    static let viaMtu = 1200
 
     /// A provider's WireGuard tunnel names the host and port it dials. One without (a server that had no address) is
     /// never compiled: the engine would get a peer with an empty address.
@@ -735,15 +875,59 @@ nonisolated enum LinkPicker {
     static func trusted(_ l: Link, _ r: Route, _ accounts: [String: String], _ providers: (String) -> (any Provider)?) -> Bool {
         // Without the provider or its account nobody vouches for it: connect afresh, which says what's missing.
         guard let p = providers(r.loc.provider), let acc = accounts[p.id] else { return false }
+        if p.id == "nord" {
+            if let pin = r.loc.pinned {
+                guard let host = Catalog.identity(pin.host), host == Catalog.identity(l.server.host) else { return false }
+            }
+            if r.loc.group == Nord.dedicatedIp, !Nord.matchesDedicated(r.loc, l.server) { return false }
+        }
         return p.trusts(l, acc)
+    }
+
+    /// A dead standard NordLynx pin can get a new address or key from the public list for the same host.
+    static func nordPinsToRefresh(_ setup: Setup, _ links: [String: Link], _ dead: some Collection<String>) -> Set<String> {
+        Set(dead.filter { id in
+            guard let r = setup.route(id), !r.imported, let link = links[id], case .wg = link,
+                  r.loc.provider == "nord", r.loc.pinned != nil else { return false }
+            return r.loc.group == nil || r.loc.group == "legacy_standard"
+        })
+    }
+
+    /// A pin check alone keeps other blocked routes' timers and backoff as they are unless their answer changed.
+    static func renewBlockedRetry(_ pinsOnly: Bool, _ previous: [String: Blocked], _ blocked: [String: Blocked]) -> Bool {
+        !pinsOnly || previous != blocked
+    }
+
+    /// Whether two tunnels are the same peer (an unchanged refresh leaves the engine alone).
+    static func samePeer(_ a: Link?, _ b: Link?) -> Bool {
+        guard let a, let b, case .wg(_, let pa, _, _) = a, case .wg(_, let pb, _, _) = b else { return false }
+        return pa == pb
+    }
+
+    private static func nordTimeout(_ error: Error) -> Bool {
+        guard let e = error as? URLError else { return false }
+        return e.code == .timedOut || e.code == .cannotFindHost || e.code == .dnsLookupFailed
     }
 
     private static func again(_ p: any Provider, _ r: Route, _ acc: String, _ last: [String: Link], _ used: Set<String>,
                               _ accounts: [String: String], _ opts: [String: String], _ providers: (String) -> (any Provider)?) async throws -> Link? {
-        guard p.oneKey, r.loc.pinned == nil, let cached = last[cacheKey(r, account: acc)], case .wg = cached,
+        guard p.oneKey, r.loc.pinned == nil, let cached = last[cacheKey(r, account: acc)], case .wg(let cachedServer, let cachedPeer, _, _) = cached,
               dialable(cached), trusted(cached, r, accounts, providers), !used.contains(serverKey(r, cached)) else { return nil }
+        let offered: [Server]
         do {
-            guard let server = try await p.servers(r.loc, acc, limit: 10, opts: opts).first(where: { serverId($0) == serverId(cached.server) }) else { return nil }
+            offered = try await p.servers(r.loc, acc, limit: 10, opts: opts)
+        } catch let e as AuthError { throw e }
+        catch is CancellationError { throw CancellationError() }
+        catch {
+            if nordTimeout(error), p.id == "nord", r.loc.group == nil || r.loc.group == "legacy_standard",
+               Nord.tech(r.loc) == "wireguard_udp", cachedPeer.hopEntry == nil, Catalog.Entry.publicIPv4(cachedServer.ip),
+               dialable(cached), p.suits(cachedServer, opts: opts) {
+                throw error
+            }
+            return nil
+        }
+        do {
+            guard let server = offered.first(where: { serverId($0) == serverId(cachedServer) }) else { return nil }
             var loc = r.loc
             loc.pinned = server
             let link = try await p.connect(loc, acc, opts: opts)
@@ -793,7 +977,11 @@ nonisolated enum LinkPicker {
         } catch {
             guard !(p.id == "mullvad" && pinned == nil && opts["owned"] == "on"),
                   let cached = last[cacheKey(r, account: acc)], (pinned != nil || r.loc.group == Nord.dedicatedIp || !avoid.contains(serverKey(r, cached))), dialable(cached), !hopped(cached), trusted(cached, r, accounts, providers), disguised(opts, r, cached), AutoProtocol.matches(r, cached) else {
-                throw pinned.map { Fail("\(r.name): \($0.name) is unreachable") } ?? error
+                if let pin = pinned {
+                    if error is Fail, Nord.needsGroupCheck(r.loc) { throw error }
+                    throw Fail("\(r.name): \(pin.name) is unreachable")
+                }
+                throw error
             }
             l = cached
         }

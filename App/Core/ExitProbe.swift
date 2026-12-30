@@ -24,6 +24,33 @@ nonisolated enum ExitProbe {
         }
     }
 
+    /// Report each tunnel to its routes as it answers. True if every tunnel answered within [timeout].
+    static func ask(_ tags: Set<String>, timeout: Duration = .seconds(20),
+                    request: @escaping @Sendable (String, String) async -> String?,
+                    report: @escaping @Sendable (String, String?) async -> Void) async -> Bool {
+        let tags = Array(tags).sorted()
+        return await withTaskGroup(of: (String, String?).self, returning: Bool.self) { group in
+            var next = 0
+            func add() {
+                guard next < tags.count else { return }
+                let tag = tags[next]; next += 1
+                group.addTask { (tag, await trace(tag, timeout: timeout, fetch: request)) }
+            }
+            for _ in 0..<min(4, tags.count) { add() }
+            var complete = true
+            while let (tag, answer) = await group.next() {
+                if Task.isCancelled {
+                    group.cancelAll()
+                    return false
+                }
+                if answer == nil { complete = false }
+                await report(tag, answer)
+                if !Task.isCancelled { add() }
+            }
+            return complete
+        }
+    }
+
     private static func trace(_ tag: String, timeout: Duration,
                               fetch: @escaping @Sendable (String, String) async -> String?) async -> String? {
         await withTaskGroup(of: String?.self) { group in
